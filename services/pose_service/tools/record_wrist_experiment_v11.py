@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Record PATH wrist, Revo2 hand, local head and G1 wrist camera data.
+"""Record PATH wrist, Dex1 gripper, G1 state and wrist camera data.
 
-The recorder runs on Thor, receives PATH/G1 LCM and BrainCo DDS telemetry, and
-stores each trial as a directory containing a 50 Hz CSV plus lossless TIM2 JPEGs.
+The recorder runs on Thor, receives PATH/G1 LCM and read-only Dex1 DDS telemetry,
+and stores each trial as a directory containing a 50 Hz CSV plus TIM2 JPEGs.
 The head camera may use a separate local Teleimager server from the G1 wrists.
 
 Example:
@@ -27,12 +27,11 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from boost.control.hand_mppi.contact_state import HandContactStateEstimator
+from boost.control.dex1.contact_state import Dex1ContactStateEstimator
 
 try:
     import lcm
@@ -50,19 +49,31 @@ sys.path.insert(0, str(_BOOST_ROOT / "external" / "g1_arm_teleop"))
 sys.path.insert(0, str(_BOOST_ROOT / "external" / "teleimager" / "src"))
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SIDES = ("left", "right")
 SPEED_MAX_GAP_SEC = 0.25
+# measured_tf is FK from the URDF pelvis root; the arm model locks waist joints.
+WRIST_POSE_FRAME = "pelvis"
 CAMERAS = {
     "head_camera": "head",
     "left_wrist_camera": "left_wrist",
     "right_wrist_camera": "right_wrist",
 }
-# G1 direct-state ordering: 12 lower-body joints, then waist, then both arms.
-# Keep this recorder intentionally limited to the upper body; lower-body joints
-# are neither teleoperation decision variables nor paper metrics for this study.
-UPPER_BODY_START = 12
-UPPER_BODY_COUNT = 17
+# G1_29 SDK ordering: 12 lower-body joints, waist, then both arms.
+LOWER_BODY_JOINT_NAMES = (
+    "left_hip_pitch_joint",
+    "left_hip_roll_joint",
+    "left_hip_yaw_joint",
+    "left_knee_joint",
+    "left_ankle_pitch_joint",
+    "left_ankle_roll_joint",
+    "right_hip_pitch_joint",
+    "right_hip_roll_joint",
+    "right_hip_yaw_joint",
+    "right_knee_joint",
+    "right_ankle_pitch_joint",
+    "right_ankle_roll_joint",
+)
 UPPER_BODY_JOINT_NAMES = (
     "waist_yaw_joint",
     "waist_roll_joint",
@@ -82,21 +93,54 @@ UPPER_BODY_JOINT_NAMES = (
     "right_wrist_pitch_joint",
     "right_wrist_yaw_joint",
 )
+JOINT_NAMES_29 = LOWER_BODY_JOINT_NAMES + UPPER_BODY_JOINT_NAMES
+ARM_JOINT_NAMES_14 = UPPER_BODY_JOINT_NAMES[3:]
+
 CSV_FIELDS = (
     "schema_version",
     "recorded_timestamp_us",
+    "recorded_monotonic_ns",
     "elapsed_s",
-    "state",
-    "left_ipopt_target_json",
-    "right_ipopt_target_json",
-    "left_ee_json",
-    "right_ee_json",
-    "left_hand_json",
-    "right_hand_json",
-    "upper_body_torque_json",
-    "left_ee_distance_m",
-    "right_ee_distance_m",
-    "ee_distance_total_m",
+    "teleop_state",
+    "robot_state_valid",
+    "robot_state_age_ms",
+    "robot_state_seq",
+    "robot_state_timestamp_us",
+    *(f"{prefix}_{joint}" for prefix in ("q", "dq", "tau_est") for joint in JOINT_NAMES_29),
+    "base_quat_w",
+    "base_quat_x",
+    "base_quat_y",
+    "base_quat_z",
+    "base_gyro_x",
+    "base_gyro_y",
+    "base_gyro_z",
+    "base_accel_x",
+    "base_accel_y",
+    "base_accel_z",
+    "arm_cmd_valid",
+    "arm_cmd_age_ms",
+    "arm_cmd_seq",
+    "arm_cmd_timestamp_us",
+    *(f"{prefix}_{joint}" for prefix in ("cmd_q", "cmd_dq", "cmd_tau") for joint in ARM_JOINT_NAMES_14),
+    *(field for side in SIDES for field in (
+        f"{side}_wrist_valid",
+        f"{side}_wrist_pos_x",
+        f"{side}_wrist_pos_y",
+        f"{side}_wrist_pos_z",
+        *(f"{side}_wrist_rot_{row}{col}" for row in range(3) for col in range(3)),
+    )),
+    *(field for side in SIDES for field in (
+        f"dex1_{side}_cmd_valid",
+        f"dex1_{side}_cmd_age_ms",
+        f"dex1_{side}_cmd_q",
+        f"dex1_{side}_cmd_kp",
+        f"dex1_{side}_cmd_kd",
+        f"dex1_{side}_valid",
+        f"dex1_{side}_age_ms",
+        f"dex1_{side}_q",
+        f"dex1_{side}_dq",
+        f"dex1_{side}_tau_est",
+    )),
     "head_seq",
     "head_capture_us",
     "head_capture_monotonic_ns",
@@ -106,6 +150,17 @@ CSV_FIELDS = (
     "right_wrist_seq",
     "right_wrist_capture_us",
     "right_wrist_capture_monotonic_ns",
+    *(field for side in SIDES for field in (
+        f"{side}_ee_speed_mps",
+        f"{side}_ee_sample_interval_s",
+        f"{side}_ee_distance_increment_m",
+        f"{side}_tracking_position_error_m",
+        f"{side}_tracking_orientation_error_deg",
+        f"{side}_ee_distance_m",
+    )),
+    "ee_distance_total_m",
+    "left_hand_json",
+    "right_hand_json",
 )
 
 
@@ -164,48 +219,184 @@ def _next_indexed_output(template: Path) -> Path:
     return template.parent / f"{prefix}_{highest_index + 1:0{width}d}"
 
 
-@dataclass
-class UpperBodyTorqueCache:
-    """Latest measured/estimated G1 upper-body torque, shared across trials."""
+class RobotStateCache:
+    """Latest GST1 state packet and its local monotonic receive time."""
 
-    max_age_sec: float
-    sequence: int | None = None
-    state_timestamp_us: int | None = None
-    tau_est_nm: list[float] | None = None
-    received_monotonic: float | None = None
+    def __init__(self, max_age_sec: float) -> None:
+        self.max_age_sec = float(max_age_sec)
+        self._lock = threading.Lock()
+        self._state: dict[str, Any] | None = None
+        self._received_monotonic: float | None = None
 
-    def update(self, state: Any) -> None:
-        tau_est = np.asarray(state.tau_est, dtype=np.float64).reshape(-1)
-        upper_body = tau_est[UPPER_BODY_START:UPPER_BODY_START + UPPER_BODY_COUNT]
-        if upper_body.size != UPPER_BODY_COUNT or not np.isfinite(upper_body).all():
-            raise ValueError("G1 robot-state tau_est does not contain 17 finite upper-body values")
-        self.sequence = int(state.sequence)
-        self.state_timestamp_us = int(state.timestamp_us)
-        self.tau_est_nm = [float(value) for value in upper_body]
-        self.received_monotonic = time.monotonic()
+    def update(self, state: Any, received_monotonic: float | None = None) -> None:
+        arrays = {
+            "q": np.asarray(state.q, dtype=np.float64).reshape(-1),
+            "dq": np.asarray(state.dq, dtype=np.float64).reshape(-1),
+            "tau_est": np.asarray(state.tau_est, dtype=np.float64).reshape(-1),
+            "base_quat_wxyz": np.asarray(state.base_quat_wxyz, dtype=np.float64).reshape(-1),
+            "base_gyro": np.asarray(state.base_gyro, dtype=np.float64).reshape(-1),
+            "base_accel": np.asarray(state.base_accel, dtype=np.float64).reshape(-1),
+        }
+        expected_sizes = {"q": 29, "dq": 29, "tau_est": 29, "base_quat_wxyz": 4, "base_gyro": 3, "base_accel": 3}
+        for name, values in arrays.items():
+            if values.size != expected_sizes[name] or not np.isfinite(values).all():
+                raise ValueError(f"G1 robot-state {name} must contain finite values of the expected size")
+        state_data = {
+            **{name: [float(value) for value in values] for name, values in arrays.items()},
+            "sequence": int(state.sequence),
+            "timestamp_us": int(state.timestamp_us),
+        }
+        with self._lock:
+            self._state = state_data
+            self._received_monotonic = (
+                time.monotonic() if received_monotonic is None else float(received_monotonic)
+            )
 
     def record(self, now: float) -> dict[str, Any]:
-        age_ms = (
-            None
-            if self.received_monotonic is None
-            else 1000.0 * (now - self.received_monotonic)
+        with self._lock:
+            state = self._state
+            received = self._received_monotonic
+        age_ms = None if received is None else max(0.0, 1000.0 * (now - received))
+        valid = state is not None and age_ms is not None and age_ms <= 1000.0 * self.max_age_sec
+        row: dict[str, Any] = {
+            "robot_state_valid": int(valid),
+            "robot_state_age_ms": age_ms,
+            "robot_state_seq": state["sequence"] if valid else None,
+            "robot_state_timestamp_us": state["timestamp_us"] if valid else None,
+        }
+        for prefix, source in (("q", "q"), ("dq", "dq"), ("tau_est", "tau_est")):
+            values = state[source] if valid else [None] * len(JOINT_NAMES_29)
+            row.update({f"{prefix}_{joint}": value for joint, value in zip(JOINT_NAMES_29, values)})
+        for prefix, source, labels in (
+            ("base_quat", "base_quat_wxyz", ("w", "x", "y", "z")),
+            ("base_gyro", "base_gyro", ("x", "y", "z")),
+            ("base_accel", "base_accel", ("x", "y", "z")),
+        ):
+            values = state[source] if valid else [None] * len(labels)
+            row.update({f"{prefix}_{label}": value for label, value in zip(labels, values)})
+        return row
+
+
+class ArmCommandCache:
+    """Latest PDU1 arm command packet and its local monotonic receive time."""
+
+    def __init__(self, max_age_sec: float) -> None:
+        self.max_age_sec = float(max_age_sec)
+        self._lock = threading.Lock()
+        self._command: dict[str, Any] | None = None
+        self._received_monotonic: float | None = None
+
+    def update(self, command: Any, received_monotonic: float | None = None) -> None:
+        arrays = {
+            "q_arm": np.asarray(command.q_arm, dtype=np.float64).reshape(-1),
+            "dq_arm": np.asarray(command.dq_arm, dtype=np.float64).reshape(-1),
+            "tau_arm": np.asarray(command.tau_arm, dtype=np.float64).reshape(-1),
+        }
+        for name, values in arrays.items():
+            if values.size != 14 or not np.isfinite(values).all():
+                raise ValueError(f"G1 arm command {name} must contain 14 finite values")
+        command_data = {
+            **{name: [float(value) for value in values] for name, values in arrays.items()},
+            "sequence": int(command.sequence),
+            "timestamp_us": int(command.timestamp_us),
+        }
+        with self._lock:
+            self._command = command_data
+            self._received_monotonic = (
+                time.monotonic() if received_monotonic is None else float(received_monotonic)
+            )
+
+    def record(self, now: float) -> dict[str, Any]:
+        with self._lock:
+            command = self._command
+            received = self._received_monotonic
+        age_ms = None if received is None else max(0.0, 1000.0 * (now - received))
+        valid = command is not None and age_ms is not None and age_ms <= 1000.0 * self.max_age_sec
+        row: dict[str, Any] = {
+            "arm_cmd_valid": int(valid),
+            "arm_cmd_age_ms": age_ms,
+            "arm_cmd_seq": command["sequence"] if valid else None,
+            "arm_cmd_timestamp_us": command["timestamp_us"] if valid else None,
+        }
+        for prefix, source in (("cmd_q", "q_arm"), ("cmd_dq", "dq_arm"), ("cmd_tau", "tau_arm")):
+            values = command[source] if valid else [None] * len(ARM_JOINT_NAMES_14)
+            row.update({f"{prefix}_{joint}": value for joint, value in zip(ARM_JOINT_NAMES_14, values)})
+        return row
+
+
+class Dex1TelemetryCache:
+    """Latest one-axis Dex1 command and state data for one gripper side."""
+
+    def __init__(self, max_age_sec: float) -> None:
+        self.max_age_sec = float(max_age_sec)
+        self._lock = threading.Lock()
+        self.command: tuple[float, float, float] | None = None
+        self.command_received_monotonic: float | None = None
+        self.state: tuple[float, float, float] | None = None
+        self.state_received_monotonic: float | None = None
+
+    def update_command(
+        self, q_cmd: float, kp: float, kd: float, received_monotonic: float
+    ) -> None:
+        values = tuple(float(value) for value in (q_cmd, kp, kd))
+        if not np.isfinite(values).all():
+            raise ValueError("Dex1 command must contain finite q, kp, and kd")
+        with self._lock:
+            self.command = values
+            self.command_received_monotonic = float(received_monotonic)
+
+    def update_state(
+        self, q: float, dq: float, tau_est: float, received_monotonic: float
+    ) -> None:
+        values = tuple(float(value) for value in (q, dq, tau_est))
+        if not np.isfinite(values).all():
+            raise ValueError("Dex1 state must contain finite q, dq, and tau_est")
+        with self._lock:
+            self.state = values
+            self.state_received_monotonic = float(received_monotonic)
+
+    def latest(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "command": self.command,
+                "command_received_monotonic": self.command_received_monotonic,
+                "state": self.state,
+                "state_received_monotonic": self.state_received_monotonic,
+            }
+
+    def record(self, side: str, now: float) -> dict[str, Any]:
+        latest = self.latest()
+        command_age = (
+            None if latest["command_received_monotonic"] is None
+            else max(0.0, now - latest["command_received_monotonic"])
         )
-        available = (
-            self.tau_est_nm is not None
-            and age_ms is not None
-            and age_ms <= 1000.0 * self.max_age_sec
+        state_age = (
+            None if latest["state_received_monotonic"] is None
+            else max(0.0, now - latest["state_received_monotonic"])
         )
+        command_valid = (
+            latest["command"] is not None
+            and command_age is not None
+            and command_age <= self.max_age_sec
+        )
+        state_valid = (
+            latest["state"] is not None
+            and state_age is not None
+            and state_age <= self.max_age_sec
+        )
+        command = latest["command"] if command_valid else (None, None, None)
+        state = latest["state"] if state_valid else (None, None, None)
         return {
-            # This is the tau_est field received from G1, not a PD-gain
-            # reconstruction.  Its name intentionally preserves that fact.
-            "source": "g1_robot_state.tau_est",
-            "available": available,
-            "reason": None if available else ("unavailable" if age_ms is None else "stale"),
-            "age_ms": age_ms,
-            "sequence": self.sequence if available else None,
-            "state_timestamp_us": self.state_timestamp_us if available else None,
-            "joint_names": list(UPPER_BODY_JOINT_NAMES),
-            "tau_est_nm": self.tau_est_nm if available else None,
+            f"dex1_{side}_cmd_valid": int(command_valid),
+            f"dex1_{side}_cmd_age_ms": None if command_age is None else command_age * 1000.0,
+            f"dex1_{side}_cmd_q": command[0],
+            f"dex1_{side}_cmd_kp": command[1],
+            f"dex1_{side}_cmd_kd": command[2],
+            f"dex1_{side}_valid": int(state_valid),
+            f"dex1_{side}_age_ms": None if state_age is None else state_age * 1000.0,
+            f"dex1_{side}_q": state[0],
+            f"dex1_{side}_dq": state[1],
+            f"dex1_{side}_tau_est": state[2],
         }
 
 
@@ -372,9 +563,13 @@ class ExperimentRecorder:
         *,
         sample_hz: float,
         flush_every: int,
-        upper_body_torque: UpperBodyTorqueCache,
+        robot_state: RobotStateCache,
+        arm_command: ArmCommandCache,
+        dex1: dict[str, Dex1TelemetryCache],
         contact_config: dict[str, Any],
         teleimager_relay_config: Path,
+        task: str = "",
+        wrist_pose_frame: str = WRIST_POSE_FRAME,
         no_images: bool = False,
     ) -> None:
         trial_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -387,19 +582,28 @@ class ExperimentRecorder:
         self.writer.writeheader()
         self.sample_period_sec = 1.0 / max(1.0, sample_hz)
         self.flush_every = max(1, flush_every)
-        self.upper_body_torque = upper_body_torque
+        self.robot_state = robot_state
+        self.arm_command = arm_command
+        self.dex1 = dex1
+        self.task = str(task)
+        self.wrist_pose_frame = str(wrist_pose_frame)
         self.last_record_monotonic: float | None = None
         self.started_monotonic = time.monotonic()
         self.last_ee: dict[str, tuple[list[float], float]] = {}
         self.distance_m = {side: 0.0 for side in SIDES}
         self.samples = 0
+        self.valid_counts = {
+            key: 0 for key in (
+                "robot_state", "arm_cmd", "left_wrist", "right_wrist",
+                "dex1_left", "dex1_right", "dex1_left_cmd", "dex1_right_cmd",
+            )
+        }
         self.hand_contact = {
-            side: HandContactStateEstimator(
-                tau_on=float(contact_config.get("command_error_on", 0.08)),
-                tau_off=float(contact_config.get("command_error_off", 0.04)),
+            side: Dex1ContactStateEstimator(
+                tau_on=float(contact_config.get("command_error_on", 0.12)),
+                tau_off=float(contact_config.get("command_error_off", 0.06)),
                 minimum_duration_s=float(contact_config.get("minimum_duration_sec", 0.10)),
                 stale_after_s=float(contact_config.get("stale_after_sec", 0.25)),
-                finger_channels=contact_config.get("finger_channels"),
             )
             for side in SIDES
         }
@@ -492,12 +696,12 @@ class ExperimentRecorder:
             )
             self.image_client = None
 
-    def update_hand_command(self, side: str, q_cmd: list[float], received: float) -> None:
+    def update_hand_command(self, side: str, q_cmd: float, received: float) -> None:
         with self._hand_lock:
             self.hand_contact[side].update_command(q_cmd, received)
 
     def update_hand_state(
-        self, side: str, q_meas: list[float], dq_meas: list[float], tau_est: list[float], received: float
+        self, side: str, q_meas: float, dq_meas: float, tau_est: float, received: float
     ) -> None:
         with self._hand_lock:
             self.hand_contact[side].update_state(q_meas, dq_meas, tau_est, received)
@@ -535,12 +739,16 @@ class ExperimentRecorder:
         }
 
     @staticmethod
-    def _ipopt_record(hand: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "position_m": _vector(hand.get("ipopt_wrist_target_m"), 3),
-            "orientation": _vector(hand.get("ipopt_wrist_rotation"), 9),
-            "xr_tracking_state": hand.get("xr_tracking_state"),
-        }
+    def _wrist_record(side: str, hand: dict[str, Any]) -> dict[str, Any]:
+        position = _vector(hand.get("measured_wrist_position_m"), 3)
+        rotation = _vector(hand.get("measured_wrist_rotation"), 9)
+        valid = position is not None and rotation is not None
+        row: dict[str, Any] = {f"{side}_wrist_valid": int(valid)}
+        for axis, value in zip(("x", "y", "z"), position or (None, None, None)):
+            row[f"{side}_wrist_pos_{axis}"] = value if valid else None
+        for index, value in enumerate(rotation or (None,) * 9):
+            row[f"{side}_wrist_rot_{index // 3}{index % 3}"] = value if valid else None
+        return row
 
     def _warn_if_camera_streams_missing(self, now: float) -> None:
         if (
@@ -587,19 +795,36 @@ class ExperimentRecorder:
         row: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "recorded_timestamp_us": time.time_ns() // 1_000,
+            "recorded_monotonic_ns": time.monotonic_ns(),
             "elapsed_s": elapsed_s,
-            "state": payload.get("state"),
+            "teleop_state": payload.get("state"),
         }
+        robot_row = self.robot_state.record(now)
+        arm_row = self.arm_command.record(now)
+        row.update(robot_row)
+        row.update(arm_row)
+        self.valid_counts["robot_state"] += int(robot_row["robot_state_valid"])
+        self.valid_counts["arm_cmd"] += int(arm_row["arm_cmd_valid"])
         for side in SIDES:
             ipopt_hand = hands.get(side, {})
             ee = self._ee_record(ipopt_hand, side, now)
+            wrist_row = self._wrist_record(side, ipopt_hand)
+            row.update(wrist_row)
+            self.valid_counts[f"{side}_wrist"] += int(wrist_row[f"{side}_wrist_valid"])
+            row.update(self.dex1[side].record(side, now))
+            row[f"{side}_ee_speed_mps"] = ee["speed_mps"]
+            row[f"{side}_ee_sample_interval_s"] = ee["sample_interval_s"]
+            row[f"{side}_ee_distance_increment_m"] = ee["distance_increment_m"]
+            row[f"{side}_tracking_position_error_m"] = ee["tracking_position_error_m"]
+            row[f"{side}_tracking_orientation_error_deg"] = ee[
+                "tracking_orientation_error_deg"
+            ]
+            row[f"{side}_ee_distance_m"] = self.distance_m[side]
             with self._hand_lock:
                 hand_json = self.hand_contact[side].snapshot(now)
-            row[f"{side}_ipopt_target_json"] = _json(self._ipopt_record(ipopt_hand))
-            row[f"{side}_ee_json"] = _json(ee)
             row[f"{side}_hand_json"] = _json(hand_json)
-            row[f"{side}_ee_distance_m"] = self.distance_m[side]
-        row["upper_body_torque_json"] = _json(self.upper_body_torque.record(now))
+            self.valid_counts[f"dex1_{side}"] += int(row[f"dex1_{side}_valid"])
+            self.valid_counts[f"dex1_{side}_cmd"] += int(row[f"dex1_{side}_cmd_valid"])
         row["ee_distance_total_m"] = sum(self.distance_m.values())
         if self.image_writer is not None:
             row.update(self.image_writer.latest_columns())
@@ -621,9 +846,8 @@ class ExperimentRecorder:
         now = time.monotonic()
         summary = {
             "schema_version": SCHEMA_VERSION,
-            "trial_dir": str(self.trial_dir),
-            "csv": str(self.output),
-            "summary_path": str(self.summary_path),
+            "end_effector": "dex1_1",
+            "task": self.task,
             "samples": self.samples,
             "elapsed_s": now - self.started_monotonic,
             "ee_distance_left_m": self.distance_m["left"],
@@ -631,6 +855,21 @@ class ExperimentRecorder:
             "ee_distance_total_m": sum(self.distance_m.values()),
             "hand_contact": {
                 side: self.hand_contact[side].summary(now) for side in SIDES
+            },
+            "joint_names_29": list(JOINT_NAMES_29),
+            "arm_joint_names_14": list(ARM_JOINT_NAMES_14),
+            "upper_body_joint_names_17": list(UPPER_BODY_JOINT_NAMES),
+            "wrist_pose_frame": self.wrist_pose_frame,
+            "sources": {
+                "robot_state": "G1_ROBOT_STATE",
+                "arm_command": "G1_PATH_UPPER_COMMAND",
+                "dex1_cmd": "rt/dex1/{side}/cmd",
+                "dex1_state": "rt/dex1/{side}/state",
+                "row_clock": "PATH_V11_WRIST_IPOPT_VISUAL",
+            },
+            "valid_fraction": {
+                key: (count / self.samples if self.samples else 0.0)
+                for key, count in self.valid_counts.items()
             },
             "cameras": camera_summary,
         }
@@ -646,7 +885,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--g1-lcm-url",
         default=os.environ.get("G1_LCM_URL", "udpm://239.255.76.67:7667?ttl=1"),
-        help="G1 direct-LCM URL used for G1_ROBOT_STATE tau_est.",
+        help="G1 direct-LCM URL used for robot state and arm command packets.",
     )
     parser.add_argument("--robot-state-channel", default="G1_ROBOT_STATE")
     parser.add_argument("--robot-state-max-age-ms", type=float, default=100.0)
@@ -667,14 +906,20 @@ def parse_args() -> argparse.Namespace:
         default="PATH_V11_WRIST_EXPERIMENT_RECORD_CONTROL",
     )
     parser.add_argument(
-        "--brainco-dds-interface",
-        default=os.environ.get("BRAINCO_DDS_INTERFACE", ""),
-        help="DDS NIC for Revo2 command/state telemetry; defaults to BRAINCO_DDS_INTERFACE.",
+        "--dex1-dds-interface",
+        default=os.environ.get("DEX1_DDS_INTERFACE", ""),
+        help="DDS NIC for Dex1 command/state telemetry; defaults to DEX1_DDS_INTERFACE.",
     )
+    parser.add_argument("--dex1-max-age-ms", type=float, default=250.0)
+    parser.add_argument(
+        "--arm-command-channel", default="G1_PATH_UPPER_COMMAND"
+    )
+    parser.add_argument("--arm-command-max-age-ms", type=float, default=100.0)
+    parser.add_argument("--task", default="", help="Language instruction stored in summary.json.")
     parser.add_argument(
         "--hand-config",
         type=Path,
-        default=_BOOST_ROOT / "configs" / "hands" / "brainco_revo2.yaml",
+        default=_BOOST_ROOT / "configs" / "hands" / "dex1_1.yaml",
     )
     parser.add_argument(
         "--teleimager-relay-config",
@@ -689,22 +934,21 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-class BrainCoDDSObserver:
-    """Read-only subscriptions to Revo2 command and measured-state topics."""
+class Dex1DDSObserver:
+    """Read-only subscriptions to Dex1 command and measured-state topics."""
 
-    def __init__(self, interface: str, on_command, on_state) -> None:
+    def __init__(self, interface: str, topics: dict[str, dict[str, str]], on_command, on_state) -> None:
         if not interface:
-            raise RuntimeError("BRAINCO_DDS_INTERFACE is empty")
+            raise RuntimeError("DEX1_DDS_INTERFACE is empty")
         from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscriber
         from unitree_sdk2py.idl.unitree_go.msg.dds_ import MotorCmds_, MotorStates_
-        from boost.control.hand_mppi.revo2 import BRAINCO_COMMAND_TOPICS, BRAINCO_STATE_TOPICS
 
         ChannelFactoryInitialize(0, interface)
         self.subscribers = []
         for side in SIDES:
-            command_sub = ChannelSubscriber(BRAINCO_COMMAND_TOPICS[side], MotorCmds_)
+            command_sub = ChannelSubscriber(topics[side]["cmd"], MotorCmds_)
             command_sub.Init(self._command_callback(side, on_command), 1)
-            state_sub = ChannelSubscriber(BRAINCO_STATE_TOPICS[side], MotorStates_)
+            state_sub = ChannelSubscriber(topics[side]["state"], MotorStates_)
             state_sub.Init(self._state_callback(side, on_state), 1)
             self.subscribers.extend((command_sub, state_sub))
 
@@ -712,9 +956,13 @@ class BrainCoDDSObserver:
     def _command_callback(side: str, callback):
         def receive(message) -> None:
             try:
-                q = [float(item.q) for item in message.cmds]
-                if len(q) == 6 and np.isfinite(q).all():
-                    callback(side, q, time.monotonic())
+                commands = message.cmds
+                if len(commands) < 1:
+                    return
+                command = commands[0]
+                q_cmd, kp, kd = float(command.q), float(command.kp), float(command.kd)
+                if np.isfinite((q_cmd, kp, kd)).all():
+                    callback(side, q_cmd, kp, kd, time.monotonic())
             except (AttributeError, TypeError, ValueError):
                 return
         return receive
@@ -724,10 +972,11 @@ class BrainCoDDSObserver:
         def receive(message) -> None:
             try:
                 states = message.states
-                q = [float(item.q) for item in states]
-                dq = [float(item.dq) for item in states]
-                tau = [float(item.tau_est) for item in states]
-                if len(q) == len(dq) == len(tau) == 6 and np.isfinite(q + dq + tau).all():
+                if len(states) < 1:
+                    return
+                state = states[0]
+                q, dq, tau = float(state.q), float(state.dq), float(state.tau_est)
+                if np.isfinite((q, dq, tau)).all():
                     callback(side, q, dq, tau, time.monotonic())
             except (AttributeError, TypeError, ValueError):
                 return
@@ -744,10 +993,17 @@ def main() -> int:
         raise SystemExit("--duration-sec cannot be used with --event-toggle; press s again to stop")
     if float(args.robot_state_max_age_ms) <= 0.0:
         raise SystemExit("--robot-state-max-age-ms must be positive")
+    if float(args.arm_command_max_age_ms) <= 0.0:
+        raise SystemExit("--arm-command-max-age-ms must be positive")
+    if float(args.dex1_max_age_ms) <= 0.0:
+        raise SystemExit("--dex1-max-age-ms must be positive")
 
     try:
         import yaml
-        from boost.io.path_transport.g1_direct_protocol import unpack_robot_state
+        from boost.io.path_transport.g1_direct_protocol import (
+            unpack_robot_state,
+            unpack_upper_command,
+        )
         from remote_offload.wrist_d405_protocol_v11 import (
             WRIST_EXPERIMENT_RECORD_CONTROL_CHANNEL,
             WRIST_IPOPT_VISUAL_CHANNEL,
@@ -763,9 +1019,16 @@ def main() -> int:
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, stop_on_sigterm)
-    upper_body_torque = UpperBodyTorqueCache(
+    robot_state = RobotStateCache(
         max_age_sec=float(args.robot_state_max_age_ms) / 1000.0,
     )
+    arm_command = ArmCommandCache(
+        max_age_sec=float(args.arm_command_max_age_ms) / 1000.0,
+    )
+    dex1 = {
+        side: Dex1TelemetryCache(max_age_sec=float(args.dex1_max_age_ms) / 1000.0)
+        for side in SIDES
+    }
     bus = lcm.LCM(args.wifi_lcm_url)
     g1_bus = bus if args.g1_lcm_url == args.wifi_lcm_url else lcm.LCM(args.g1_lcm_url)
     recorder: ExperimentRecorder | None = None
@@ -773,12 +1036,12 @@ def main() -> int:
     completed_trials = 0
     last_control_key: tuple[int, int] | None = None
 
-    def print_summary(summary: dict[str, Any]) -> None:
+    def print_summary(summary: dict[str, Any], summary_path: Path) -> None:
         print(
             "[experiment-recorder] "
             f"samples={summary['samples']} elapsed={summary['elapsed_s']:.2f}s "
             f"ee_distance_total={summary['ee_distance_total_m']:.3f}m "
-            f"summary={summary['summary_path']}",
+            f"summary={summary_path}",
             flush=True,
         )
         for camera, stats in summary.get("cameras", {}).items():
@@ -797,7 +1060,7 @@ def main() -> int:
             return
         summary = current.close()
         completed_trials += 1
-        print_summary(summary)
+        print_summary(summary, current.summary_path)
 
     def start_trial() -> Path:
         nonlocal recorder
@@ -806,12 +1069,32 @@ def main() -> int:
             trial_dir,
             sample_hz=float(args.sample_hz),
             flush_every=int(args.flush_every),
-            upper_body_torque=upper_body_torque,
+            robot_state=robot_state,
+            arm_command=arm_command,
+            dex1=dex1,
             contact_config=contact_config,
             teleimager_relay_config=args.teleimager_relay_config,
+            task=args.task,
+            wrist_pose_frame=WRIST_POSE_FRAME,
             no_images=bool(args.no_images),
         )
         with recorder_lock:
+            for side in SIDES:
+                latest = dex1[side].latest()
+                if latest["command"] is not None:
+                    current.update_hand_command(
+                        side,
+                        latest["command"][0],
+                        latest["command_received_monotonic"],
+                    )
+                if latest["state"] is not None:
+                    current.update_hand_state(
+                        side,
+                        latest["state"][0],
+                        latest["state"][1],
+                        latest["state"][2],
+                        latest["state_received_monotonic"],
+                    )
             recorder = current
         print(f"[experiment-recorder] recording started: {trial_dir}", flush=True)
         return trial_dir
@@ -827,19 +1110,29 @@ def main() -> int:
 
     def on_robot_state(_channel: str, data: bytes) -> None:
         try:
-            upper_body_torque.update(unpack_robot_state(data))
+            robot_state.update(unpack_robot_state(data))
         except Exception as error:
             print(f"[experiment-recorder] robot-state packet rejected: {error}", file=sys.stderr)
 
-    def on_hand_command(side: str, q_cmd: list[float], received: float) -> None:
+    def on_arm_command(_channel: str, data: bytes) -> None:
+        try:
+            arm_command.update(unpack_upper_command(data))
+        except Exception as error:
+            print(f"[experiment-recorder] arm-command packet rejected: {error}", file=sys.stderr)
+
+    def on_hand_command(
+        side: str, q_cmd: float, kp: float, kd: float, received: float
+    ) -> None:
         with recorder_lock:
+            dex1[side].update_command(q_cmd, kp, kd, received)
             if recorder is not None:
                 recorder.update_hand_command(side, q_cmd, received)
 
     def on_hand_state(
-        side: str, q: list[float], dq: list[float], tau: list[float], received: float
+        side: str, q: float, dq: float, tau: float, received: float
     ) -> None:
         with recorder_lock:
+            dex1[side].update_state(q, dq, tau, received)
             if recorder is not None:
                 recorder.update_hand_state(side, q, dq, tau, received)
 
@@ -866,20 +1159,21 @@ def main() -> int:
 
     bus.subscribe(WRIST_IPOPT_VISUAL_CHANNEL, on_ipopt)
     g1_bus.subscribe(args.robot_state_channel, on_robot_state)
+    g1_bus.subscribe(args.arm_command_channel, on_arm_command)
     observer = None
     try:
-        observer = BrainCoDDSObserver(
-            str(args.brainco_dds_interface), on_hand_command, on_hand_state
+        observer = Dex1DDSObserver(
+            str(args.dex1_dds_interface), hand_config["topics"], on_hand_command, on_hand_state
         )
         print(
-            "[experiment-recorder] BrainCo DDS read-only telemetry subscribed on "
-            f"{args.brainco_dds_interface}: rt/brainco/{{left,right}}/{{cmd,state}}",
+            "[experiment-recorder] Dex1 DDS read-only telemetry subscribed on "
+            f"{args.dex1_dds_interface}: rt/dex1/{{left,right}}/{{cmd,state}}",
             flush=True,
         )
     except Exception as error:
         print(
-            f"[experiment-recorder] warning: BrainCo hand telemetry unavailable; "
-            f"hand CSV values will be null ({error})",
+            f"[experiment-recorder] warning: Dex1 hand telemetry unavailable; "
+            f"Dex1 values will have valid=0 ({error})",
             file=sys.stderr,
             flush=True,
         )
@@ -901,9 +1195,11 @@ def main() -> int:
         start_trial()
 
     print(
-        "[experiment-recorder] upper-body tau_est listening "
+        "[experiment-recorder] G1 robot state and arm command listening "
         f"channel={args.robot_state_channel} url={args.g1_lcm_url} "
-        f"max_age={float(args.robot_state_max_age_ms):.1f}ms",
+        f"robot_state_max_age={float(args.robot_state_max_age_ms):.1f}ms "
+        f"arm_command_channel={args.arm_command_channel} "
+        f"arm_command_max_age={float(args.arm_command_max_age_ms):.1f}ms",
         flush=True,
     )
     deadline = (

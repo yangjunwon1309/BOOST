@@ -13,15 +13,15 @@ the relocated copy and may change it independently of PATH.
 | `path_core/messaging/` | `boost/io/path_transport/` | PATH message schema, LCM protocol, and ZMQ transport |
 | `path_streaming/` | `boost/teleop/path_streaming/` | PICO/Galaxy XR input and PATH state-machine bridge |
 | `path_planning/` | `boost/control/arm/path_planning/` | G1 arm IK |
-| `g1_bridge/` | `boost/io/g1_bridge/` | G1 arm SDK bridge; hand commands are Revo2 DDS |
+| `g1_bridge/` | `boost/io/g1_bridge/` | G1 arm SDK bridge; Dex1 uses its own DDS publisher/server |
 | `perception/` | `services/pose_service/` | Wrist RGB-D, SAM3, geometry, and existing target publisher |
 | `path_deploy/scripts/` | `scripts/deploy/` | PATH direct-LCM deployment shim |
 
 The legacy intention package remains isolated because the existing PATH state
 machine imports it. Removing that behavior is a planned BOOST teleop change.
-The carried G1 bridge only understands the PATH arm packet and Dex1 flags; it
-does not implement BrainCo Revo2 commands. The G1 bridge publishes PATH arm
-targets on `rt/arm_sdk`; DreamWaQ merges them with its lower-body targets and
-is the sole hardware `rt/lowcmd` publisher. Thor's hand MPPI publishes Revo2
-targets over Unitree DDS, and the external BrainCo serial service owns the
-physical hands.
+The carried G1 bridge publishes PATH arm targets on `rt/arm_sdk`; DreamWaQ
+merges them with its lower-body targets and is the sole hardware `rt/lowcmd`
+publisher. Live Galaxy XR/PATH hand teleoperation uses
+`boost.control.dex1.publisher` on Thor and the user's `dex1_1_gripper_server`
+on G1 PC2. The separate Revo2 MPPI and MuJoCo paths remain available for their
+existing uses.

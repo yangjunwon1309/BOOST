@@ -1,8 +1,10 @@
 # BOOST
 
 BOOST is the research codebase for object-centric teleoperation and
-manipulation with a Unitree G1 and BrainCo Revo2 hands. The development scope
-and staged implementation plan are in [BOOST_dev_plan.md](BOOST_dev_plan.md).
+manipulation with a Unitree G1. Live Galaxy XR/PATH teleoperation uses Dex1-1
+grippers; the existing BrainCo Revo2 controller and MuJoCo paths remain
+available for their current uses. The development scope and staged
+implementation plan are in [BOOST_dev_plan.md](BOOST_dev_plan.md).
 
 The current source is a reorganized PATH-G1 starting point. The teleop state
 machine, XR streams, arm IK, G1 bridge, and wrist perception service have been
@@ -52,20 +54,41 @@ python scripts/boost_git.py --help.
 
 ## Galaxy XR hand teleoperation
 
-On Thor, start the combined hand-tracking/PATH/session recorder in an
-interactive terminal, then run Revo2 MPPI in a second terminal:
+On G1 PC2, the user starts the Dex1-1 server. Calibrate with the gripper closed
+when using its `-c` calibration option:
 
 ~~~bash
-pixi run -e thor-teleop path-teleop
+sudo ./dex1_1_gripper_server --network eth0
+~~~
+
+When calibration is needed, run `sudo ./dex1_1_gripper_server --network eth0 -c`
+with the gripper closed.
+
+On Thor, start the combined hand-tracking/PATH/recorder session in an
+interactive terminal, then run the Dex1 publisher in a second terminal:
+
+~~~bash
+DEX1_DDS_INTERFACE=eth0 pixi run -e thor-teleop path-teleop
 ~~~
 
 ~~~bash
-BRAINCO_DDS_INTERFACE=eth0 pixi run -e thor hand-mppi-publish
+DEX1_DDS_INTERFACE=eth0 pixi run -e thor-teleop dex1-publish
 ~~~
 
 After Galaxy XR hand tracking is connected, use `r` to start/resume, `s` to
-start or stop a wrist experiment recording, and `q` to stop. The G1 PATH
-adapter feeds `rt/arm_sdk`; target DreamWaQ owns `rt/lowcmd`. See
+start or stop a wrist experiment recording, and `q` to stop. `dex1-dry-run`
+prints the pinch mapping and measured gripper position without publishing.
+The optional `BOOST_TASK` environment variable is written to each trial's
+`summary.json`; leaving it unset or empty stores `"task": ""`.
+
+Recorder schema v4 writes flat columns for all 29 G1 joint states, the 14 PATH
+arm command joints, measured wrist poses and tracking errors, EE speed and
+cumulative distance, Dex1 command/state, contact snapshots, and camera frame
+indices. Trial images remain original TIM2 JPEGs under `images/`.
+
+The G1 PATH adapter feeds `rt/arm_sdk`; target DreamWaQ owns `rt/lowcmd`. See
+[configs/teleop/README.md](configs/teleop/README.md),
+[configs/hands/README.md](configs/hands/README.md),
 [docs/g1_installation.md](docs/g1_installation.md) and
 [docs/dreamwaq_integration.md](docs/dreamwaq_integration.md).
 Use `bash scripts/diagnose_g1_teleop_links.sh <peer-ip>` on Thor and G1 to

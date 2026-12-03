@@ -90,7 +90,7 @@ fi
 echo
 echo "--- Relevant runtime processes ---"
 if command -v pgrep >/dev/null 2>&1; then
-  runtime_processes="$(pgrep -af 'g1_lowlevel_bridge|run_dreamwaq|path_state_machine_bridge|galaxy_xr_manager_thread_server|record_wrist_experiment_v11|hand_mppi' || true)"
+  runtime_processes="$(pgrep -af 'g1_lowlevel_bridge|run_dreamwaq|path_state_machine_bridge|galaxy_xr_manager_thread_server|record_wrist_experiment_v11|hand_mppi|boost.control.dex1.publisher' || true)"
   if [[ -n "$runtime_processes" ]]; then
     printf '%s\n' "$runtime_processes"
   else

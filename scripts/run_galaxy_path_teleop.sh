@@ -39,18 +39,23 @@ trap cleanup EXIT INT TERM
 cd "$BOOST_ROOT"
 bash scripts/run_galaxy_xr_manager.sh &
 xr_pid=$!
+recorder_args=(
+  --wifi-lcm-url "$WIFI_LCM_URL"
+  --g1-lcm-url "$PATH_LCM_URL"
+  --output "$data_root/path_wrist_experiment.csv"
+  --dex1-dds-interface "$DEX1_DDS_INTERFACE"
+  --teleimager-relay-config "$BOOST_TELEIMAGER_RELAY_CONFIG"
+  --event-toggle
+)
+if [[ ${BOOST_TASK+x} ]]; then
+  recorder_args+=(--task "$BOOST_TASK")
+fi
 "$PATH_PYTHON" -u services/pose_service/tools/record_wrist_experiment_v11.py \
-  --wifi-lcm-url "$WIFI_LCM_URL" \
-  --g1-lcm-url "$PATH_LCM_URL" \
-  --output "$data_root/path_wrist_experiment.csv" \
-  --brainco-dds-interface "$BRAINCO_DDS_INTERFACE" \
-  --hand-config "$BOOST_ROOT/configs/hands/brainco_revo2.yaml" \
-  --teleimager-relay-config "$BOOST_TELEIMAGER_RELAY_CONFIG" \
-  --event-toggle &
+  "${recorder_args[@]}" &
 recorder_pid=$!
 
 echo "Galaxy XR hand teleop stack is starting. In this terminal: r=start/resume, s=record start/stop, q=stop and exit."
 echo "Teleop experiment trials: $data_root/path_wrist_experiment_NNN/"
-echo "The Revo2 hand publisher is a separate thor environment: BRAINCO_DDS_INTERFACE=eth0 pixi run -e thor hand-mppi-publish"
+echo "The Dex1-1 publisher is a separate terminal: DEX1_DDS_INTERFACE=eth0 pixi run -e thor-teleop dex1-publish"
 
 bash scripts/run_state_machine_bridge.sh "$@"

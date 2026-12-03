@@ -16,8 +16,18 @@ def main() -> int:
             f"Thor teleoperation environment requires ARM64; active machine is {machine}"
         )
 
-    for module_name in ("televuer", "unitree_sdk2py", "lcm", "pinocchio", "casadi"):
+    for module_name in (
+        "televuer",
+        "unitree_sdk2py",
+        "unitree_sdk2py.idl.unitree_go.msg.dds_",
+        "lcm",
+        "pinocchio",
+        "casadi",
+        "boost.control.dex1.publisher",
+    ):
         importlib.import_module(module_name)
+    from unitree_sdk2py.idl.unitree_go.msg.dds_ import MotorCmds_, MotorStates_
+    del MotorCmds_, MotorStates_
 
     print(f"python={sys.version.split()[0]} arch={machine}")
     for package in ("numpy", "televuer", "unitree-sdk2py", "pin", "casadi", "lcm"):

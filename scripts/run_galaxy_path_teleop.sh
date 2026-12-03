@@ -47,6 +47,9 @@ recorder_args=(
   --teleimager-relay-config "$BOOST_TELEIMAGER_RELAY_CONFIG"
   --event-toggle
 )
+if [[ ${APRILTAG_ENDPOINT+x} ]]; then
+  recorder_args+=(--apriltag-endpoint "$APRILTAG_ENDPOINT")
+fi
 if [[ ${BOOST_TASK+x} ]]; then
   recorder_args+=(--task "$BOOST_TASK")
 fi

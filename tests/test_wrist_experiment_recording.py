@@ -16,12 +16,14 @@ from boost.io.path_transport.g1_direct_protocol import (
     unpack_upper_command,
 )
 from services.pose_service.tools.record_wrist_experiment_v11 import (
+    APRILTAG_FIELDS,
     ARM_JOINT_NAMES_14,
     CSV_FIELDS,
     JOINT_NAMES_29,
     SCHEMA_VERSION,
     UPPER_BODY_JOINT_NAMES,
     ArmCommandCache,
+    ApriltagSubscriber,
     CameraImageWriter,
     Dex1TelemetryCache,
     ExperimentRecorder,
@@ -65,7 +67,13 @@ def _caches(received: float | None = None):
     return robot, arm, dex1
 
 
-def _recorder(tmp_path: Path, *, task: str = "") -> ExperimentRecorder:
+def _recorder(
+    tmp_path: Path,
+    *,
+    task: str = "",
+    trial_token: int = 0,
+    apriltag_endpoint: str = "",
+) -> ExperimentRecorder:
     robot, arm, dex1 = _caches()
     return ExperimentRecorder(
         tmp_path / "path_wrist_experiment_001",
@@ -83,6 +91,8 @@ def _recorder(tmp_path: Path, *, task: str = "") -> ExperimentRecorder:
         teleimager_relay_config=tmp_path / "unused.yaml",
         task=task,
         no_images=True,
+        trial_token=trial_token,
+        apriltag_endpoint=apriltag_endpoint,
     )
 
 
@@ -262,3 +272,141 @@ def test_fake_tim2_frame_is_saved_as_original_jpeg_and_indexed(tmp_path: Path) -
         }
     ]
     assert summary["left_wrist"]["saved_frames"] == 1
+
+
+def test_fake_apriltag_pub_messages_are_written_as_event_rows(tmp_path: Path) -> None:
+    import zmq
+
+    context = zmq.Context()
+    publisher = context.socket(zmq.PUB)
+    publisher.bind("tcp://127.0.0.1:*")
+    endpoint = publisher.getsockopt_string(zmq.LAST_ENDPOINT)
+    subscriber = ApriltagSubscriber(endpoint)
+    recorder = _recorder(
+        tmp_path,
+        trial_token=17,
+        apriltag_endpoint=endpoint,
+    )
+    subscriber.set_active_trial(17)
+    messages = (
+        {
+            "camera": "left_wrist_camera",
+            "frame_sequence": 10,
+            "capture_wall_time_us": 100,
+            "capture_monotonic_time_ns": 200,
+            "detect_wall_time_us": 300,
+            "detections": [
+                {
+                    "tag_id": 0,
+                    "object_id": "cup",
+                    "p": [0.1, 0.2, 0.3],
+                    "q_wxyz": [1.0, 0.0, 0.0, 0.0],
+                    "reproj_px": 0.4,
+                },
+                {
+                    "tag_id": 1,
+                    "object_id": "plate",
+                    "p": [0.4, 0.5, 0.6],
+                    "q_wxyz": [0.0, 1.0, 0.0, 0.0],
+                    "reproj_px": 0.5,
+                },
+            ],
+        },
+        {
+            "camera": "head_camera",
+            "frame_sequence": 11,
+            "capture_wall_time_us": 400,
+            "capture_monotonic_time_ns": 500,
+            "detect_wall_time_us": 600,
+            "detections": [],
+        },
+        {
+            "camera": "right_wrist_camera",
+            "frame_sequence": 12,
+            "capture_wall_time_us": 700,
+            "capture_monotonic_time_ns": 800,
+            "detect_wall_time_us": 900,
+            "detections": [
+                {
+                    "tag_id": 0,
+                    "object_id": "cup",
+                    "p": [0.7, 0.8, 0.9],
+                    "q_wxyz": [1.0, 0.0, 0.0, 0.0],
+                    "reproj_px": 0.6,
+                }
+            ],
+        },
+    )
+    try:
+        time.sleep(0.2)
+        for message in messages:
+            publisher.send_multipart(
+                (b"apriltag_poses", json.dumps(message).encode("utf-8"))
+            )
+        deadline = time.monotonic() + 2.0
+        while subscriber.received_count < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        events = subscriber.drain_for_trial(17)
+        assert len(events) == 3
+        for recv_wall_us, recv_monotonic_ns, message in events:
+            recorder.record_apriltag_message(message, recv_wall_us, recv_monotonic_ns)
+        summary = recorder.close()
+
+        with recorder.apriltag_output.open(newline="", encoding="utf-8") as stream:
+            rows = list(csv.DictReader(stream))
+        assert len(rows) == 4
+        assert tuple(rows[0].keys()) == APRILTAG_FIELDS
+        assert rows[0]["camera"] == "left_wrist_camera"
+        assert rows[0]["frame_sequence"] == "10"
+        assert rows[0]["tag_id"] == "0"
+        assert rows[0]["p_x"] == "0.1"
+        assert rows[1]["tag_id"] == "1"
+        assert rows[2]["camera"] == "head_camera"
+        assert rows[2]["tag_id"] == ""
+        assert rows[2]["p_x"] == ""
+        assert rows[3]["camera"] == "right_wrist_camera"
+        assert rows[3]["q_w"] == "1.0"
+        assert summary["apriltag"] == {
+            "endpoint": endpoint,
+            "messages": 3,
+            "queue_dropped": 0,
+            "per_camera": {
+                "left_wrist_camera": {"messages": 1, "detections": 2},
+                "head_camera": {"messages": 1, "detections": 0},
+                "right_wrist_camera": {"messages": 1, "detections": 1},
+            },
+            "per_tag": {
+                "0": {"object_id": "cup", "detections": 2},
+                "1": {"object_id": "plate", "detections": 1},
+            },
+        }
+    finally:
+        if not recorder.file.closed:
+            recorder.close()
+        subscriber.close()
+        publisher.close(linger=0)
+        context.term()
+
+
+def test_apriltag_message_received_outside_trial_is_not_saved(tmp_path: Path) -> None:
+    subscriber = ApriltagSubscriber("")
+    recorder = _recorder(tmp_path, trial_token=8)
+    message = {
+        "camera": "head_camera",
+        "frame_sequence": 21,
+        "detections": [{"tag_id": 0, "object_id": "cup"}],
+    }
+    subscriber._accept_packet(
+        b"apriltag_poses", json.dumps(message).encode("utf-8")
+    )
+    assert subscriber.drain_for_trial(8) == []
+    summary = recorder.close()
+    with recorder.apriltag_output.open(newline="", encoding="utf-8") as stream:
+        assert list(csv.DictReader(stream)) == []
+    assert summary["apriltag"]["messages"] == 0
+
+
+def test_empty_apriltag_endpoint_does_not_start_subscriber_thread() -> None:
+    subscriber = ApriltagSubscriber("")
+    assert subscriber.thread is None
+    subscriber.close()

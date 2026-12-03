@@ -163,6 +163,157 @@ CSV_FIELDS = (
     "right_hand_json",
 )
 
+APRILTAG_FIELDS = (
+    "recv_wall_time_us",
+    "recv_monotonic_ns",
+    "camera",
+    "frame_sequence",
+    "capture_wall_time_us",
+    "capture_monotonic_time_ns",
+    "detect_wall_time_us",
+    "tag_id",
+    "object_id",
+    "p_x",
+    "p_y",
+    "p_z",
+    "q_w",
+    "q_x",
+    "q_y",
+    "q_z",
+    "reproj_px",
+)
+
+
+def _default_apriltag_endpoint() -> str:
+    import yaml
+
+    topics_path = _BOOST_ROOT / "configs" / "teleop" / "zmq_topics.yaml"
+    topics = yaml.safe_load(topics_path.read_text(encoding="utf-8"))
+    return str(topics["apriltag_poses"]["connect"])
+
+
+class ApriltagSubscriber:
+    """Bounded, non-conflating event queue for AprilTag pose messages."""
+
+    def __init__(self, endpoint: str) -> None:
+        self.endpoint = str(endpoint)
+        self._queue: queue.Queue = queue.Queue(maxsize=1000)
+        self._state_lock = threading.Lock()
+        self._active_trial: int | None = None
+        self._queue_dropped: dict[int, int] = {}
+        self._received_count = 0
+        self._running = threading.Event()
+        self._socket = None
+        self._thread: threading.Thread | None = None
+        if self.endpoint:
+            self._running.set()
+            self._thread = threading.Thread(
+                target=self._run,
+                name="apriltag-subscriber",
+                daemon=True,
+            )
+            self._thread.start()
+
+    @property
+    def thread(self) -> threading.Thread | None:
+        return self._thread
+
+    @property
+    def received_count(self) -> int:
+        with self._state_lock:
+            return self._received_count
+
+    def set_active_trial(self, trial_token: int | None) -> None:
+        with self._state_lock:
+            self._active_trial = trial_token
+
+    def _accept_packet(
+        self,
+        topic: bytes,
+        payload: bytes,
+        recv_wall_time_us: int | None = None,
+        recv_monotonic_ns: int | None = None,
+    ) -> None:
+        if topic != b"apriltag_poses":
+            return
+        recv_wall_time_us = (
+            time.time_ns() // 1_000
+            if recv_wall_time_us is None else int(recv_wall_time_us)
+        )
+        recv_monotonic_ns = (
+            time.monotonic_ns()
+            if recv_monotonic_ns is None else int(recv_monotonic_ns)
+        )
+        with self._state_lock:
+            try:
+                message = json.loads(payload.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return
+            if not isinstance(message, dict) or not isinstance(message.get("detections"), list):
+                return
+            trial_token = self._active_trial
+            self._received_count += 1
+            try:
+                self._queue.put_nowait(
+                    (trial_token, recv_wall_time_us, recv_monotonic_ns, message)
+                )
+            except queue.Full:
+                if trial_token is not None:
+                    self._queue_dropped[trial_token] = (
+                        self._queue_dropped.get(trial_token, 0) + 1
+                    )
+
+    def _run(self) -> None:
+        import zmq
+
+        context = zmq.Context.instance()
+        self._socket = context.socket(zmq.SUB)
+        self._socket.setsockopt(zmq.SUBSCRIBE, b"apriltag_poses")
+        self._socket.setsockopt(zmq.RCVTIMEO, 200)
+        try:
+            self._socket.connect(self.endpoint)
+            while self._running.is_set():
+                try:
+                    parts = self._socket.recv_multipart()
+                except zmq.Again:
+                    continue
+                recv_wall_time_us = time.time_ns() // 1_000
+                recv_monotonic_ns = time.monotonic_ns()
+                if len(parts) == 2:
+                    self._accept_packet(
+                        parts[0], parts[1], recv_wall_time_us, recv_monotonic_ns
+                    )
+        except Exception as error:
+            print(
+                f"[experiment-recorder] AprilTag subscription stopped: {error}",
+                file=sys.stderr,
+                flush=True,
+            )
+        finally:
+            self._running.clear()
+            self._socket.close(linger=0)
+
+    def drain_for_trial(self, trial_token: int | None) -> list[tuple[int, int, dict[str, Any]]]:
+        events = []
+        while True:
+            try:
+                queued_token, recv_wall_us, recv_monotonic_ns, message = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            self._queue.task_done()
+            if trial_token is not None and queued_token == trial_token:
+                events.append((recv_wall_us, recv_monotonic_ns, message))
+        return events
+
+    def queue_dropped_for_trial(self, trial_token: int) -> int:
+        with self._state_lock:
+            return self._queue_dropped.get(trial_token, 0)
+
+    def close(self) -> None:
+        self._running.clear()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
 
 def _number(value: Any) -> float | None:
     try:
@@ -571,15 +722,29 @@ class ExperimentRecorder:
         task: str = "",
         wrist_pose_frame: str = WRIST_POSE_FRAME,
         no_images: bool = False,
+        apriltag_endpoint: str = "",
+        trial_token: int = 0,
     ) -> None:
         trial_dir.parent.mkdir(parents=True, exist_ok=True)
         trial_dir.mkdir(parents=False, exist_ok=False)
         self.trial_dir = trial_dir
         self.output = trial_dir / "data.csv"
+        self.apriltag_output = trial_dir / "apriltag.csv"
         self.summary_path = trial_dir / "summary.json"
         self.file = self.output.open("x", newline="", encoding="utf-8")
         self.writer = csv.DictWriter(self.file, fieldnames=CSV_FIELDS)
         self.writer.writeheader()
+        self.apriltag_file = self.apriltag_output.open("x", newline="", encoding="utf-8")
+        self.apriltag_writer = csv.DictWriter(
+            self.apriltag_file, fieldnames=APRILTAG_FIELDS
+        )
+        self.apriltag_writer.writeheader()
+        self.apriltag_endpoint = str(apriltag_endpoint)
+        self.trial_token = int(trial_token)
+        self.apriltag_messages = 0
+        self.apriltag_queue_dropped = 0
+        self.apriltag_per_camera: dict[str, dict[str, int]] = {}
+        self.apriltag_per_tag: dict[str, dict[str, Any]] = {}
         self.sample_period_sec = 1.0 / max(1.0, sample_hz)
         self.flush_every = max(1, flush_every)
         self.robot_state = robot_state
@@ -619,42 +784,12 @@ class ExperimentRecorder:
     def _start_image_input(self, relay_path: Path) -> None:
         self.image_writer = CameraImageWriter(self.trial_dir)
         try:
-            import yaml
+            from boost.io.teleimager_config import load_teleimager_config
             from teleop.utils.recording_image_client import RecordingImageClient
 
-            relay_path = relay_path if relay_path.is_absolute() else _BOOST_ROOT / relay_path
-            relay = yaml.safe_load(relay_path.read_text(encoding="utf-8"))
-            g1_host = str(os.environ.get("G1_TELEIMAGER_HOST", relay["g1_host"]))
-            camera_path = Path(os.environ.get(
-                "BOOST_TELEIMAGER_G1_CONFIG", relay["teleimager_config"]
-            ))
-            if not camera_path.is_absolute():
-                camera_path = _BOOST_ROOT / camera_path
-            camera_config = yaml.safe_load(camera_path.read_text(encoding="utf-8"))
-            camera_hosts = {name: g1_host for name in CAMERAS}
-
-            head_config_value = os.environ.get(
-                "BOOST_HEAD_TELEIMAGER_CONFIG",
-                relay.get("head_teleimager_config"),
+            camera_config, camera_hosts, camera_path, head_config_path = (
+                load_teleimager_config(relay_path, tuple(CAMERAS))
             )
-            head_config_path = None
-            if head_config_value:
-                head_config_path = Path(head_config_value)
-                if not head_config_path.is_absolute():
-                    head_config_path = _BOOST_ROOT / head_config_path
-                head_server_config = yaml.safe_load(
-                    head_config_path.read_text(encoding="utf-8")
-                )
-                head_camera = head_server_config.get("head_camera")
-                if not isinstance(head_camera, dict):
-                    raise ValueError(
-                        f"head Teleimager config has no head_camera section: {head_config_path}"
-                    )
-                camera_config["head_camera"] = head_camera
-                camera_hosts["head_camera"] = str(
-                    os.environ.get("BOOST_HEAD_TELEIMAGER_HOST")
-                    or relay.get("head_host", g1_host)
-                )
 
             enabled = tuple(
                 name for name, value in camera_config.items()
@@ -835,6 +970,62 @@ class ExperimentRecorder:
         if self.samples % self.flush_every == 0:
             self.file.flush()
 
+    def set_apriltag_queue_dropped(self, count: int) -> None:
+        self.apriltag_queue_dropped = int(count)
+
+    def record_apriltag_message(
+        self,
+        message: dict[str, Any],
+        recv_wall_time_us: int,
+        recv_monotonic_ns: int,
+    ) -> None:
+        camera = str(message.get("camera", ""))
+        common = {
+            "recv_wall_time_us": int(recv_wall_time_us),
+            "recv_monotonic_ns": int(recv_monotonic_ns),
+            "camera": camera,
+            "frame_sequence": message.get("frame_sequence"),
+            "capture_wall_time_us": message.get("capture_wall_time_us"),
+            "capture_monotonic_time_ns": message.get("capture_monotonic_time_ns"),
+            "detect_wall_time_us": message.get("detect_wall_time_us"),
+        }
+        detections = message["detections"]
+        if not detections:
+            self.apriltag_writer.writerow(
+                {**common, **{field: "" for field in APRILTAG_FIELDS[7:]}}
+            )
+        for detection in detections:
+            position = detection.get("p", [])
+            quaternion = detection.get("q_wxyz", [])
+            row = {
+                **common,
+                "tag_id": detection.get("tag_id", ""),
+                "object_id": detection.get("object_id", ""),
+                "p_x": position[0] if len(position) > 0 else "",
+                "p_y": position[1] if len(position) > 1 else "",
+                "p_z": position[2] if len(position) > 2 else "",
+                "q_w": quaternion[0] if len(quaternion) > 0 else "",
+                "q_x": quaternion[1] if len(quaternion) > 1 else "",
+                "q_y": quaternion[2] if len(quaternion) > 2 else "",
+                "q_z": quaternion[3] if len(quaternion) > 3 else "",
+                "reproj_px": detection.get("reproj_px", ""),
+            }
+            self.apriltag_writer.writerow(row)
+        self.apriltag_file.flush()
+        self.apriltag_messages += 1
+        camera_stats = self.apriltag_per_camera.setdefault(
+            camera, {"messages": 0, "detections": 0}
+        )
+        camera_stats["messages"] += 1
+        camera_stats["detections"] += len(detections)
+        for detection in detections:
+            tag_id = str(detection.get("tag_id", ""))
+            tag_stats = self.apriltag_per_tag.setdefault(
+                tag_id,
+                {"object_id": str(detection.get("object_id", "")), "detections": 0},
+            )
+            tag_stats["detections"] += 1
+
     def close(self) -> dict[str, Any]:
         camera_summary = {}
         if self.image_client is not None:
@@ -843,6 +1034,8 @@ class ExperimentRecorder:
             camera_summary = self.image_writer.close()
         self.file.flush()
         self.file.close()
+        self.apriltag_file.flush()
+        self.apriltag_file.close()
         now = time.monotonic()
         summary = {
             "schema_version": SCHEMA_VERSION,
@@ -872,6 +1065,13 @@ class ExperimentRecorder:
                 for key, count in self.valid_counts.items()
             },
             "cameras": camera_summary,
+            "apriltag": {
+                "endpoint": self.apriltag_endpoint,
+                "messages": self.apriltag_messages,
+                "queue_dropped": self.apriltag_queue_dropped,
+                "per_camera": self.apriltag_per_camera,
+                "per_tag": self.apriltag_per_tag,
+            },
         }
         self.summary_path.write_text(
             json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -925,6 +1125,11 @@ def parse_args() -> argparse.Namespace:
         "--teleimager-relay-config",
         type=Path,
         default=_BOOST_ROOT / "configs" / "teleop" / "teleimager_relay.yaml",
+    )
+    parser.add_argument(
+        "--apriltag-endpoint",
+        default=_default_apriltag_endpoint(),
+        help="AprilTag ZMQ endpoint; an empty string disables subscription.",
     )
     parser.add_argument(
         "--no-images",
@@ -1033,7 +1238,9 @@ def main() -> int:
     g1_bus = bus if args.g1_lcm_url == args.wifi_lcm_url else lcm.LCM(args.g1_lcm_url)
     recorder: ExperimentRecorder | None = None
     recorder_lock = threading.Lock()
+    apriltag_subscriber = ApriltagSubscriber(args.apriltag_endpoint)
     completed_trials = 0
+    trial_token_counter = 0
     last_control_key: tuple[int, int] | None = None
 
     def print_summary(summary: dict[str, Any], summary_path: Path) -> None:
@@ -1055,6 +1262,17 @@ def main() -> int:
         nonlocal recorder, completed_trials
         with recorder_lock:
             current = recorder
+            if current is not None:
+                apriltag_subscriber.set_active_trial(None)
+                for recv_wall_us, recv_monotonic_ns, message in (
+                    apriltag_subscriber.drain_for_trial(current.trial_token)
+                ):
+                    current.record_apriltag_message(
+                        message, recv_wall_us, recv_monotonic_ns
+                    )
+                current.set_apriltag_queue_dropped(
+                    apriltag_subscriber.queue_dropped_for_trial(current.trial_token)
+                )
             recorder = None
         if current is None:
             return
@@ -1063,8 +1281,9 @@ def main() -> int:
         print_summary(summary, current.summary_path)
 
     def start_trial() -> Path:
-        nonlocal recorder
+        nonlocal recorder, trial_token_counter
         trial_dir = _next_indexed_output(args.output)
+        trial_token_counter += 1
         current = ExperimentRecorder(
             trial_dir,
             sample_hz=float(args.sample_hz),
@@ -1077,6 +1296,8 @@ def main() -> int:
             task=args.task,
             wrist_pose_frame=WRIST_POSE_FRAME,
             no_images=bool(args.no_images),
+            apriltag_endpoint=args.apriltag_endpoint,
+            trial_token=trial_token_counter,
         )
         with recorder_lock:
             for side in SIDES:
@@ -1095,7 +1316,9 @@ def main() -> int:
                         latest["state"][2],
                         latest["state_received_monotonic"],
                     )
+            apriltag_subscriber.drain_for_trial(None)
             recorder = current
+            apriltag_subscriber.set_active_trial(current.trial_token)
         print(f"[experiment-recorder] recording started: {trial_dir}", flush=True)
         return trial_dir
 
@@ -1208,6 +1431,20 @@ def main() -> int:
     try:
         while deadline is None or time.monotonic() < deadline:
             bus.handle_timeout(20)
+            with recorder_lock:
+                current = recorder
+                if current is None:
+                    apriltag_subscriber.drain_for_trial(None)
+                else:
+                    for recv_wall_us, recv_monotonic_ns, message in (
+                        apriltag_subscriber.drain_for_trial(current.trial_token)
+                    ):
+                        current.record_apriltag_message(
+                            message, recv_wall_us, recv_monotonic_ns
+                        )
+                    current.set_apriltag_queue_dropped(
+                        apriltag_subscriber.queue_dropped_for_trial(current.trial_token)
+                    )
             if g1_bus is not bus:
                 for _ in range(32):
                     if g1_bus.handle_timeout(0) <= 0:
@@ -1218,6 +1455,7 @@ def main() -> int:
         if "lcm_handle_timeout() returned -1" not in str(error):
             raise
     close_trial()
+    apriltag_subscriber.close()
     return 0 if completed_trials else 1
 
 

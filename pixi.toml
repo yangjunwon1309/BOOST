@@ -185,6 +185,8 @@ CYCLONEDDS_HOME = "$CONDA_PREFIX"
 path-state = { cmd = "bash scripts/run_state_machine_bridge.sh", description = "Run PATH arm IK and Televuer pose bridge on Thor" }
 galaxy-xr = { cmd = "bash scripts/run_galaxy_xr_manager.sh", description = "Run the Galaxy XR/Televuer service on Thor" }
 path-teleop = { cmd = "bash scripts/run_galaxy_path_teleop.sh", description = "Run Galaxy XR hand tracking, PATH, terminal r/s/q, and wrist experiment recording" }
+apriltag-track = { cmd = "bash scripts/run_apriltag_tracker.sh", description = "Track configured AprilTags from TIM2 streams and publish camera-frame poses" }
+apriltag-dry-run = { cmd = "bash scripts/run_apriltag_tracker.sh --dry-run", description = "Inspect AprilTag detections from TIM2 streams without publishing" }
 dex1-publish = { cmd = "bash scripts/run_dex1_thor.sh", description = "Publish Televuer pinch commands to Dex1-1 on Thor" }
 dex1-dry-run = { cmd = "python -m boost.control.dex1.publisher", description = "Inspect Televuer pinch mapping and Dex1-1 state without publishing" }
 inspect-xr-stream = { cmd = "python scripts/inspect_galaxy_xr_stream.py", description = "Inspect Galaxy XR wrist and hand frames arriving at Thor ZMQ port 5566" }

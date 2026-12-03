@@ -86,6 +86,41 @@ arm command joints, measured wrist poses and tracking errors, EE speed and
 cumulative distance, Dex1 command/state, contact snapshots, and camera frame
 indices. Trial images remain original TIM2 JPEGs under `images/`.
 
+## AprilTag camera poses
+
+`configs/perception/apriltag.yaml` supplies the tag family, tag ids and object
+labels, physical square sizes, camera intrinsics, optional crop, and the
+15 Hz-per-camera processing limit. Replace each used camera's `fx`, `fy`,
+`cx`, and `cy` before starting the tracker. Intrinsics use the image pixels
+received over TIM2. For a 180-degree image rotation, transform the sensor
+principal point with `cx' = W - 1 - cx` and `cy' = H - 1 - cy`; `fx` and `fy`
+stay the same. A configured crop shifts `cx` and `cy` by its `x0` and `y0`.
+
+The G1 Teleimager preset `hbvcam_4m2214hd_g1.yaml` specifies 30 FPS, a
+1280x480 binocular head image at rotation 0, 640x480 wrist images, left wrist
+rotation 180, and right wrist rotation 0. `image_server.py` applies configured
+rotation to captured frames before encoding the recording stream. The Thor
+head preset `dex1_cam_nature_head_stereo.yaml` specifies a 1280x480, 30 FPS
+side-by-side stereo image, 640x480 per eye, at rotation 0. Its OpenCV camera
+path forwards the full captured frame after applying its configured rotation;
+the eye order for that physical USB camera is not identified in these files.
+The separate IsaacSim binocular
+path in `image_server.py` joins its named `left` image before its `right`
+image. The configured head crop selects the first 640x480 pixels, as required
+by the default single-eye setting; confirm that the physical camera's first
+half is its left eye before using it as such.
+
+The tracker reports camera optical-frame `T_cam_tag` only (x right, y down,
+z forward). For `SOLVEPNP_IPPE_SQUARE`, tag coordinates are centered on the
+square and corners are ordered `(-s/2,+s/2,0)`, `(+s/2,+s/2,0)`,
+`(+s/2,-s/2,0)`, `(-s/2,-s/2,0)`. Start it in a separate Thor terminal with
+`pixi run -e thor-teleop apriltag-dry-run` to inspect detections, or
+`pixi run -e thor-teleop apriltag-track` to publish `apriltag_poses` at
+`tcp://*:5568`. With the tracker publishing, `path-teleop` records received
+pose events to each active trial's `apriltag.csv`; the 50 Hz `data.csv` schema
+stays unchanged. Set `APRILTAG_ENDPOINT=""` for `path-teleop` to disable its
+AprilTag subscriber.
+
 The G1 PATH adapter feeds `rt/arm_sdk`; target DreamWaQ owns `rt/lowcmd`. See
 [configs/teleop/README.md](configs/teleop/README.md),
 [configs/hands/README.md](configs/hands/README.md),

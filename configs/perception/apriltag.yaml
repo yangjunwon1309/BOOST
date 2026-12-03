@@ -1,0 +1,51 @@
+# TIM2 input frames are already in the image_server output orientation.
+# hbvcam_4m2214hd_g1.yaml configures head_camera 1280x480 at 30 FPS and rotation
+# 0, left_wrist_camera 640x480 at 30 FPS and rotation 180, and
+# right_wrist_camera 640x480 at 30 FPS and rotation 0. image_server applies
+# configured rotation after capture and
+# before JPEG/TIM2 publication (image_server.py:1228, 1401, 1673-1676).
+# Enter intrinsics in the received stream coordinates. For the left wrist's
+# 180-degree stream, transform sensor cx,cy to W-1-cx,H-1-cy; fx,fy stay fixed.
+# dex1_cam_nature_head_stereo.yaml configures a 1280x480 side-by-side head
+# stream, 30 FPS, each eye 640x480, rotation 0. image_server.py's IsaacSim binocular
+# path concatenates left then right (1463-1471); OpenCVCamera forwards the full
+# sensor frame (1397-1409), so that code does not independently establish the
+# physical USB camera's eye order. The default crop below selects x=0..639.
+family: tag36h11
+rate_hz: 15.0
+publish:
+  bind: tcp://*:5568
+  topic: apriltag_poses
+
+tags:
+  0: {object_id: cup, size_m: 0.040}
+  1: {object_id: plate, size_m: 0.040}
+
+cameras:
+  left_wrist_camera:
+    width: 640
+    height: 480
+    fx: null
+    fy: null
+    cx: null
+    cy: null
+    dist: [0, 0, 0, 0, 0]
+    crop: null
+  right_wrist_camera:
+    width: 640
+    height: 480
+    fx: null
+    fy: null
+    cx: null
+    cy: null
+    dist: [0, 0, 0, 0, 0]
+    crop: null
+  head_camera:
+    width: 1280
+    height: 480
+    fx: null
+    fy: null
+    cx: null
+    cy: null
+    dist: [0, 0, 0, 0, 0]
+    crop: [0, 0, 640, 480]

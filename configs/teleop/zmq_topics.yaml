@@ -14,6 +14,10 @@ path_shared_hand_selection:
   bind: "tcp://*:5567"
   connect: "tcp://127.0.0.1:5567"
   topic: "path_shared_control_hand"
+apriltag_poses:
+  bind: "tcp://*:5568"
+  connect: "tcp://127.0.0.1:5568"
+  topic: "apriltag_poses"
 path_direct_control:
   transport: "lcm"
   thor_to_g1_url: "udpm://239.255.76.67:7667?ttl=1"

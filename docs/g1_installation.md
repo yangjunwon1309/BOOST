@@ -8,6 +8,8 @@ connect to a physical robot.
 For the short live bring-up sequence from multicast routing through USB cleanup
 and Galaxy XR/Revo2 startup, see
 [g1_thor_galaxy_xr_revo2_runbook.md](g1_thor_galaxy_xr_revo2_runbook.md).
+For the AprilTag pose stream, Dex1-1 grippers, and PATH trial recording, see
+[g1_thor_galaxy_xr_apriltag_runbook.md](g1_thor_galaxy_xr_apriltag_runbook.md).
 
 ## Mutually exclusive arm command routes
 

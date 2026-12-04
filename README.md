@@ -119,7 +119,8 @@ square and corners are ordered `(-s/2,+s/2,0)`, `(+s/2,+s/2,0)`,
 `tcp://*:5568`. With the tracker publishing, `path-teleop` records received
 pose events to each active trial's `apriltag.csv`; the 50 Hz `data.csv` schema
 stays unchanged. Set `APRILTAG_ENDPOINT=""` for `path-teleop` to disable its
-AprilTag subscriber.
+AprilTag subscriber. The full G1/Thor terminal order is in the
+[AprilTag + Dex1 runbook](docs/g1_thor_galaxy_xr_apriltag_runbook.md).
 
 The G1 PATH adapter feeds `rt/arm_sdk`; target DreamWaQ owns `rt/lowcmd`. See
 [configs/teleop/README.md](configs/teleop/README.md),

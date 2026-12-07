@@ -62,6 +62,7 @@ if command -v pgrep >/dev/null 2>&1 && pgrep -af 'run_dreamwaq\.py|dreamwaq-g1-2
 fi
 
 network_interface="${G1_NETWORK_INTERFACE:-eth0}"
+hand_backend="${G1_HAND_BACKEND:-dex1}"
 pids=()
 cleanup() {
   local status=$?
@@ -72,14 +73,15 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "Starting PATH arm/state adapter on $network_interface; it publishes rt/arm_sdk only."
+echo "Start the Dex1 server before the G1 bridge. Set G1_HAND_BACKEND=none when no Dex1 server is available."
+echo "Starting PATH arm/state adapter on $network_interface with hand backend $hand_backend."
 G1_BRIDGE_LIVE=1 bash "$BOOST_ROOT/boost/io/g1_bridge/run.sh" \
-  "$network_interface" &
+  "$network_interface" --hand-backend "$hand_backend" &
 pids+=("$!")
-sleep 1
+sleep 6
 if ! kill -0 "${pids[0]}" 2>/dev/null; then
   wait "${pids[0]}" 2>/dev/null || true
-  echo "PATH arm/state adapter exited; DreamWaQ will not be started without the bridge." >&2
+  echo "PATH arm/state adapter exited; DreamWaQ will not be started without the bridge and selected hand backend." >&2
   exit 1
 fi
 

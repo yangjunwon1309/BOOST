@@ -1,0 +1,80 @@
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+from boost.io.path_transport.g1_direct_protocol import (
+    pack_upper_command,
+    unpack_upper_command,
+)
+from boost.teleop.path_streaming.path_state_machine_bridge import (
+    hand_control_from_fields,
+)
+
+
+def _pico_grip_active():
+    bridge_path = (
+        Path(__file__).resolve().parents[1]
+        / "boost"
+        / "teleop"
+        / "path_streaming"
+        / "path_state_machine_bridge.py"
+    )
+    tree = ast.parse(bridge_path.read_text(encoding="utf-8"))
+    function = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "pico_grip_active"
+    )
+    namespace = {
+        "args": SimpleNamespace(pico_hand_timeout_sec=0.20),
+        "latest_hand_us": 0,
+        "latest_hand_meta": {},
+    }
+    module = ast.Module(body=[function], type_ignores=[])
+    exec(compile(ast.fix_missing_locations(module), str(bridge_path), "exec"), namespace)
+    return namespace["pico_grip_active"], namespace
+
+
+def test_pico_trigger_grip_threshold_and_packet_timeout() -> None:
+    grip_active, state = _pico_grip_active()
+    state["latest_hand_us"] = 1_000_000
+
+    state["latest_hand_meta"] = {"left_trigger": 0.6}
+    assert grip_active("left", 1_000_001)
+    state["latest_hand_meta"] = {"left_trigger": 0.4}
+    assert not grip_active("left", 1_000_001)
+    state["latest_hand_meta"] = {"left_grip": 0.6}
+    assert grip_active("left", 1_000_001)
+    assert not grip_active("left", 1_200_001)
+
+
+def test_hand_control_fields_and_pdu1_grip_flag_round_trip() -> None:
+    fields = {
+        "left_trigger": np.array([0.6], dtype=np.float32),
+        "right_trigger": np.array([0.4], dtype=np.float32),
+        "left_grip": np.array([0.1], dtype=np.float32),
+        "right_grip": np.array([0.7], dtype=np.float32),
+    }
+    assert hand_control_from_fields(fields) == {
+        "left_trigger": 0.6,
+        "right_trigger": 0.4,
+        "left_grip": 0.1,
+        "right_grip": 0.7,
+    }
+
+    packet = pack_upper_command(
+        sequence=7,
+        timestamp_us=123456,
+        q_arm=np.zeros(14),
+        dq_arm=np.zeros(14),
+        tau_arm=np.zeros(14),
+        left_grip=True,
+        right_grip=False,
+    )
+    command = unpack_upper_command(packet)
+    assert command.left_grip
+    assert not command.right_grip

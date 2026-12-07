@@ -8,7 +8,6 @@ the arms on stop, and ``q`` saves any active trial and exits.
   XR hands       -> tcp://127.0.0.1:5566/vr_pose_debug
   PATH -> G1     -> LCM G1_PATH_UPPER_COMMAND
   G1 -> PATH     -> LCM G1_ROBOT_STATE
-  PATH -> Dex1    -> DDS rt/dex1/{left,right}/cmd (when enabled)
   Recording      -> LCM PATH_V11_WRIST_EXPERIMENT_RECORD_CONTROL
   Telemetry      -> tcp://*:5560/path_qp_reference
 """
@@ -28,7 +27,6 @@ import time
 import tty
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import lcm
 import numpy as np
@@ -36,8 +34,6 @@ import zmq
 import yaml
 
 from boost.io.path_transport.zmq_wire import unpack_pose_message
-from boost.io.path_transport.televuer_hand_frame import decode_televuer_frame
-from boost.control.dex1.publisher import Dex1DDS, Dex1SideController
 
 from boost.teleop.legacy.intention.action_blending import (
     LEFT_WRIST_LINK,
@@ -156,14 +152,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--xr-reacquire-gap-s", type=float, default=None)
     parser.add_argument("--xr-tracking-hold-s", type=float, default=None)
     parser.add_argument("--pico-hand-timeout-sec", type=float, default=0.20)
-    parser.add_argument(
-        "--dex1-dds-interface",
-        default="",
-        help=(
-            "Enable Dex1-1 gripper commands from Televuer landmarks on this DDS "
-            "network interface; omit to leave hand DDS disabled."
-        ),
-    )
     parser.add_argument("--pico-body-gap-hold-ms", type=float, default=200.0)
     parser.add_argument("--xr-future-tolerance-ms", type=float, default=100.0)
     parser.add_argument(
@@ -1055,35 +1043,6 @@ def main() -> int:
             "PATH requires CasADi/IPOPT arm ownership; "
             "--no-arm-nonlinear-ik-enabled is not supported."
         )
-    dex1_config: dict[str, Any] | None = None
-    dex1_controllers: dict[str, Dex1SideController] = {}
-    dex1_dds: Dex1DDS | None = None
-    dex1_input_sequence: int | None = None
-    dex1_input_timestamp: float | None = None
-    dex1_last_input_error = ""
-    dex1_stop = threading.Event()
-    dex1_thread: threading.Thread | None = None
-    if args.dex1_dds_interface:
-        if args.dex1_dds_interface in {"lo", "lo0"}:
-            raise ValueError("Dex1 DDS requires the G1 network interface, not loopback")
-        dex1_config_path = (
-            Path(__file__).resolve().parents[3] / "configs" / "hands" / "dex1_1.yaml"
-        )
-        with dex1_config_path.open("r", encoding="utf-8") as stream:
-            dex1_config = yaml.safe_load(stream)
-        dex1_controllers = {
-            side: Dex1SideController(dex1_config) for side in ("left", "right")
-        }
-        dex1_dds = Dex1DDS(
-            args.dex1_dds_interface,
-            dex1_config["topics"],
-            dex1_controllers,
-            publish=True,
-            command_config=dex1_config["command"],
-        )
-        dex1_rate_hz = float(dex1_config["command"]["rate_hz"])
-        if not np.isfinite(dex1_rate_hz) or dex1_rate_hz <= 0.0:
-            raise ValueError("Dex1 command rate_hz must be positive and finite")
     ctx = zmq.Context.instance()
 
     def make_xr_sub(
@@ -1579,87 +1538,15 @@ def main() -> int:
 
     def remember_pico_hand_fields(raw: bytes, topic: str, rx_us: int) -> None:
         nonlocal latest_hand_us, latest_hand_meta
-        nonlocal dex1_input_sequence, dex1_input_timestamp, dex1_last_input_error
         try:
             fields = parse_packed_fields(raw, topic)
         except Exception:
             return
         meta = hand_control_from_fields(fields)
-        if meta:
-            latest_hand_meta.update(meta)
-            latest_hand_us = int(rx_us)
-        if dex1_dds is None or dex1_config is None:
+        if not meta:
             return
-        input_config = dex1_config["input"]
-        try:
-            frame = decode_televuer_frame(
-                raw,
-                topic=str(input_config["topic"]),
-                expected_schema_version=int(input_config["schema_version"]),
-                expected_coordinate_frame=int(input_config["coordinate_frame"]),
-                expected_joint_count=int(input_config["joint_count"]),
-                stale_timeout_sec=float(input_config["stale_timeout_sec"]),
-                future_tolerance_sec=float(input_config["future_tolerance_sec"]),
-            )
-            if frame.sequence == dex1_input_sequence or (
-                dex1_input_timestamp is not None
-                and frame.timestamp_monotonic <= dex1_input_timestamp
-            ):
-                return
-            dex1_input_sequence = frame.sequence
-            dex1_input_timestamp = frame.timestamp_monotonic
-            dex1_last_input_error = ""
-            for side, points in frame.hands.items():
-                if points is not None:
-                    dex1_controllers[side].update_hand(
-                        points,
-                        frame.timestamp_monotonic,
-                    )
-        except (KeyError, TypeError, ValueError) as error:
-            message = str(error)
-            if message != dex1_last_input_error:
-                log(f"Dex1 hand frame rejected: {message}")
-                dex1_last_input_error = message
-
-    def dex1_command_loop() -> None:
-        if dex1_dds is None or dex1_config is None:
-            return
-        period_s = 1.0 / dex1_rate_hz
-        next_tick = time.monotonic()
-        next_report = next_tick
-        last_publish_error = ""
-        while not dex1_stop.is_set():
-            now = time.monotonic()
-            for side, controller in dex1_controllers.items():
-                q_cmd = controller.tick(now)
-                if q_cmd is None:
-                    continue
-                try:
-                    dex1_dds.publish(side, q_cmd)
-                    last_publish_error = ""
-                except Exception as error:
-                    message = str(error)
-                    if message != last_publish_error:
-                        log(f"Dex1 {side} DDS publish failed: {message}")
-                        last_publish_error = message
-            if now >= next_report:
-                states = []
-                for side, controller in dex1_controllers.items():
-                    d_cm, _q_raw, q_cmd, q_meas = controller.debug_values()
-                    states.append(
-                        f"{side}:d={float('nan') if d_cm is None else d_cm:.1f}cm "
-                        f"q={float('nan') if q_cmd is None else q_cmd:.2f}/"
-                        f"{float('nan') if q_meas is None else q_meas:.2f}rad"
-                    )
-                log(
-                    f"Dex1 DDS {args.dex1_dds_interface} "
-                    f"{dex1_rate_hz:.0f}Hz; " + " ".join(states)
-                )
-                next_report = now + 1.0
-            next_tick += period_s
-            if next_tick < now - period_s:
-                next_tick = now + period_s
-            dex1_stop.wait(max(0.0, next_tick - time.monotonic()))
+        latest_hand_meta.update(meta)
+        latest_hand_us = int(rx_us)
 
     def pico_grip_active(side: str, tick_us: int) -> bool:
         """Return the latest valid binary pinch/grip request from hand tracking."""
@@ -1881,18 +1768,7 @@ def main() -> int:
     else:
         log("terminal keys unavailable; run PATH-state in an interactive terminal")
     log(f"QP reference gate initial state: {'ON' if qp_reference_enabled else 'OFF'}")
-    log("PATH publishes arm joints; DreamWaQ owns base, legs, and waist")
-    if dex1_dds is not None:
-        log(
-            f"Dex1 hand control enabled: DDS interface={args.dex1_dds_interface}, "
-            f"topics={dex1_config['topics']}"
-        )
-        dex1_thread = threading.Thread(
-            target=dex1_command_loop,
-            name="path-dex1-dds",
-            daemon=True,
-        )
-        dex1_thread.start()
+    log("PATH publishes arm joints only; DreamWaQ owns base, legs, and waist")
 
     next_deadline = time.monotonic()
     try:
@@ -2974,9 +2850,8 @@ def main() -> int:
                             q_arm=q_direct[ARM_START:ARM_START + 14],
                             dq_arm=np.zeros(14, dtype=np.float64),
                             tau_arm=tau_direct[ARM_START:ARM_START + 14],
-                            # Hand pinch values share the fresh XR pose packet;
-                            # the G1 arm bridge ignores grip flags, while the
-                            # separate Revo2 MPPI process owns finger targets.
+                            # Pico sets each grip bit while trigger or grip is
+                            # >= 0.5; the G1 bridge maps it to Dex1 close/open.
                             left_grip=direct_left_grip,
                             right_grip=direct_right_grip,
                         ),
@@ -3237,16 +3112,6 @@ def main() -> int:
     except KeyboardInterrupt:
         return 0
     finally:
-        if dex1_dds is not None:
-            dex1_stop.set()
-            if dex1_thread is not None:
-                dex1_thread.join(timeout=1.0)
-            for side, controller in dex1_controllers.items():
-                if controller.q_cmd is not None:
-                    try:
-                        dex1_dds.publish(side, controller.q_cmd)
-                    except Exception as error:
-                        log(f"Dex1 {side} final DDS publish failed: {error}")
         xr_hand_stream.close()
         state_sub.close()
         qp.close()

@@ -37,7 +37,21 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 cd "$BOOST_ROOT"
-bash scripts/run_galaxy_xr_manager.sh &
+xr_device="${BOOST_XR_DEVICE:-pico}"
+case "$xr_device" in
+  pico)
+    xr_manager=(bash scripts/run_pico_xr_manager.sh)
+    ;;
+  galaxy)
+    xr_manager=(bash scripts/run_galaxy_xr_manager.sh)
+    ;;
+  *)
+    echo "BOOST_XR_DEVICE must be 'pico' or 'galaxy' (got '$xr_device')." >&2
+    exit 2
+    ;;
+esac
+echo "Starting XR device manager: $xr_device"
+"${xr_manager[@]}" &
 xr_pid=$!
 recorder_args=(
   --wifi-lcm-url "$WIFI_LCM_URL"
@@ -57,8 +71,8 @@ fi
   "${recorder_args[@]}" &
 recorder_pid=$!
 
-echo "Galaxy XR hand teleop stack is starting. In this terminal: r=start/resume, s=record start/stop, q=stop and exit."
+echo "XR teleop stack ($xr_device) is starting. In this terminal: r=start/resume, s=record start/stop, q=stop and exit."
 echo "Teleop experiment trials: $data_root/path_wrist_experiment_NNN/"
-echo "PATH bridge publishes Dex1 pinch commands on DDS interface $DEX1_DDS_INTERFACE. Do not run dex1-publish at the same time."
+echo "Dex1-1 is controlled by the G1 bridge from PDU1 grip bits. Do not run dex1-publish at the same time."
 
-bash scripts/run_state_machine_bridge.sh --dex1-dds-interface "$DEX1_DDS_INTERFACE" "$@"
+bash scripts/run_state_machine_bridge.sh "$@"

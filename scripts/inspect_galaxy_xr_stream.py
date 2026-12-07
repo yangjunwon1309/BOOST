@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect the Galaxy XR manager's local ZMQ wrist/hand stream on Thor."""
+"""Inspect the XR manager's local ZMQ wrist/controller stream on Thor."""
 
 from __future__ import annotations
 
@@ -60,6 +60,10 @@ def _describe(raw: bytes, topic: str) -> dict[str, object]:
         "right_wrist": _wrist(fields, "right", targets_valid),
         "left_hand": _hand(fields, 0, "left"),
         "right_hand": _hand(fields, 1, "right"),
+        "left_trigger": float(_last_scalar(fields, "left_trigger", 0.0)),
+        "right_trigger": float(_last_scalar(fields, "right_trigger", 0.0)),
+        "left_grip": float(_last_scalar(fields, "left_grip", 0.0)),
+        "right_grip": float(_last_scalar(fields, "right_grip", 0.0)),
     }
 
 
@@ -68,7 +72,7 @@ def main() -> int:
     parser.add_argument(
         "--endpoint",
         default=os.environ.get("PATH_XR_HAND_ENDPOINT", "tcp://127.0.0.1:5566"),
-        help="Galaxy XR manager ZMQ PUB endpoint (default: Thor localhost:5566)",
+        help="XR manager ZMQ PUB endpoint (default: Thor localhost:5566)",
     )
     parser.add_argument("--topic", default="vr_pose_debug")
     parser.add_argument("--report-period", type=float, default=1.0)
@@ -88,7 +92,7 @@ def main() -> int:
 
     print(
         f"[XR-stream] SUB {args.endpoint}/{args.topic}; "
-        "waiting for Galaxy XR manager frames (Ctrl+C to stop)",
+        "waiting for XR manager frames (Ctrl+C to stop)",
         flush=True,
     )
     last_report = time.monotonic()
@@ -128,6 +132,8 @@ def main() -> int:
                         f"session={latest['session']} frame={latest['frame']} "
                         f"source_age={age_text} targets_valid={int(latest['targets_valid'])} "
                         f"wrist_L={latest['left_wrist']} wrist_R={latest['right_wrist']} "
+                        f"trigger_L/R={latest['left_trigger']:.2f}/{latest['right_trigger']:.2f} "
+                        f"grip_L/R={latest['left_grip']:.2f}/{latest['right_grip']:.2f} "
                         f"hand_valid_L={latest['left_hand']} hand_valid_R={latest['right_hand']}"
                     )
                 receive_age = (

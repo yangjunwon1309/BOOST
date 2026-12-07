@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import importlib
 import importlib.metadata
+import os
 import platform
 import sys
+from pathlib import Path
 
 
 def main() -> int:
@@ -15,6 +17,22 @@ def main() -> int:
         raise SystemExit(
             f"Thor teleoperation environment requires ARM64; active machine is {machine}"
         )
+
+    project_root = Path(__file__).resolve().parents[1]
+    xrobotoolkit_root = Path(
+        os.environ.get(
+            "PATH_XROBO_ROOT",
+            str(project_root / "external" / "XRoboToolkit-PC-Service-Pybind_X86_and_ARM64"),
+        )
+    )
+    try:
+        importlib.import_module("xrobotoolkit_sdk")
+    except ImportError as error:
+        raise SystemExit(
+            "xrobotoolkit_sdk import failed. Check the XRoboToolkit Python module "
+            f"and shared libraries under {xrobotoolkit_root / 'build'}; "
+            "set PATH_XROBO_ROOT if the checkout is elsewhere."
+        ) from error
 
     for module_name in (
         "televuer",

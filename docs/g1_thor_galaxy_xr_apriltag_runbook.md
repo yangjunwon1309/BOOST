@@ -167,17 +167,18 @@ recorder는 `head_host: 127.0.0.1`을 사용한다. Head server가 다른 host�
 
 ## 5. AprilTag 확인 후 발행
 
-### R1 — 단위 테스트
+### Thor 단위 테스트
 
 Thor에서 실행한다.
 
 ```bash
 cd ~/BOOST
-git checkout apriltag
-pixi run -e thor-teleop python -m pytest -q tests/test_apriltag_tracker.py tests/test_wrist_experiment_recording.py
+git switch apriltag
+pixi run -e thor-teleop python -m pytest -q tests/test_apriltag_tracker.py tests/test_pico_xr_manager.py tests/test_bridge_pico_grip.py tests/test_xr_source_v15.py tests/test_wrist_experiment_recording.py
+pixi run -e thor-teleop verify-thor-teleop
 ```
 
-### R2 — dry-run
+### T-B — AprilTag dry-run
 
 T-B에서 카메라와 태그가 준비된 상태로 실행한다.
 
@@ -205,7 +206,30 @@ tracker는 `tcp://*:5568`에서 multipart topic `apriltag_poses`를 발행한다
 
 ## 6. Pico control과 PATH recording
 
-### T-C — Pico, PATH bridge, Dex1 command, recorder
+### T-C — Pico manager 단독 확인
+
+이 확인 단계에서는 manager와 inspector만 실행한다. 두 프로세스를 `Ctrl+C`로
+종료한 뒤 전체 stack을 시작한다. `path-teleop`도 같은 port 5566을 사용한다.
+
+터미널 A:
+
+```bash
+cd ~/BOOST
+pixi run -e thor-teleop pico-xr
+```
+
+터미널 B:
+
+```bash
+cd ~/BOOST
+pixi run -e thor-teleop inspect-xr-stream
+```
+
+`targets_valid=1`과 wrist 값을 확인한다. 머리를 움직일 때 wrist pose가
+따라가지 않는지, trigger를 눌렀다 놓을 때 inspector의 trigger 값이
+변하는지도 확인한다.
+
+### T-C — 전체 teleop과 trial 기록
 
 ```bash
 cd ~/BOOST
@@ -226,7 +250,7 @@ PATH terminal에서 manager의 `targets_valid`, trigger/grip 상태와 최신 XR
 frame을 확인한다. Galaxy XR manager를 선택했다면 headset에서 Thor의 secure
 Televuer URL을 열고 유효한 좌우 wrist frame을 확인한다.
 
-그 다음 **T-C의 PATH 터미널에서** 아래 순서로 한 trial을 기록한다.
+**T-C의 PATH 터미널에서** 아래 순서로 한 trial을 기록한다.
 
 1. `r` — 팔 tracking 시작 또는 재개. `r`은 recorder를 시작하지 않는다.
 2. `s` — 새 trial 기록 시작.

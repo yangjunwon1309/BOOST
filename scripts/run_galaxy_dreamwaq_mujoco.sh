@@ -7,22 +7,17 @@ source "$BOOST_ROOT/configs/teleop/local.env"
 source "$BOOST_ROOT/configs/sim/local.env"
 cd "$BOOST_ROOT"
 
-sim_config="${MUJOCO_SIM_CONFIG:-configs/sim/mujoco_revo2.yaml}"
-if [[ ! -f "$sim_config" ]]; then
-  echo "MuJoCo sim config not found: $sim_config" >&2
-  exit 2
-fi
-
 usage() {
   cat <<'EOF'
-Run the local G1 + Revo2 MuJoCo stack with DreamWaQ, PATH, optional Galaxy XR,
-and optional continuous Televuer-to-Revo2 hand retargeting.
+Run the captured box/table scene with G1 + Dex1, DreamWaQ, and PATH.
+Use --hand-mppi-xr for the archived G1 + Revo2 teleoperation profile.
 
-Usage: pixi run -e sim mujoco [--no-xr] [--headless] [--hand-mppi-xr]
+Usage: pixi run -e sim mujoco [--no-xr] [--headless] [--viewer-keyboard] [--hand-mppi-xr]
 
 Options:
   --no-xr     Start MuJoCo DreamWaQ and PATH/G1 bridges without a headset.
   --headless  Run the physics loop without opening the MuJoCo viewer.
+  --viewer-keyboard Enable the full MuJoCo UI and visual shortcuts.
   --hand-mppi-xr Enable Televuer hand tracking and the Mimic Revo2 DDS publisher.
   -h, --help  Show this help.
 EOF
@@ -31,10 +26,12 @@ EOF
 start_xr=1
 headless=0
 hand_mppi=0
+viewer_keyboard=0
 while (($#)); do
   case "$1" in
     --no-xr) start_xr=0 ;;
     --headless) headless=1 ;;
+    --viewer-keyboard) viewer_keyboard=1 ;;
     --hand-mppi-xr) hand_mppi=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -46,8 +43,42 @@ if [[ "${PIXI_PROJECT_ROOT:-}" != "$BOOST_ROOT" ]]; then
   echo "Run this stack through Pixi: pixi run -e sim mujoco" >&2
   exit 2
 fi
-if [[ ! -f "$BOOST_DREAMWAQ_EXPORT/manifest.json" ]]; then
-  echo "DreamWaQ export manifest not found at $BOOST_DREAMWAQ_EXPORT/manifest.json" >&2
+default_config="configs/sim/mujoco_dex1.yaml"
+if ((hand_mppi)); then
+  default_config="configs/sim/mujoco_revo2.yaml"
+fi
+sim_config="${MUJOCO_SIM_CONFIG:-$default_config}"
+if [[ ! -f "$sim_config" ]]; then
+  echo "MuJoCo sim config not found: $sim_config" >&2
+  exit 2
+fi
+profile="$("$PATH_PYTHON" - "$sim_config" <<'PY'
+import sys
+from pathlib import Path
+import yaml
+
+config = yaml.safe_load(Path(sys.argv[1]).read_text())
+print(config["hand_backend"])
+print(config["hand_config"])
+print(config.get("robot_urdf", ""))
+print(config.get("dreamwaq_export", ""))
+PY
+)"
+mapfile -t sim_profile <<< "$profile"
+sim_hand_backend="${sim_profile[0]}"
+dreamwaq_export="${MUJOCO_DREAMWAQ_EXPORT:-${sim_profile[3]:-}}"
+if ((hand_mppi)) && [[ "$sim_hand_backend" != brainco_revo2 ]]; then
+  echo "Revo2 hand MPPI requires configs/sim/mujoco_revo2.yaml." >&2
+  exit 2
+fi
+path_dds_args=()
+if [[ "$sim_hand_backend" == dex1 ]]; then
+  export PATH_END_EFFECTOR_MODEL=dex1
+  export PATH_ARM_IK_URDF="${PATH_ARM_IK_URDF:-$BOOST_ROOT/${sim_profile[2]}}"
+  path_dds_args+=(--dex1-config "${sim_profile[1]}")
+fi
+if [[ -z "$dreamwaq_export" || ! -f "$dreamwaq_export/manifest.json" ]]; then
+  echo "DreamWaQ export manifest not found for $sim_config: ${dreamwaq_export:-<unset>}" >&2
   exit 2
 fi
 if ((start_xr)); then
@@ -127,12 +158,15 @@ echo "DreamWaQ policy runs in-process; the sim does not subscribe to or publish 
 sim_args=(
   "$PATH_PYTHON" boost/sim/mujoco/run_dds_sim.py
   --config "$sim_config"
-  --dreamwaq-export "$BOOST_DREAMWAQ_EXPORT"
+  --dreamwaq-export "$dreamwaq_export"
   --interface "$SIM_DDS_INTERFACE"
   --domain-id "$SIM_DDS_DOMAIN_ID"
 )
 if ((headless)); then
   sim_args+=(--headless)
+fi
+if ((viewer_keyboard)); then
+  sim_args+=(--viewer-keyboard)
 fi
 if ((hand_mppi)); then
   sim_args+=(--surface-query-endpoint "$surface_query_endpoint")
@@ -141,18 +175,19 @@ start "${sim_args[@]}"
 sleep 2
 start "$PATH_PYTHON" boost/sim/mujoco/path_dds_bridge.py \
   --interface "$SIM_DDS_INTERFACE" --domain-id "$SIM_DDS_DOMAIN_ID" \
-  --lcm-url "$PATH_LCM_URL"
+  --lcm-url "$PATH_LCM_URL" "${path_dds_args[@]}"
 sleep 1
 if ((hand_mppi)); then
   echo "Galaxy XR hand poses feed PATH arm IK; press r in the PATH terminal to start tracking."
   echo "Continuous Revo2 retargeting is enabled; PATH's legacy binary grip DDS publisher is disabled."
-else
+elif [[ "$sim_hand_backend" == brainco_revo2 ]]; then
   start "$PATH_PYTHON" boost/sim/mujoco/path_revo2_grip_bridge.py \
     --config "$sim_config" \
     --interface "$SIM_DDS_INTERFACE" --domain-id "$SIM_DDS_DOMAIN_ID"
 fi
 sleep 2
-start bash scripts/run_state_machine_bridge.sh
+bash scripts/run_state_machine_bridge.sh <&0 &
+pids+=("$!")
 if ((start_xr)); then
   start bash scripts/run_galaxy_xr_manager.sh
   xr_manager_pid="$last_started_pid"

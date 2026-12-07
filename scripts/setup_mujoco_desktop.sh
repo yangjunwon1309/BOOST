@@ -8,8 +8,8 @@ if [[ "${PIXI_PROJECT_ROOT:-}" != "$BOOST_ROOT" ]]; then
   exit 2
 fi
 cd "$BOOST_ROOT"
-git submodule update --init --depth 1 --filter=blob:none external/brainco-description
 python - <<'PY'
+import os
 from pathlib import Path
 
 import casadi
@@ -25,14 +25,16 @@ from unitree_sdk2py.idl.default import unitree_hg_msg_dds__LowCmd_
 from boost.io.path_transport.g1_direct_protocol import pack_robot_state
 from boost.io.unitree_crc import make_unitree_crc
 
-with Path("configs/sim/mujoco_revo2.yaml").open("r", encoding="utf-8") as stream:
+config_path = Path(os.environ.get("MUJOCO_SIM_CONFIG", "configs/sim/mujoco_dex1.yaml"))
+with config_path.open("r", encoding="utf-8") as stream:
     sim_config = yaml.safe_load(stream)
 scene = Path(sim_config["scene"])
 model = mujoco.MjModel.from_xml_path(str(scene.resolve()))
-assert model.nu == 41, (model.nq, model.nv, model.nu)
+expected_actuators = sim_config["num_body_motors"] + 2 * sim_config["num_hand_motors"]
+assert model.nu == expected_actuators, (model.nq, model.nv, model.nu, expected_actuators)
 print(
     f"Pixi MuJoCo runtime ready: MuJoCo {mujoco.__version__}; "
-    f"scene={scene}; G1 + Revo2 nq/nv/nu={model.nq}/{model.nv}/{model.nu}"
+    f"scene={scene}; G1 + {sim_config['hand_backend']} nq/nv/nu={model.nq}/{model.nv}/{model.nu}"
 )
 crc = make_unitree_crc()
 crc.Crc(unitree_hg_msg_dds__LowCmd_())

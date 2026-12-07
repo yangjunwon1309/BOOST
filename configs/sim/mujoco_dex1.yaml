@@ -1,0 +1,26 @@
+scene: boost/sim/mujoco/scene_29dof_with_dex1_box_parcel.xml
+robot_urdf: assets/robot/g1_29dof_with_dex1.urdf
+controller: dreamwaq
+body_config: configs/sim/dreamwaq_g1_mujoco.yaml
+dreamwaq_export: external/dreamwaq_g1_29dof/checkpoints/new3_4_backpack_440000/exported
+hand_config: configs/hands/dex1_1.yaml
+interface: lo
+domain_id: 0
+sim_dt: 0.002
+initial_height: 0.793
+parcel_spawn:
+  box_frame_center_offset_m: [0.43, 0.0]
+  radius_m: 0.075
+  tabletop_clearance_m: 0.0005
+
+num_body_motors: 29
+num_hand_motors: 1
+num_hand_joints: 2
+hand_backend: dex1
+hand_pd:
+  kp: 500.0
+  kd: 8.0
+dex1_stroke:
+  closed_m: -0.020
+  open_m: 0.0245
+  max_speed_m_s: 0.20

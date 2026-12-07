@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Run the BOOST G1+Revo2 MuJoCo model as a Unitree DDS robot endpoint.
+"""Run a BOOST G1 MuJoCo model as a Unitree DDS robot endpoint.
 
 The selected body controller either consumes external ``rt/lowcmd`` commands
 or evaluates BOOST's vendored DreamWaQ policy directly against MuJoCo state.
-Both modes publish simulated ``rt/lowstate`` and Revo2 hand state.
+Both modes publish simulated ``rt/lowstate`` and hand state.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import threading
 import time
 from pathlib import Path
 
+import glfw
 import mujoco
 import mujoco.viewer
 import numpy as np
@@ -22,12 +23,20 @@ import yaml
 from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelPublisher
 from unitree_sdk2py.idl.std_msgs.msg.dds_ import String_
 
-from boost.sim.mujoco.hand_backends import REVO2_JOINT_SUFFIXES
+from boost.sim.mujoco.episode_objects import EpisodeObjects
+from boost.sim.mujoco.hand_backends import (
+    DEX1_BACKEND,
+    DEX1_JOINT_SUFFIXES,
+    REVO2_BACKEND,
+    REVO2_JOINT_SUFFIXES,
+    Dex1Stroke,
+)
 from boost.sim.mujoco.surface_query_service import (
     MuJoCoSurfaceQueryService,
     load_model_with_surface_probes,
 )
-from boost.sim.mujoco.unitree_sdk2py_bridge import REVO2_BACKEND, UnitreeSdk2Bridge
+from boost.sim.mujoco.teleop_viewer import TeleopViewer
+from boost.sim.mujoco.unitree_sdk2py_bridge import UnitreeSdk2Bridge
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -94,6 +103,11 @@ class KeyboardLocomotion:
     SPEED_STEP = 0.1
     INITIAL_SPEED_SCALE = 0.5
     MIN_SPEED_SCALE = 0.2
+    DIRECTIONS = {
+        "w": (0, 1.0), "s": (0, -1.0),
+        "a": (1, 1.0), "d": (1, -1.0),
+        "q": (2, 1.0), "r": (2, -1.0),
+    }
 
     def __init__(self, max_cmd: np.ndarray):
         self.max_cmd = np.asarray(max_cmd, dtype=np.float32).reshape(3)
@@ -109,18 +123,11 @@ class KeyboardLocomotion:
             return
 
         with self._lock:
-            if key == "w":
-                self._direction[0] = 1.0
-            elif key == "s":
-                self._direction[0] = -1.0
-            elif key == "a":
-                self._direction[1] = 1.0
-            elif key == "d":
-                self._direction[1] = -1.0
-            elif key == "q":
-                self._direction[2] = 1.0
-            elif key == "r":
-                self._direction[2] = -1.0
+            if key in self.DIRECTIONS:
+                axis, direction = self.DIRECTIONS[key]
+                self._direction[axis] = direction
+                # The final DreamWaQ checkpoint only uses cmd_vel in walking mode.
+                self._dreamwaq_mode = 1
             elif key == "o":
                 self._speed_scale = max(
                     self.MIN_SPEED_SCALE, self._speed_scale - self.SPEED_STEP
@@ -129,17 +136,16 @@ class KeyboardLocomotion:
                 self._speed_scale = min(1.0, self._speed_scale + self.SPEED_STEP)
             elif key == "x":
                 self._dreamwaq_mode = 1 - self._dreamwaq_mode
+                if not self._dreamwaq_mode:
+                    self._direction.fill(0.0)
             elif key == " ":
-                self._direction[:] = 0.0
+                self._direction.fill(0.0)
+                self._dreamwaq_mode = 0
 
-    def command(self) -> tuple[np.ndarray, float]:
+    def command(self) -> tuple[np.ndarray, float, int]:
         with self._lock:
             cmd = self._direction * self.max_cmd * self._speed_scale
-            return cmd, self._speed_scale
-
-    def dreamwaq_mode(self) -> int:
-        with self._lock:
-            return self._dreamwaq_mode
+            return cmd, self._speed_scale, self._dreamwaq_mode
 
 
 def _state_observation(
@@ -186,21 +192,33 @@ def _state_observation(
 def _make_bridge_config(
     sim_config: dict, hand_config: dict, *, accept_low_cmd: bool = True
 ) -> dict:
-    return {
+    config = {
         "ROBOT_TYPE": "g1",
         "NUM_MOTORS": int(sim_config["num_body_motors"]),
         "NUM_HAND_MOTORS": int(sim_config["num_hand_motors"]),
         "NUM_HAND_JOINTS": int(sim_config["num_hand_joints"]),
         "HAND_BACKEND": str(sim_config["hand_backend"]),
         "USE_SENSOR": False,
-        "BRAINCO_Q_MIN": hand_config["q_min"],
-        "BRAINCO_Q_MAX": hand_config["q_max"],
-        "BRAINCO_BINARY_OPEN": hand_config["binary_open"],
-        "BRAINCO_BINARY_CLOSE": hand_config["binary_close"],
-        "BRAINCO_LEGACY_CLOSE_THRESHOLD": hand_config["legacy_close_threshold"],
         "BRAINCO_ACCEPT_LEGACY_DEX3": False,
         "ACCEPT_LOW_CMD": bool(accept_low_cmd),
     }
+    if config["HAND_BACKEND"] == DEX1_BACKEND:
+        mapping = hand_config["mapping"]
+        stroke = sim_config["dex1_stroke"]
+        config["DEX1_TOPICS"] = hand_config["topics"]
+        config["DEX1_STROKE"] = Dex1Stroke(
+            float(mapping["q_closed"]), float(mapping["q_open"]),
+            float(stroke["closed_m"]), float(stroke["open_m"]),
+        )
+    else:
+        config.update(
+            BRAINCO_Q_MIN=hand_config["q_min"],
+            BRAINCO_Q_MAX=hand_config["q_max"],
+            BRAINCO_BINARY_OPEN=hand_config["binary_open"],
+            BRAINCO_BINARY_CLOSE=hand_config["binary_close"],
+            BRAINCO_LEGACY_CLOSE_THRESHOLD=hand_config["legacy_close_threshold"],
+        )
+    return config
 
 
 def _load_dreamwaq_components():
@@ -265,7 +283,7 @@ def _dreamwaq_command(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=ROOT / "configs/sim/mujoco_revo2.yaml")
+    parser.add_argument("--config", type=Path, default=ROOT / "configs/sim/mujoco_dex1.yaml")
     parser.add_argument("--scene", type=Path, default=None)
     parser.add_argument("--body-config", type=Path, default=None,
                         help="29-DoF gains/default pose for the selected sim controller.")
@@ -286,6 +304,10 @@ def parse_args() -> argparse.Namespace:
         help="bind a local ZMQ endpoint for contact-guided hand retargeting",
     )
     parser.add_argument("--headless", action="store_true")
+    parser.add_argument(
+        "--viewer-keyboard", action="store_true",
+        help="Enable the full MuJoCo UI and its visual shortcuts.",
+    )
     parser.add_argument("--no-realtime", action="store_true")
     parser.add_argument(
         "--hold-start-delay-s",
@@ -302,9 +324,14 @@ def main() -> int:
         raise ValueError("--hold-start-delay-s must be finite and non-negative")
     with args.config.open("r", encoding="utf-8") as stream:
         sim_config = yaml.safe_load(stream)
+    hand_backend = sim_config["hand_backend"]
+    if hand_backend not in (DEX1_BACKEND, REVO2_BACKEND):
+        raise ValueError(f"Unsupported G1 simulator hand backend: {hand_backend}")
+    is_dex1 = hand_backend == DEX1_BACKEND
     hand_config_path = ROOT / sim_config["hand_config"]
     with hand_config_path.open("r", encoding="utf-8") as stream:
         hand_config = yaml.safe_load(stream)
+    scene_override = args.scene is not None
     args.scene = args.scene or ROOT / sim_config["scene"]
     args.controller = args.controller or str(sim_config.get("controller", "external-lowcmd"))
     body_config_value = sim_config.get("body_config")
@@ -428,23 +455,34 @@ def main() -> int:
     if dreamwaq_policy is not None:
         dreamwaq_imu_quat_adr = _sensor_address(model, "imu_quat")
         dreamwaq_imu_gyro_adr = _sensor_address(model, "imu_gyro")
-    if model.nu != 41:
-        raise RuntimeError(f"Expected 29 body + 12 Revo2 actuators, found {model.nu}")
+    motors_per_hand = int(sim_config["num_hand_motors"])
+    expected_actuators = len(BODY_JOINTS) + 2 * motors_per_hand
+    if model.nu != expected_actuators:
+        raise RuntimeError(f"{hand_backend} scene expected {expected_actuators} actuators, found {model.nu}")
 
     data.qpos[:7] = [0.0, 0.0, args.initial_height, 1.0, 0.0, 0.0, 0.0]
     body_ids, body_qpos, body_dof = _joint_addresses(model, BODY_JOINTS)
     data.qpos[body_qpos] = default_q
-    mujoco.mj_forward(model, data)
-
-    left_names = tuple(f"left_{suffix}" for suffix in REVO2_JOINT_SUFFIXES)
-    right_names = tuple(f"right_{suffix}" for suffix in REVO2_JOINT_SUFFIXES)
+    suffixes = DEX1_JOINT_SUFFIXES if is_dex1 else REVO2_JOINT_SUFFIXES
+    left_names = tuple(f"left_{suffix}" for suffix in suffixes)
+    right_names = tuple(f"right_{suffix}" for suffix in suffixes)
     left_ids, left_qpos, left_dof = _joint_addresses(model, left_names)
     right_ids, right_qpos, right_dof = _joint_addresses(model, right_names)
+    if is_dex1:
+        stroke = bridge.dex1_stroke
+        data.qpos[np.r_[left_qpos, right_qpos]] = stroke.open_m
+        jaw_targets = np.full(2, stroke.open_m)
+        jaw_step = model.opt.timestep * float(sim_config["dex1_stroke"]["max_speed_m_s"])
+    spawn = sim_config.get("parcel_spawn")
+    if scene_override and mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "parcel_orange_free") < 0:
+        spawn = None
+    scene_objects = EpisodeObjects(model, data, spawn) if spawn else None
+    mujoco.mj_forward(model, data)
     actuator_map = _actuator_by_joint(model)
     try:
         body_actuators = np.asarray([actuator_map[int(j)] for j in body_ids], dtype=int)
-        left_hand_actuators = np.asarray([actuator_map[int(j)] for j in left_ids[:6]], dtype=int)
-        right_hand_actuators = np.asarray([actuator_map[int(j)] for j in right_ids[:6]], dtype=int)
+        left_hand_actuators = np.asarray([actuator_map[int(j)] for j in left_ids[:motors_per_hand]], dtype=int)
+        right_hand_actuators = np.asarray([actuator_map[int(j)] for j in right_ids[:motors_per_hand]], dtype=int)
     except KeyError as exc:
         raise RuntimeError(f"Model has no torque actuator for joint id {exc.args[0]}") from exc
     if dreamwaq_policy is not None:
@@ -487,13 +525,20 @@ def main() -> int:
                 "will fall back to the original SBR targets",
                 flush=True,
             )
-    viewer = (
-        None
-        if args.headless
-        else mujoco.viewer.launch_passive(
-            model, data, key_callback=keyboard.on_key
-        )
-    )
+    reset_objects = threading.Event()
+
+    def on_viewer_key(key: int) -> None:
+        if key == glfw.KEY_F5 and scene_objects is not None:
+            reset_objects.set()
+        else:
+            keyboard.on_key(key)
+
+    viewer = None
+    if not args.headless:
+        if args.viewer_keyboard:
+            viewer = mujoco.viewer.launch_passive(model, data, key_callback=on_viewer_key)
+        else:
+            viewer = TeleopViewer(model, data, key_callback=on_viewer_key)
     sim_period = float(model.opt.timestep)
     next_tick = time.monotonic()
     physics_start_wall = next_tick
@@ -505,10 +550,10 @@ def main() -> int:
     print(
         f"[BOOST MuJoCo] scene={args.scene} interface={args.interface} "
         f"DDS domain={args.domain_id} dt={sim_period:g}s nq={model.nq} nu={model.nu}; "
-        "publishing rt/lowstate, rt/nav_cmd, and Revo2 state; "
+        f"publishing rt/lowstate, rt/nav_cmd, and {hand_backend} state; "
         f"body controller={args.controller}; "
         f"lowcmd DDS {'disabled' if args.controller == 'dreamwaq' else 'subscribed'}; "
-        "waiting for Revo2 DDS commands",
+        f"waiting for {hand_backend} DDS commands",
         flush=True,
     )
     if args.hold_start_delay_s > 0.0:
@@ -530,23 +575,27 @@ def main() -> int:
         print(
             "[MuJoCo keyboard] W/S forward/back, A/D left/right, "
             "Q/R yaw left/right; O/P change linear and angular speed "
-            f"(20-100%); Space stops; {mode_help} "
+            f"(20-100%); Space stops and returns to standing. {mode_help} "
             "Direction keys latch until reversed or stopped.",
             flush=True,
         )
 
     try:
         while viewer is None or viewer.is_running():
+            if scene_objects is not None and reset_objects.is_set():
+                reset_objects.clear()
+                scene_objects.reset(model, data)
+                print("[MuJoCo objects] Restored the initial object poses and velocities.", flush=True)
             now = time.monotonic()
             if now >= next_nav_publish:
-                cmd, _speed_scale = keyboard.command()
+                cmd, _, _ = keyboard.command()
                 nav_payload = json.dumps(
                     {
                         "vx": float(cmd[0]),
                         "vy": float(cmd[1]),
                         "wz": float(cmd[2]),
                         "seq": nav_cmd_sequence,
-                        "state": "keyboard",
+                        "state": "keyboard" if viewer is not None else "idle",
                     },
                     separators=(",", ":"),
                 )
@@ -567,8 +616,7 @@ def main() -> int:
             have_body_command = args.controller == "dreamwaq"
             if dreamwaq_policy is not None:
                 if data.time + 1.0e-9 >= dreamwaq_next_time:
-                    command, _speed_scale = keyboard.command()
-                    dreamwaq_mode = keyboard.dreamwaq_mode()
+                    command, _, dreamwaq_mode = keyboard.command()
                     dreamwaq_policy.set_command(command)
                     dreamwaq_policy.set_locomotion_mode(dreamwaq_mode)
                     q29 = data.qpos[body_qpos].astype(np.float32, copy=True)
@@ -642,11 +690,18 @@ def main() -> int:
                         )
                     data.ctrl[actuator_id] = _torque_limit(model, actuator_id, torque)
 
-            left_target = revo2.normalized_to_actuated(bridge.get_hand_command_q(True))
-            right_target = revo2.normalized_to_actuated(bridge.get_hand_command_q(False))
+            left_command = bridge.get_hand_command_q(True)
+            right_command = bridge.get_hand_command_q(False)
+            if is_dex1:
+                desired = stroke.joint_target(np.array([left_command[0], right_command[0]]))
+                jaw_targets += np.clip(desired - jaw_targets, -jaw_step, jaw_step)
+                left_target, right_target = jaw_targets.reshape(2, 1)
+            else:
+                left_target = revo2.normalized_to_actuated(left_command)
+                right_target = revo2.normalized_to_actuated(right_command)
             for target, qpos_adrs, dof_adrs, actuator_ids in (
-                (left_target, left_qpos[:6], left_dof[:6], left_hand_actuators),
-                (right_target, right_qpos[:6], right_dof[:6], right_hand_actuators),
+                (left_target, left_qpos[:motors_per_hand], left_dof[:motors_per_hand], left_hand_actuators),
+                (right_target, right_qpos[:motors_per_hand], right_dof[:motors_per_hand], right_hand_actuators),
             ):
                 for i, (q_des, qpos_adr, dof_adr, actuator_id) in enumerate(
                     zip(target, qpos_adrs, dof_adrs, actuator_ids)
@@ -669,8 +724,8 @@ def main() -> int:
             if viewer is not None:
                 viewer.sync()
             tick += 1
-            if viewer is not None and tick % 20 == 0:
-                cmd, speed_scale = keyboard.command()
+            if viewer is not None and args.viewer_keyboard and tick % 20 == 0:
+                cmd, speed_scale, _ = keyboard.command()
                 viewer.set_texts(
                     (
                         mujoco.mjtFontScale.mjFONTSCALE_150,
@@ -686,7 +741,7 @@ def main() -> int:
                 )
             if tick % 200 == 0:
                 command_status = bridge.command_status()
-                keyboard_cmd, speed_scale = keyboard.command()
+                keyboard_cmd, speed_scale, _ = keyboard.command()
                 w, x, y, z = data.qpos[3:7]
                 roll = np.arctan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))
                 pitch = np.arcsin(np.clip(2.0 * (w * y - z * x), -1.0, 1.0))
@@ -706,9 +761,9 @@ def main() -> int:
                     f"lowstate_pub={bridge.low_state_count} "
                     f"rt/lowcmd={lowcmd_status} "
                     f"{controller_status}"
-                    f"Revo2_cmd(L/R)="
-                    f"{_format_command_status(command_status['left_revo2'])}/"
-                    f"{_format_command_status(command_status['right_revo2'])} "
+                    f"{hand_backend}_cmd(L/R)="
+                    f"{_format_command_status(command_status['left_hand'])}/"
+                    f"{_format_command_status(command_status['right_hand'])} "
                     f"cmd_vel=[{keyboard_cmd[0]:+.2f},{keyboard_cmd[1]:+.2f},"
                     f"{keyboard_cmd[2]:+.2f}] speed={speed_scale:.1f}x "
                     f"base_z={data.qpos[2]:.3f} "

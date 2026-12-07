@@ -12,12 +12,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# These match the PATH runtime split: PATH's sonic_runtime pins NumPy/SciPy;
-# MuJoCo 3.5.0 is the version installed in the local PATH simulation Python.
-# PATH does not pin Pinocchio or CasADi, so keep those constraints aligned with
-# its source extra instead of inventing different solver versions.
+# Keep PATH's NumPy/SciPy split. The box scene uses MuJoCo's discrete integrator
+# for implicit dynamics of the foam tetrahedra.
 sim = [
-  "mujoco==3.5.0",
+  "mujoco==3.17.0",
   "numpy==1.26.4",
   "scipy==1.15.3",
   "pyyaml==6.0.1",

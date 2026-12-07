@@ -1,0 +1,31 @@
+[workspace]
+name = "boost-thor-runtime"
+version = "0.1.0"
+description = "ARM64 Jetson Thor runtime for BOOST hand retargeting"
+channels = ["conda-forge"]
+platforms = [
+  { name = "thor", platform = "linux-aarch64", cuda = "13", glibc = "2.39" },
+]
+
+[feature.thor.dependencies]
+python = "==3.12.3"
+cyclonedds = "==0.10.5"
+
+[feature.thor.pypi-dependencies]
+boost = { path = "..", editable = true }
+numpy = ">=2.0,<3"
+mimic_retargeter_lab = { path = "../boost/control/hand_mppi/upstream", editable = true, extras = ["thor"] }
+geort = { path = "../boost/control/hand_mppi/upstream/third_party/geort", editable = true }
+unitree_sdk2py = { git = "https://github.com/unitreerobotics/unitree_sdk2_python.git", rev = "814556d15970dd2ecf1c9984e845ca02ab07e206", editable = true }
+
+[feature.thor.activation.env]
+PYTHONPATH = "$PIXI_PROJECT_ROOT/..:$PIXI_PROJECT_ROOT/../services/pose_service"
+CYCLONEDDS_HOME = "$CONDA_PREFIX"
+
+[feature.thor.tasks]
+verify-thor = { cmd = "python ../scripts/verify_thor_environment.py", description = "Check ARM64, JAX CUDA, MuJoCo MJX, and Unitree SDK imports" }
+hand-mppi-publish = { cmd = "bash ../scripts/run_hand_mppi_thor.sh", description = "Publish fresh Revo2 MPPI targets over DDS" }
+
+[environments.thor]
+features = ["thor"]
+no-default-feature = true

@@ -189,7 +189,10 @@ _BRAINCO_REVO2_GRASP_CENTER_LOCAL = np.array([0.0, 0.0, 0.060], dtype=np.float64
 # The Revo2 hand frame follows the BOOST MuJoCo attachment model. Confirm the
 # wrist attachment and grasp-center offset against the installed hardware before
 # enabling contact-guided commands on a physical G1.
-HAND_AXIS_LOCAL = {"brainco_revo2": np.array([0.0, 1.0, 0.0], dtype=np.float64)}
+HAND_AXIS_LOCAL = {
+    "brainco_revo2": np.array([0.0, 1.0, 0.0], dtype=np.float64),
+    "dex1": np.array([1.0, 0.0, 0.0], dtype=np.float64),
+}
 
 _HAND_FRAME_PROFILES = {
     "brainco_revo2": {
@@ -200,6 +203,18 @@ _HAND_FRAME_PROFILES = {
         "approach_axis_local": HAND_AXIS_LOCAL["brainco_revo2"],
         "spread_axis_local": np.array([1.0, 0.0, 0.0], dtype=np.float64),
         "stagger_axis_local": np.array([0.0, 0.0, 1.0], dtype=np.float64),
+    },
+    "dex1": {
+        "rotation": {side: np.eye(3) for side in ("left", "right")},
+        "translation": {side: np.array([0.0415, 0.0, 0.0]) for side in ("left", "right")},
+        "grasp_center_local": np.array([0.12, 0.0, 0.0]),
+        "orientation_axis_local": HAND_AXIS_LOCAL["dex1"],
+        "approach_axis_local": HAND_AXIS_LOCAL["dex1"],
+        "spread_axis_local": np.array([0.0, 1.0, 0.0]),
+        "stagger_axis_local": np.array([0.0, 0.0, 1.0]),
+        "jaw_stroke_m": 0.0445,
+        "jaw_gap_open_m": 0.09488,
+        "jaw_gap_closed_m": 0.00588,
     },
 }
 

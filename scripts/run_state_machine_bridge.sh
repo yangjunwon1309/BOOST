@@ -36,7 +36,7 @@ state_machine_command=(
   --shared-position-posterior-max-rate-per-s "${PATH_SHARED_POSITION_POSTERIOR_MAX_RATE_PER_S:-1.2}" \
   --grasp-engagement-delay-sec "${PATH_GRASP_OVERRIDE_HOLD_SEC:-1.5}" \
   --grasp-closing-timeout-sec "${PATH_GRASP_CLOSING_TIMEOUT_SEC:-0.60}" \
-  --end-effector-model brainco_revo2 \
+  --end-effector-model "${PATH_END_EFFECTOR_MODEL:-brainco_revo2}" \
   --shared-hand-h-margin-m "${PATH_SHARED_HAND_H_MARGIN_M:-0.05}" \
   --shared-hand-switch-confirm-n "${PATH_SHARED_HAND_SWITCH_CONFIRM_N:-10}" \
   --direct-lcm-url "${PATH_LCM_URL:-udpm://239.255.76.67:7667?ttl=1}" \

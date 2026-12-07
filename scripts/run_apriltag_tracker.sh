@@ -3,5 +3,6 @@ set -euo pipefail
 
 BOOST_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$BOOST_ROOT"
+APRILTAG_CONFIG="${APRILTAG_CONFIG:-configs/perception/apriltag.yaml}"
 exec python -u -m boost.perception.apriltag.tracker \
-  --config configs/perception/apriltag.yaml "$@"
+  --config "$APRILTAG_CONFIG" "$@"

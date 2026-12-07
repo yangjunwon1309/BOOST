@@ -76,39 +76,6 @@ G1_29_JOINT_NAMES = [
     *RIGHT_ARM_NAMES,
 ]
 
-LOCKED_JOINTS = [
-    "left_hip_pitch_joint",
-    "left_hip_roll_joint",
-    "left_hip_yaw_joint",
-    "left_knee_joint",
-    "left_ankle_pitch_joint",
-    "left_ankle_roll_joint",
-    "right_hip_pitch_joint",
-    "right_hip_roll_joint",
-    "right_hip_yaw_joint",
-    "right_knee_joint",
-    "right_ankle_pitch_joint",
-    "right_ankle_roll_joint",
-    "waist_yaw_joint",
-    "waist_roll_joint",
-    "waist_pitch_joint",
-    "left_hand_thumb_0_joint",
-    "left_hand_thumb_1_joint",
-    "left_hand_thumb_2_joint",
-    "left_hand_middle_0_joint",
-    "left_hand_middle_1_joint",
-    "left_hand_index_0_joint",
-    "left_hand_index_1_joint",
-    "right_hand_thumb_0_joint",
-    "right_hand_thumb_1_joint",
-    "right_hand_thumb_2_joint",
-    "right_hand_index_0_joint",
-    "right_hand_index_1_joint",
-    "right_hand_middle_0_joint",
-    "right_hand_middle_1_joint",
-]
-
-
 @dataclass
 class ArmIkResult:
     success: bool
@@ -294,8 +261,9 @@ class UnitreeG1ArmNonlinearIK:
             ],
             dtype=np.int64,
         )
+        arm_names = {*LEFT_ARM_NAMES, *RIGHT_ARM_NAMES}
         self.reduced_robot = self.robot.buildReducedRobot(
-            list_of_joints_to_lock=LOCKED_JOINTS,
+            list_of_joints_to_lock=[name for name in list(self.robot.model.names)[1:] if name not in arm_names],
             reference_configuration=np.zeros(self.robot.model.nq),
         )
         self.reduced_robot.model.addFrame(

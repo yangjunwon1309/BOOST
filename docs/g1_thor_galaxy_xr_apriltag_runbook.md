@@ -184,7 +184,8 @@ T-B에서 카메라와 태그가 준비된 상태로 실행한다.
 
 ```bash
 cd ~/BOOST
-PIXI_FROZEN=true pixi run -e thor-teleop apriltag-dry-run
+APRILTAG_CONFIG=configs/perception/apriltag_wrist.yaml \
+  PIXI_FROZEN=true pixi run -e thor-teleop apriltag-dry-run
 ```
 
 카메라별 `fps`, detection 수, tag id, `|p|`, `reproj_px`, latency가 나온다.
@@ -197,7 +198,8 @@ dry-run을 종료한 뒤 같은 터미널에서 tracker publisher로 시작한�
 
 ```bash
 cd ~/BOOST
-PIXI_FROZEN=true pixi run -e thor-teleop apriltag-track
+APRILTAG_CONFIG=configs/perception/apriltag_wrist.yaml \
+  PIXI_FROZEN=true pixi run -e thor-teleop apriltag-track
 ```
 
 tracker는 `tcp://*:5568`에서 multipart topic `apriltag_poses`를 발행한다.
@@ -215,14 +217,14 @@ tracker는 `tcp://*:5568`에서 multipart topic `apriltag_poses`를 발행한다
 
 ```bash
 cd ~/BOOST
-pixi run -e thor-teleop pico-xr
+PIXI_FROZEN=true pixi run -e thor-teleop pico-xr
 ```
 
 터미널 B:
 
 ```bash
 cd ~/BOOST
-pixi run -e thor-teleop inspect-xr-stream
+PIXI_FROZEN=true pixi run -e thor-teleop inspect-xr-stream
 ```
 
 `targets_valid=1`과 wrist 값을 확인한다. 머리를 움직일 때 wrist pose가

@@ -7,15 +7,18 @@ import os
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import lcm
 import numpy as np
+import yaml
 from unitree_sdk2py.core.channel import (
     ChannelFactoryInitialize,
     ChannelPublisher,
     ChannelSubscriber,
 )
-from unitree_sdk2py.idl.default import unitree_hg_msg_dds__LowCmd_
+from unitree_sdk2py.idl.default import unitree_go_msg_dds__MotorCmd_, unitree_hg_msg_dds__LowCmd_
+from unitree_sdk2py.idl.unitree_go.msg.dds_ import MotorCmds_
 from unitree_sdk2py.idl.unitree_hg.msg.dds_ import IMUState_, LowCmd_, LowState_
 from boost.io.path_transport.g1_direct_protocol import (
     ARM_COUNT,
@@ -27,6 +30,7 @@ from boost.io.path_transport.g1_direct_protocol import (
     unpack_upper_command,
 )
 from boost.io.unitree_crc import make_unitree_crc
+from boost.control.dex1.publisher import Dex1CommandOutput
 
 LOWSTATE_TOPIC = "rt/lowstate"
 TORSO_IMU_TOPIC = "rt/secondary_imu"
@@ -75,7 +79,7 @@ class _RobotSnapshot:
 class PathDdsBridge:
     """Simulation-only replacement for the native PATH/G1 DDS bridge."""
 
-    def __init__(self, *, interface: str, domain_id: int, lcm_url: str):
+    def __init__(self, *, interface: str, domain_id: int, lcm_url: str, dex1_config: dict | None = None):
         self.interface = interface
         self.domain_id = domain_id
         self._lock = threading.Lock()
@@ -94,6 +98,19 @@ class PathDdsBridge:
         self._arm_publisher = ChannelPublisher(ARM_SDK_TOPIC, LowCmd_)
         self._lowstate_subscriber = ChannelSubscriber(LOWSTATE_TOPIC, LowState_)
         self._torso_imu_subscriber = ChannelSubscriber(TORSO_IMU_TOPIC, IMUState_)
+        self._dex1_config = dex1_config
+        self._dex1_output = None
+        if dex1_config:
+            publishers = {
+                side: ChannelPublisher(topic["cmd"], MotorCmds_)
+                for side, topic in dex1_config["topics"].items()
+            }
+            for publisher in publishers.values():
+                publisher.Init()
+            self._dex1_output = Dex1CommandOutput(
+                publishers, motor_cmd_type=unitree_go_msg_dds__MotorCmd_,
+                motor_cmds_type=MotorCmds_, command_config=dex1_config["command"],
+            )
 
     @staticmethod
     def _array(values, size: int) -> tuple[float, ...]:
@@ -173,6 +190,16 @@ class PathDdsBridge:
         self._lcm_tx.publish(ROBOT_STATE_CHANNEL, packet)
         self._state_packet_sequence += 1
 
+    def _publish_dex1(self) -> None:
+        _, sample = self._snapshot()
+        command = None
+        if sample is not None and time.monotonic() - sample[1] <= ARM_COMMAND_TIMEOUT_S:
+            command = sample[0]
+        mapping = self._dex1_config["mapping"]
+        for side in ("left", "right"):
+            closed = command is not None and getattr(command, f"{side}_grip")
+            self._dex1_output.publish(side, mapping["q_closed"] if closed else mapping["q_open"])
+
     def _publish_arm_sdk(self) -> None:
         state, command_sample = self._snapshot()
         if state is None:
@@ -232,8 +259,15 @@ class PathDdsBridge:
             name="path-lcm-state-writer",
             daemon=True,
         )
-        command_thread.start()
-        state_thread.start()
+        writers = [command_thread, state_thread]
+        if self._dex1_output:
+            writers.append(threading.Thread(
+                target=self._loop,
+                args=(1.0 / float(self._dex1_config["command"]["rate_hz"]), self._publish_dex1),
+                name="path-dex1-writer", daemon=True,
+            ))
+        for writer in writers:
+            writer.start()
         print(
             f"[path-dds] DDS domain={self.domain_id} interface={self.interface}; "
             f"LCM upper={UPPER_COMMAND_CHANNEL} state={ROBOT_STATE_CHANNEL}",
@@ -244,8 +278,8 @@ class PathDdsBridge:
                 self._lcm_rx.handle_timeout(100)
         finally:
             self._stop.set()
-            command_thread.join(timeout=1.0)
-            state_thread.join(timeout=1.0)
+            for writer in writers:
+                writer.join(timeout=1.0)
 
     def _loop(self, period: float, callback) -> None:
         next_tick = time.monotonic()
@@ -260,6 +294,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--interface", default="lo")
     parser.add_argument("--domain-id", type=int, default=0)
     parser.add_argument("--lcm-url", default=os.getenv("PATH_LCM_URL"))
+    parser.add_argument("--dex1-config", type=Path, help="Publish PATH grip bits to simulated Dex1 DDS.")
     return parser.parse_args()
 
 
@@ -267,10 +302,17 @@ def main() -> None:
     args = parse_args()
     if not args.lcm_url:
         raise SystemExit("PATH_LCM_URL or --lcm-url is required")
+    dex1_config = None
+    if args.dex1_config:
+        if args.interface != "lo":
+            raise SystemExit("The simulated Dex1 writer requires DDS loopback (lo)")
+        with args.dex1_config.open(encoding="utf-8") as stream:
+            dex1_config = yaml.safe_load(stream)
     PathDdsBridge(
         interface=args.interface,
         domain_id=args.domain_id,
         lcm_url=args.lcm_url,
+        dex1_config=dex1_config,
     ).run()
 
 

@@ -30,8 +30,10 @@ from unitree_sdk2py.idl.unitree_go.msg.dds_ import (
 from unitree_sdk2py.idl.unitree_hg.msg.dds_ import HandCmd_, HandState_
 
 from boost.sim.mujoco.hand_backends import (
+    DEX1_BACKEND,
     DEX3_BACKEND,
     REVO2_BACKEND,
+    Dex1Stroke,
     Revo2CommandAdapter,
 )
 from boost.control.hand_mppi.revo2 import BRAINCO_COMMAND_TOPICS, BRAINCO_STATE_TOPICS
@@ -82,8 +84,9 @@ class UnitreeSdk2Bridge:
         self.num_hand_motor = config.get("NUM_HAND_MOTORS", 0)
         self.hand_backend = config.get("HAND_BACKEND", DEX3_BACKEND)
         self.accept_low_cmd = bool(config.get("ACCEPT_LOW_CMD", True))
-        if self.hand_backend not in (DEX3_BACKEND, REVO2_BACKEND):
+        if self.hand_backend not in (DEX1_BACKEND, DEX3_BACKEND, REVO2_BACKEND):
             raise ValueError(f"Unsupported HAND_BACKEND: {self.hand_backend}")
+        self.dex1_stroke = config.get("DEX1_STROKE")
         self.revo2_adapter = Revo2CommandAdapter(
             q_min=tuple(config.get("BRAINCO_Q_MIN", (0.0,) * 6)),
             q_max=tuple(config.get("BRAINCO_Q_MAX", (1.57, 1.03, 1.41, 1.41, 1.41, 1.41))),
@@ -121,15 +124,16 @@ class UnitreeSdk2Bridge:
         self.torso_imu_puber = ChannelPublisher("rt/secondary_imu", IMUState_)
         self.torso_imu_puber.Init()
 
-        if self.hand_backend == REVO2_BACKEND:
+        if self.hand_backend in (DEX1_BACKEND, REVO2_BACKEND):
+            topics = config.get("DEX1_TOPICS")
             self.left_hand_state = _new_brainco_state(self.num_hand_motor)
             self.left_hand_state_puber = ChannelPublisher(
-                BRAINCO_STATE_TOPICS["left"], MotorStates_
+                topics["left"]["state"] if topics else BRAINCO_STATE_TOPICS["left"], MotorStates_
             )
             self.left_hand_state_puber.Init()
             self.right_hand_state = _new_brainco_state(self.num_hand_motor)
             self.right_hand_state_puber = ChannelPublisher(
-                BRAINCO_STATE_TOPICS["right"], MotorStates_
+                topics["right"]["state"] if topics else BRAINCO_STATE_TOPICS["right"], MotorStates_
             )
             self.right_hand_state_puber.Init()
         else:
@@ -147,15 +151,18 @@ class UnitreeSdk2Bridge:
 
         self.legacy_left_hand_cmd_suber = None
         self.legacy_right_hand_cmd_suber = None
-        if self.hand_backend == REVO2_BACKEND:
+        if self.hand_backend in (DEX1_BACKEND, REVO2_BACKEND):
             self.left_hand_cmd = _new_brainco_command(self.num_hand_motor)
             self.left_hand_cmd_suber = ChannelSubscriber(
-                BRAINCO_COMMAND_TOPICS["left"], MotorCmds_
+                topics["left"]["cmd"] if topics else BRAINCO_COMMAND_TOPICS["left"], MotorCmds_
             )
             self.left_hand_cmd_suber.Init(self.LeftHandCmdHandler, 1)
             self.right_hand_cmd = _new_brainco_command(self.num_hand_motor)
+            if self.dex1_stroke is not None:
+                for command in (self.left_hand_cmd, self.right_hand_cmd):
+                    command.cmds[0].q = self.dex1_stroke.open_rad
             self.right_hand_cmd_suber = ChannelSubscriber(
-                BRAINCO_COMMAND_TOPICS["right"], MotorCmds_
+                topics["right"]["cmd"] if topics else BRAINCO_COMMAND_TOPICS["right"], MotorCmds_
             )
             self.right_hand_cmd_suber.Init(self.RightHandCmdHandler, 1)
             if self.accept_legacy_dex3:
@@ -233,6 +240,11 @@ class UnitreeSdk2Bridge:
                     command.cmds[index].q = float(np.clip(msg.cmds[index].q, 0.0, 1.0))
                     command.cmds[index].dq = float(np.clip(msg.cmds[index].dq, 0.0, 1.0))
                 self.left_hand_cmd = command
+            elif self.hand_backend == DEX1_BACKEND:
+                command = self._dex1_command(msg)
+                if command is None:
+                    return
+                self.left_hand_cmd = command
             else:
                 self.left_hand_cmd = msg
             self.left_hand_cmd_received = True
@@ -250,12 +262,25 @@ class UnitreeSdk2Bridge:
                     command.cmds[index].q = float(np.clip(msg.cmds[index].q, 0.0, 1.0))
                     command.cmds[index].dq = float(np.clip(msg.cmds[index].dq, 0.0, 1.0))
                 self.right_hand_cmd = command
+            elif self.hand_backend == DEX1_BACKEND:
+                command = self._dex1_command(msg)
+                if command is None:
+                    return
+                self.right_hand_cmd = command
             else:
                 self.right_hand_cmd = msg
             self.right_hand_cmd_received = True
             self.new_right_hand_cmd = True
             self.right_hand_cmd_count += 1
             self.right_hand_cmd_last_received = time.monotonic()
+
+    def _dex1_command(self, msg):
+        stroke: Dex1Stroke = self.dex1_stroke
+        if len(msg.cmds) != 1 or not np.isfinite(msg.cmds[0].q):
+            return None
+        command = _new_brainco_command(1)
+        command.cmds[0].q = float(np.clip(msg.cmds[0].q, stroke.closed_rad, stroke.open_rad))
+        return command
 
     def _set_revo2_binary_command(self, is_left: bool, closed: bool):
         if self.hand_backend != REVO2_BACKEND:
@@ -302,6 +327,11 @@ class UnitreeSdk2Bridge:
             if self.hand_backend == REVO2_BACKEND:
                 values = [command.cmds[i].q for i in range(self.num_hand_motor)]
                 return self.revo2_adapter.clamp_normalized(values)
+            if self.hand_backend == DEX1_BACKEND:
+                last_received = self.left_hand_cmd_last_received if is_left else self.right_hand_cmd_last_received
+                if last_received is None or time.monotonic() - last_received > 0.25:
+                    return np.asarray([self.dex1_stroke.open_rad])
+                return np.asarray([command.cmds[0].q])
             return np.asarray(
                 [command.motor_cmd[i].q for i in range(self.num_hand_motor)],
                 dtype=np.float64,
@@ -333,8 +363,8 @@ class UnitreeSdk2Bridge:
 
         return {
             "lowcmd": snapshot(body),
-            "left_revo2": snapshot(left),
-            "right_revo2": snapshot(right),
+            "left_hand": snapshot(left),
+            "right_hand": snapshot(right),
         }
 
     def PublishLowState(self, obs: Dict[str, any]):
@@ -394,6 +424,13 @@ class UnitreeSdk2Bridge:
                     self.right_hand_state.states[i].q = float(right_q[i])
                     self.right_hand_state.states[i].dq = float(right_dq[i])
                     self.right_hand_state.states[i].tau_est = float(obs["right_hand_tau_est"][i])
+            elif self.hand_backend == DEX1_BACKEND:
+                stroke = self.dex1_stroke
+                for side, message in (("left", self.left_hand_state), ("right", self.right_hand_state)):
+                    state = message.states[0]
+                    state.q = stroke.motor_position(obs[f"{side}_hand_q"][0])
+                    state.dq = float(obs[f"{side}_hand_dq"][0] / stroke.meters_per_rad)
+                    state.tau_est = float(obs[f"{side}_hand_tau_est"][0] * stroke.meters_per_rad)
             else:
                 for i in range(self.num_hand_motor):
                     self.left_hand_state.motor_state[i].q = obs["left_hand_q"][i]

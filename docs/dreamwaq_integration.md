@@ -17,14 +17,16 @@ publish `rt/arm_sdk`. Revo2 MPPI is a separate optional hand route in the PATH
 flow; the direct arm-only runner does not start it or publish finger commands.
 
 The selected deployment source is `url_g1_deploy` commit
-`3d37aa43f88964fc4255857c840dd33dd08e6eda`. The default model/export pair is
-`new2_3_backpack_lower8cm_299999`: its manifest records a 12-action lower-body
-policy, 99-dimensional observation, and no explicit standing/walking mode
-input. Its backpack training domain is 2–5 kg. The MuJoCo model adds the
+`3d37aa43f88964fc4255857c840dd33dd08e6eda`. The default G1 + Dex1 MuJoCo
+profile uses `new3_4_backpack_440000/exported`, the 12-action lower-body
+policy with explicit standing/walking mode. Set `MUJOCO_DREAMWAQ_EXPORT`
+to override the export used by the MuJoCo launcher. The G1 hardware launcher
+and archived Revo2 profiles default to `new2_3_backpack_lower8cm_299999`,
+which has a 99-dimensional observation and no explicit standing/walking mode.
+Both exports used a 2–5 kg training payload. The MuJoCo model adds the
 nominal 3.5 kg box at the manifest center `[-0.12464276, 0, 0.1]` m with
-`[0.11, 0.18, 0.34]` m dimensions. The runtime export and payload receipt are
-in `external/dreamwaq_g1_29dof/checkpoints/new2_3_backpack_lower8cm_299999/exported/`;
-the earlier `new3_4_backpack_440000` export remains available as an alternate.
+`[0.11, 0.18, 0.34]` m dimensions. Both exports and their payload receipts
+are in `external/dreamwaq_g1_29dof/checkpoints/`.
 The manifest and policy files are hash-recorded in `external/dreamwaq_g1_29dof/SOURCE.md`.
 The original training checkpoint is not needed to run inference.
 

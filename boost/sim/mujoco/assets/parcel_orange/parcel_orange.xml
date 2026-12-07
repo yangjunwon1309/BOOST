@@ -1,0 +1,75 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mujocoinclude>
+  <!--Metres calibrated using the 50 mm black border of AprilTag 1. Original mesh and texture files are unedited.-->
+  <default>
+    <default class="parcel_visual">
+      <geom type="mesh" contype="0" conaffinity="0" group="2" density="0" />
+    </default>
+    <default class="parcel_collision">
+      <!-- The filled parcel keeps its scan shape. Compliant contacts approximate the soft filling. -->
+      <geom type="mesh" group="3" density="0" priority="2" friction="0.65 0.01 0.001"
+            solref="0.038 1.15" solimp="0.55 0.92 0.006 0.5 2" rgba="0.2 0.6 1 0.4" />
+    </default>
+  </default>
+  <asset>
+    <texture name="parcel_orange_tex" type="2d" file="assets/parcel_orange/textures/parcel_orange_basecolor.png" />
+    <material name="parcel_orange_mat" texture="parcel_orange_tex" specular="0.2" shininess="0.3" />
+    <mesh name="parcel_orange_visual" file="assets/parcel_orange/meshes/parcel_orange_visual.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col00" file="assets/parcel_orange/meshes/parcel_orange_collision_00.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col01" file="assets/parcel_orange/meshes/parcel_orange_collision_01.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col02" file="assets/parcel_orange/meshes/parcel_orange_collision_02.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col03" file="assets/parcel_orange/meshes/parcel_orange_collision_03.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col04" file="assets/parcel_orange/meshes/parcel_orange_collision_04.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col05" file="assets/parcel_orange/meshes/parcel_orange_collision_05.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col06" file="assets/parcel_orange/meshes/parcel_orange_collision_06.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col07" file="assets/parcel_orange/meshes/parcel_orange_collision_07.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col08" file="assets/parcel_orange/meshes/parcel_orange_collision_08.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col09" file="assets/parcel_orange/meshes/parcel_orange_collision_09.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col10" file="assets/parcel_orange/meshes/parcel_orange_collision_10.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col11" file="assets/parcel_orange/meshes/parcel_orange_collision_11.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col12" file="assets/parcel_orange/meshes/parcel_orange_collision_12.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col13" file="assets/parcel_orange/meshes/parcel_orange_collision_13.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col14" file="assets/parcel_orange/meshes/parcel_orange_collision_14.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col15" file="assets/parcel_orange/meshes/parcel_orange_collision_15.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col16" file="assets/parcel_orange/meshes/parcel_orange_collision_16.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col17" file="assets/parcel_orange/meshes/parcel_orange_collision_17.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col18" file="assets/parcel_orange/meshes/parcel_orange_collision_18.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col19" file="assets/parcel_orange/meshes/parcel_orange_collision_19.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col20" file="assets/parcel_orange/meshes/parcel_orange_collision_20.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col21" file="assets/parcel_orange/meshes/parcel_orange_collision_21.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col22" file="assets/parcel_orange/meshes/parcel_orange_collision_22.obj" scale="0.2835 0.2835 0.2835" />
+    <mesh name="parcel_orange_col23" file="assets/parcel_orange/meshes/parcel_orange_collision_23.obj" scale="0.2835 0.2835 0.2835" />
+  </asset>
+  <worldbody>
+    <body name="parcel_orange" pos="0.6675 -0.437 0.7425">
+      <freejoint name="parcel_orange_free" />
+      <inertial pos="-0.0015748425 0.000495558 0.0298817505" mass="0.5" fullinertia="0.000920275122 0.00116993464 0.0019599384 8.11979141e-06 3.58367244e-06 -2.0510741e-05" />
+      <geom name="parcel_orange_visual" class="parcel_visual" mesh="parcel_orange_visual" material="parcel_orange_mat" />
+      <geom name="parcel_orange_col00" class="parcel_collision" mesh="parcel_orange_col00" />
+      <geom name="parcel_orange_col01" class="parcel_collision" mesh="parcel_orange_col01" />
+      <geom name="parcel_orange_col02" class="parcel_collision" mesh="parcel_orange_col02" />
+      <geom name="parcel_orange_col03" class="parcel_collision" mesh="parcel_orange_col03" />
+      <geom name="parcel_orange_col04" class="parcel_collision" mesh="parcel_orange_col04" />
+      <geom name="parcel_orange_col05" class="parcel_collision" mesh="parcel_orange_col05" />
+      <geom name="parcel_orange_col06" class="parcel_collision" mesh="parcel_orange_col06" />
+      <geom name="parcel_orange_col07" class="parcel_collision" mesh="parcel_orange_col07" />
+      <geom name="parcel_orange_col08" class="parcel_collision" mesh="parcel_orange_col08" />
+      <geom name="parcel_orange_col09" class="parcel_collision" mesh="parcel_orange_col09" />
+      <geom name="parcel_orange_col10" class="parcel_collision" mesh="parcel_orange_col10" />
+      <geom name="parcel_orange_col11" class="parcel_collision" mesh="parcel_orange_col11" />
+      <geom name="parcel_orange_col12" class="parcel_collision" mesh="parcel_orange_col12" />
+      <geom name="parcel_orange_col13" class="parcel_collision" mesh="parcel_orange_col13" />
+      <geom name="parcel_orange_col14" class="parcel_collision" mesh="parcel_orange_col14" />
+      <geom name="parcel_orange_col15" class="parcel_collision" mesh="parcel_orange_col15" />
+      <geom name="parcel_orange_col16" class="parcel_collision" mesh="parcel_orange_col16" />
+      <geom name="parcel_orange_col17" class="parcel_collision" mesh="parcel_orange_col17" />
+      <geom name="parcel_orange_col18" class="parcel_collision" mesh="parcel_orange_col18" />
+      <geom name="parcel_orange_col19" class="parcel_collision" mesh="parcel_orange_col19" />
+      <geom name="parcel_orange_col20" class="parcel_collision" mesh="parcel_orange_col20" />
+      <geom name="parcel_orange_col21" class="parcel_collision" mesh="parcel_orange_col21" />
+      <geom name="parcel_orange_col22" class="parcel_collision" mesh="parcel_orange_col22" />
+      <geom name="parcel_orange_col23" class="parcel_collision" mesh="parcel_orange_col23" />
+      <site name="parcel_orange_apriltag_center" pos="-0.00019278 0.0048762 0.05415417" size="0.002835" rgba="0 0 0 0" group="4" />
+    </body>
+  </worldbody>
+</mujocoinclude>

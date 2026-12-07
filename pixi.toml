@@ -56,12 +56,13 @@ sam3-worker = { cmd = "bash tools/run_remote_sam3_wrist_d405_v11.sh", cwd = "ser
 
 # The desktop MuJoCo stack is isolated from the host/perception environment.
 # `mujoco` runs the G1 simulator, the in-process DreamWaQ policy, PATH's arm
-# bridge, and the Revo2 DDS adapter on loopback. Televuer and Unitree SDK2
+# bridge, and the Dex1 DDS adapter on loopback. Televuer and Unitree SDK2
 # Python are pinned Pixi dependencies.
 [feature.sim.dependencies]
 python = "3.10.*"
+numpy = "==1.26.4"
 cyclonedds = "==0.10.5"
-pytorch = ">=2.1,<3"
+pytorch = { version = ">=2.1,<3", build = "cpu*" }
 glfw = "*"
 libglvnd = "*"
 xorg-libx11 = "*"
@@ -91,7 +92,7 @@ CYCLONEDDS_HOME = "$CONDA_PREFIX"
 
 [feature.sim.tasks]
 setup-sim = { cmd = "bash scripts/setup_mujoco_desktop.sh", description = "Prepare and inspect the Pixi desktop MuJoCo runtime" }
-mujoco = { cmd = "bash scripts/run_galaxy_dreamwaq_mujoco.sh", description = "Run MuJoCo with DreamWaQ, PATH, and Galaxy XR" }
+mujoco = { cmd = "bash scripts/run_galaxy_dreamwaq_mujoco.sh", description = "Run the G1 + Dex1 box scene with DreamWaQ, PATH, and Galaxy XR" }
 mujoco-hand-test = { cmd = "bash scripts/run_mujoco_hand_test.sh", description = "Run the backpack-trained DreamWaQ policy and Revo2 MPPI in local MuJoCo with an editable JSON hand pose; no XR/PATH" }
 mujoco-hand-motion-test = { cmd = "bash scripts/run_mujoco_hand_test.sh --motion", description = "Run a synthetic repeated fist/open Revo2 MPPI test with DreamWaQ in local MuJoCo; no XR/PATH" }
 mujoco-hand-xr = { cmd = "bash scripts/run_galaxy_dreamwaq_mujoco.sh --hand-mppi-xr", description = "Run live Galaxy XR to Televuer/PATH to Revo2 MPPI in DreamWaQ MuJoCo" }

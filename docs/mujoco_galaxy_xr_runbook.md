@@ -1,9 +1,37 @@
 # MuJoCo + Galaxy XR runbook
 
-This runbook covers the local G1 + Revo2 MuJoCo teleoperation stack launched by
-`pixi run -e sim mujoco-hand-xr`. It runs the simulator with DreamWaQ evaluated
-in-process, the PATH arm bridge and IK, Televuer, and the Revo2 hand MPPI runner.
-It does not start a hardware `rt/lowcmd` writer.
+The default MuJoCo scene uses the captured box and tabletop with a 29-DoF
+G1 and two Dex1-1 grippers. DreamWaQ runs in-process, and PATH converts grip
+bits to one-motor Dex1 commands over loopback DDS.
+The default Dex1 profile loads the DreamWaQ export
+`new3_4_backpack_440000/exported` from the `model_440000.pt` checkpoint.
+
+```bash
+export PIXI_FROZEN=true
+pixi run -e sim setup-sim
+pixi run -e sim mujoco-no-xr
+```
+
+Use `pixi run -e sim mujoco` to also start Galaxy XR. The default profile is
+[`mujoco_dex1.yaml`](../configs/sim/mujoco_dex1.yaml). It points to the
+[reconstructed scene](../boost/sim/mujoco/scene_29dof_with_dex1_box_parcel.xml)
+and the [Dex1 G1 URDF](../assets/robot/g1_29dof_with_dex1.urdf) used for arm IK.
+The room is placed with the floor at world Z = 0 and the box in front of G1.
+The scene retains the photographed textures, deformable foam, original
+AprilTag, and both spring-loaded box flaps. The URDF's mounted gripper
+geometry comes from the G1 mode-15 Dex1-1 model, with one coupled jaw pair per side.
+At launch, one parcel starts tag-up within a 7.5 cm radius on G1's right side
+of the box. The spawn center is 43 cm right of the box center. Position and
+yaw are sampled once per launch. With the MuJoCo window focused, press
+`F5` to restore the parcel, box flaps, and foam to the start of that run.
+G1 keeps its current pose.
+
+## Archived G1 + Revo2 profile
+
+The configuration `MUJOCO_SIM_CONFIG=configs/sim/mujoco_revo2.yaml` selects the
+previous table-room scene. The `mujoco-hand-xr`, `mujoco-hand-test`, and
+`mujoco-hand-motion-test` tasks continue to select Revo2 for hand MPPI.
+The instructions below cover that Galaxy XR + Revo2 MPPI flow.
 
 ## One-time desktop setup
 
@@ -59,9 +87,13 @@ SE(3) low-pass, and bounded startup/engagement/return references before IK.
 Trial folders contain the control CSV and summary; on Thor they also contain
 the lossless TIM2 head and wrist camera streams and Revo2 hand telemetry.
 
-With the MuJoCo viewer focused, locomotion keys are W/S (forward/back), A/D
-(left/right), Q/R (yaw), O/P (speed), and Space (stop). Direction keys latch
-until reversed or stopped.
+Focus the MuJoCo window to move G1 in both `mujoco` and `mujoco-no-xr`.
+W/S moves forward/back, A/D moves left/right, Q/R changes yaw, and O/P
+changes speed. Direction keys latch and switch DreamWaQ to walking mode.
+Space cancels movement and returns to standing. Enter teleop session keys
+in the launcher terminal. Use the mouse to orbit, pan, and zoom in the
+default viewer. Pass `--viewer-keyboard` to reopen the full MuJoCo UI with
+its visual shortcuts and overlay.
 
 ## Stop the stack
 

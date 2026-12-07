@@ -332,7 +332,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--grasp-closing-timeout-sec", type=float, default=0.60)
     parser.add_argument(
         "--end-effector-model",
-        choices=("brainco_revo2",),
+        choices=tuple(HAND_AXIS_LOCAL),
         default="brainco_revo2",
         help="Canonical hand-frame profile used by belief orientation/EE targets.",
     )

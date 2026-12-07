@@ -3,13 +3,15 @@
 This C++ Unitree SDK2 process runs on the G1 control computer. It receives
 PATH's 14 arm joints in the 192-byte PDU1 `G1_PATH_UPPER_COMMAND` LCM packet,
 publishes the arm targets on `rt/arm_sdk`, and relays measured state in the
-461-byte GST1 `G1_ROBOT_STATE` packet. It does not publish `rt/lowcmd` or
-command the physical Revo2 hands.
+461-byte GST1 `G1_ROBOT_STATE` packet. PDU1 grip bits also drive the bridge's
+optional Dex1-1 DDS backend. The bridge does not publish `rt/lowcmd` or command
+physical Revo2 hands.
 
 The hardware command chain is:
 
 ```text
 Galaxy XR -> PATH arm IK -> PDU1/LCM -> this adapter -> rt/arm_sdk
+Pico trigger/grip -> PATH PDU1 grip bits -> this adapter -> rt/dex1/*/cmd
                                                       |
                                                       v
                                            DreamWaQ merges arm + body
@@ -58,5 +60,8 @@ G1_NETWORK_INTERFACE=eth0 ./boost/io/g1_bridge/run.sh
 
 The defaults are LCM URL `udpm://239.255.76.67:7667?ttl=1`, command channel
 `G1_PATH_UPPER_COMMAND`, state channel `G1_ROBOT_STATE`, and state publication
-at 100 Hz. Override them with `PATH_LCM_URL`, `G1_PATH_UPPER_CHANNEL`,
+at 100 Hz. `--hand-backend dex1` is the default and requires fresh state on
+both Dex1 DDS state topics at startup; use `--hand-backend none` without the
+Dex1 server. `G1_BRIDGE_LIVE` other than `1` disables the Dex1 DDS writer.
+Override the LCM defaults with `PATH_LCM_URL`, `G1_PATH_UPPER_CHANNEL`,
 `G1_ROBOT_STATE_CHANNEL`, and `G1_LCM_STATE_RATE_HZ`.

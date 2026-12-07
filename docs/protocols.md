@@ -58,18 +58,18 @@ owns the Revo2 serial links. Unitree DDS topics are
 rt/brainco/{left,right}/cmd (MotorCmds_) and
 rt/brainco/{left,right}/state (MotorStates_). Each hand has six normalized
 values in [0, 1], ordered Thumb, Thumb_aux, Index, Middle, Ring, Pinky.
-Thor's hand MPPI process publishes fresh targets and reads measured state; the
-G1 arm bridge does not publish hand commands. Revo2 hands are independent of
+Thor's hand MPPI process publishes fresh Revo2 targets and reads measured
+state; the G1 bridge does not publish BrainCo/Revo2 hand commands. Revo2 hands are independent of
 DreamWaQ's 29-joint rt/lowcmd body array.
 
 ## Dex1-1 DDS
 
-The PATH state-machine bridge reads the validated Televuer hand landmarks and
-publishes one `MotorCmds_` entry per side at the configured Dex1 rate. It writes
-`rt/dex1/{left,right}/cmd` and reads `rt/dex1/{left,right}/state` on DDS domain
-0 using `DEX1_DDS_INTERFACE`. The user-run `dex1_1_gripper_server` on G1 PC2
-subscribes to those command topics and publishes the matching state topics.
-The command is the calibrated output-shaft position in radians (`0` closed,
-`5.4` open by default); the pinch mapping and command gains are in
-`configs/hands/dex1_1.yaml`. The standalone `dex1-publish` task uses the same
-topics and must not run alongside the PATH bridge publisher.
+Pico's trigger or grip value at or above `0.5` sets a PDU1 grip bit while
+pressed; after release or a 0.2 s input gap, PATH clears the bit. The G1 C++
+bridge maps the bits to Dex1 close/open and publishes `MotorCmds_` on
+`rt/dex1/{left,right}/cmd`; the `dex1_1_gripper_server` on G1 PC2 publishes the
+matching state topics. The bridge uses a dedicated 200 Hz writer, 0.18 rad
+per-tick position ramp, and publishes OPEN at 200 Hz for 200 ms on shutdown.
+`G1_HAND_BACKEND` defaults to `dex1`; `none` disables the backend. Do not run
+the standalone Python `dex1-publish` beside the active G1 Dex1 backend, since
+both write the command topics. The Thor recorder subscribes read-only.

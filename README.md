@@ -1,7 +1,7 @@
 # BOOST
 
 BOOST is the research codebase for object-centric teleoperation and
-manipulation with a Unitree G1. Live Galaxy XR/PATH teleoperation uses Dex1-1
+manipulation with a Unitree G1. Live Pico (default) or Galaxy XR/PATH teleoperation uses Dex1-1
 grippers; the existing BrainCo Revo2 controller and MuJoCo paths remain
 available for their current uses. The development scope and staged
 implementation plan are in [BOOST_dev_plan.md](BOOST_dev_plan.md).
@@ -32,8 +32,8 @@ python scripts/boost_git.py --help.
   MJCF adapter, and Televuer/override landmark retargeter, with
   mimic_retargeter_lab pinned as a submodule.
 - boost/control/arm/: PATH-derived nonlinear G1 arm IK.
-- boost/io/g1_bridge/: arm-only Unitree SDK2 bridge and GST1 state relay;
-  physical Revo2 uses the separate BrainCo DDS service.
+- boost/io/g1_bridge/: Unitree SDK2 arm bridge, GST1 state relay, and the
+  physical Dex1-1 DDS writer; Revo2 uses the separate BrainCo DDS service.
 - external/dreamwaq_g1_29dof/: selected backpack-trained DreamWaQ runtime
   and export; its sim backend and G1 launch path are in
   [docs/dreamwaq_integration.md](docs/dreamwaq_integration.md).
@@ -52,7 +52,7 @@ python scripts/boost_git.py --help.
   deployment references, verification, dataset guidance, and pinned external
   dependencies.
 
-## Galaxy XR hand teleoperation
+## Pico XR teleoperation
 
 On G1 PC2, the user starts the Dex1-1 server. Calibrate with the gripper closed
 when using its `-c` calibration option:
@@ -64,19 +64,25 @@ sudo ./dex1_1_gripper_server --network eth0
 When calibration is needed, run `sudo ./dex1_1_gripper_server --network eth0 -c`
 with the gripper closed.
 
-On Thor, start the combined hand-tracking/PATH/recorder session in an
-interactive terminal. PATH reads Televuer pinch landmarks and publishes the
-Dex1 commands to the G1 server over DDS:
+On G1 PC2, run `scripts/run_g1_dreamwaq_controller.sh` after starting the
+Dex1-1 server. The G1 bridge uses Dex1 by default; set
+`G1_HAND_BACKEND=none` only when no Dex1 server is available.
+
+On Thor, start the combined XR/PATH/recorder session in an interactive
+terminal. Pico is selected by default:
 
 ~~~bash
-DEX1_DDS_INTERFACE=eth0 pixi run -e thor-teleop path-teleop
+pixi run -e thor-teleop path-teleop
 ~~~
 
-After Galaxy XR hand tracking is connected, use `r` to start/resume, `s` to
-start or stop a wrist experiment recording, and `q` to stop. `dex1-dry-run`
-prints the pinch mapping and measured gripper position without publishing.
-Do not run `dex1-publish` beside `path-teleop`; it is the standalone publisher
-for sessions that do not use the PATH bridge.
+Connect the Pico XRoboToolkit app to Thor's XRoboToolkit PC service. Use
+`BOOST_XR_DEVICE=galaxy` to select Galaxy XR. In the PATH terminal, `r` starts
+or resumes arm tracking, `s` toggles wrist recording, and `q` exits. Hold a
+Pico trigger or grip to close Dex1; release it to open. The G1 bridge turns
+PDU1 grip bits into Dex1 commands. Do not run `dex1-publish` while the G1
+bridge's Dex1 backend is active; both would write the same DDS command topics.
+`pico-xr` runs the Pico manager alone, and `inspect-xr-stream` displays the
+incoming wrist, trigger, and grip values.
 The optional `BOOST_TASK` environment variable is written to each trial's
 `summary.json`; leaving it unset or empty stores `"task": ""`.
 

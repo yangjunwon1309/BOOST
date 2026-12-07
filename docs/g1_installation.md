@@ -18,7 +18,8 @@ its `rt/arm_sdk` arm targets:
 
 | Route | Thor/XR host | G1 host | Hand control |
 | --- | --- | --- | --- |
-| PATH + Revo2 | Galaxy XR/PATH publishes PDU1; Revo2 MPPI may publish hand targets | BOOST arm bridge publishes `rt/arm_sdk`; DreamWaQ publishes `rt/lowcmd` | Optional external BrainCo service |
+| PATH + Dex1 | Pico by default or Galaxy XR; PATH publishes PDU1 arm and grip bits | BOOST bridge publishes `rt/arm_sdk` and Dex1 DDS; DreamWaQ publishes `rt/lowcmd` | Dex1 server on G1 PC2, default backend `dex1` |
+| PATH + Revo2 | Galaxy XR/PATH publishes PDU1; Revo2 MPPI may publish hand targets | BOOST arm bridge publishes `rt/arm_sdk`; DreamWaQ publishes `rt/lowcmd` | Optional external BrainCo service and hand MPPI |
 | Direct arm-only XR | `g1-arm-teleop` publishes `rt/arm_sdk` from Televuer + G1_29 IK | DreamWaQ body controller publishes `rt/lowcmd` | Disabled; no finger topics or commands |
 
 Never run both arm publishers at once: the PATH adapter and direct XR process
@@ -27,10 +28,11 @@ body controller, or any other `rt/lowcmd` writer alongside DreamWaQ.
 
 ## Prepare Thor
 
-Thor uses two ARM64 Pixi environments. thor-teleop keeps PATH/Televuer on
-NumPy 1.26.4; thor runs the JAX/MJX hand sampler on NumPy 2 and CUDA 13. The
-desktop hand environment is x86_64/CUDA 12 and is not used on Thor. The two
-Thor processes exchange fresh hand frames over local ZMQ port 5566.
+Thor uses two ARM64 Pixi environments. thor-teleop keeps PATH, Galaxy XR/
+Televuer, and the Pico manager on NumPy 1.26.4; Pico's XRoboToolkit SDK is
+loaded from `PATH_XROBO_ROOT/build`. `thor` runs the JAX/MJX hand sampler on
+NumPy 2 and CUDA 13. The desktop hand environment is x86_64/CUDA 12 and is not
+used on Thor. XR pose/controller data travels over local ZMQ port 5566.
 
 JetPack supplies the system CUDA driver. Check its compatibility with the
 installed JAX CUDA 13 wheel before publishing hand targets. See NVIDIA's
@@ -46,10 +48,10 @@ pixi run -e thor-teleop verify-thor-teleop
 pixi run -e thor verify-thor
 ~~~
 
-verify-thor requires ARM64 and a visible JAX CUDA device. Televuer and
+`verify-thor` requires ARM64 and a visible JAX CUDA device. Televuer and
 Unitree SDK2 Python are Pixi dependencies. The direct arm-only route needs
-`thor-teleop`; the separate PATH/Revo2 route also uses the `thor` environment.
-The G1 C++ arm bridge is needed only for the PATH route and requires the
+`thor-teleop`; the separate Revo2 hand-MPPI sampler also uses the `thor`
+environment. The G1 C++ bridge is needed for the PATH route and requires the
 Unitree SDK2 C++ checkout already used on the robot.
 
 ## Prepare G1
@@ -93,9 +95,12 @@ bash scripts/run_g1_dreamwaq_controller.sh
 
 DreamWaQ follows the target deployment START then A enable procedure. The
 default NEW2-3 export has no explicit standing/walking input, so X does not
-toggle its policy mode. This launcher starts the PATH adapter on rt/arm_sdk
-and DreamWaQ as the sole rt/lowcmd owner. It does not
-start the physical Dex1 or Revo2 service.
+toggle its policy mode. This launcher starts the PATH adapter on `rt/arm_sdk`
+and DreamWaQ as the sole `rt/lowcmd` owner. Start `dex1_1_gripper_server` on
+G1 PC2 before this launcher; the default `G1_HAND_BACKEND=dex1` waits up to
+five seconds for both hand state topics and stops startup if they are absent.
+Set `G1_HAND_BACKEND=none` when running without Dex1. The bridge publishes
+Dex1 commands itself and does not start the external Dex1 or Revo2 service.
 
 For the direct arm-only route, start the alternative body-only launcher on G1:
 
@@ -120,17 +125,19 @@ to Thor.
 
 ## Start Thor teleoperation
 
-On Thor, start the hand-tracking PATH stack in one interactive terminal:
+On Thor, start PATH in one interactive terminal:
 
 ~~~bash
 cd ~/BOOST
 pixi run -e thor-teleop path-teleop
 ~~~
 
-Open the printed secure Televuer URL on Galaxy XR and wait until the PATH log
-shows fresh XR wrist frames. Press `r` in that same terminal to start/resume
-arm following, `s` to start a wrist experiment, `s` again to stop and save, or
-`q` to stop and exit. Each trial directory under
+Pico is selected by default. Connect the Pico XRoboToolkit app to Thor's
+XRoboToolkit PC service and wait until PATH shows fresh wrist frames. Set
+`BOOST_XR_DEVICE=galaxy` to use Galaxy XR/Televuer. Press `r` in the PATH
+terminal to start/resume arm following, `s` to start a wrist experiment, `s`
+again to stop and save, or `q` to stop and exit. Holding Pico trigger or grip
+closes Dex1; releasing it opens the gripper. Each trial directory under
 `$HOME/data/boost/path_wrist_experiments` contains `data.csv`, `summary.json`,
 and the lossless head and wrist camera JPEGs plus `images_index.csv`. The CSV
 records wrist targets/tracking, fresh BrainCo command/state error and debounced
@@ -138,7 +145,7 @@ per-finger contact, and upper-body torque estimates. Override the data root
 with `BOOST_PATH_EXPERIMENT_DATA_ROOT`; use recorder `--no-images` only when
 camera capture is not wanted.
 
-In a second Thor terminal, start Revo2 hand MPPI:
+For a Revo2 hand setup only, start Revo2 hand MPPI in a second Thor terminal:
 
 ~~~bash
 cd ~/BOOST
@@ -157,11 +164,13 @@ receive-age checks before publishing arm targets. XR wrist goals also pass
 through source-time outlier rejection, a 5 Hz SE(3) low-pass and bounded
 startup/engagement/return references before IK.
 
-PATH publishes 14 arm targets on LCM channel G1_PATH_UPPER_COMMAND; the G1
-adapter republishes them on rt/arm_sdk. Thor and G1 must permit the configured
-LCM multicast group 239.255.76.67:7667. Revo2 topics are listed in
-[protocols.md](protocols.md). Open the Galaxy XR URL printed by Televuer using
-the Thor Wi-Fi address reachable by the headset.
+PATH publishes 14 arm targets and the grip bits on LCM channel
+G1_PATH_UPPER_COMMAND; the G1 adapter republishes arms on `rt/arm_sdk` and grip
+commands on Dex1 DDS. Thor and G1 must permit the configured LCM multicast
+group 239.255.76.67:7667. Revo2 topics are listed in
+[protocols.md](protocols.md). Connect Pico through the XRoboToolkit app; for
+Galaxy XR, open the Televuer URL printed by its manager using the Thor Wi-Fi
+address reachable by the headset.
 
 If G1 state does not appear in PATH, run the same read-only link report on both
 hosts:
@@ -185,12 +194,10 @@ to the Conda/Pixi Python that imports `lcm` if the base Python does not.
 ## Bring-up checks
 
 1. Confirm Thor and G1 use the intended robot interface and matching DDS domain.
-2. Start the external BrainCo service and confirm fresh state from both hands.
-3. Run the G1 arm bridge in dry-run; check state relay and PATH packet sequence.
-4. Start Galaxy XR and PATH; confirm wrist frames and arm commands are fresh.
-5. Run hand MPPI without publishing and inspect targets and measured hand state.
-6. Enable DreamWaQ arm/body control and the hand publisher only after confirming
-   command ownership and the robot's supported posture.
+2. Start the selected hand service; for Dex1, confirm fresh state from both hands.
+3. Run the G1 bridge in dry-run; check state relay and PATH packet sequence.
+4. Start Pico (or select Galaxy XR); confirm fresh wrist/controller frames.
+5. Enable DreamWaQ control only after confirming command ownership and posture.
 
 Do not run the MuJoCo simulator or its loopback publishers on the physical DDS
 network. Check command age and ownership logs before enabling motion. Hardware

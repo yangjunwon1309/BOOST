@@ -2,10 +2,10 @@
 
 BOOST separates teleoperation, robot I/O, perception, and controller runtimes.
 
-- `boost/teleop/`: Galaxy XR manager, PATH state machine, and teleoperation messages.
+- `boost/teleop/`: Pico and Galaxy XR managers, PATH state machine, and teleoperation messages.
 - `boost/control/arm/path_planning/`: PATH nonlinear bimanual arm IK.
 - `boost/control/hand_mppi/`: Revo2 iCEM/MPOPI retargeting and BrainCo DDS mapping.
-- `boost/io/g1_bridge/`: G1 arm-only adapter and GST1 state relay.
+- `boost/io/g1_bridge/`: G1 arm adapter, Dex1-1 DDS writer, and GST1 state relay.
 - `boost/sim/mujoco/`: G1/Revo2 scene, in-process DreamWaQ policy, DDS bridge, and surface queries.
 - `external/dreamwaq_g1_29dof/`: selected DreamWaQ runtime and `new2_3_backpack_lower8cm_299999` default export.
 - `external/g1_ws/`: target command, state, and camera schema references.
@@ -15,11 +15,12 @@ BOOST separates teleoperation, robot I/O, perception, and controller runtimes.
 
 ## Physical G1
 
-PATH sends its 14 arm targets over PDU1/LCM. The G1 adapter publishes those
-targets on `rt/arm_sdk` and relays robot state to Thor. DreamWaQ reads the arm
-targets and `rt/lowstate`, merges body and arm commands, and owns the sole
-hardware `rt/lowcmd` publisher. The external BrainCo hand service owns Revo2
-serial I/O; Thor's hand-MPPI process publishes the separate hand DDS targets.
+PATH sends its 14 arm targets and Pico trigger/grip bits over PDU1/LCM. The G1
+adapter publishes arm targets on `rt/arm_sdk`, Dex1-1 commands on its DDS
+topics, and relays robot state to Thor. DreamWaQ reads the arm targets and
+`rt/lowstate`, merges body and arm commands, and owns the sole hardware
+`rt/lowcmd` publisher. The external BrainCo hand service owns Revo2 serial I/O;
+Thor's hand-MPPI process publishes the separate Revo2 DDS targets.
 The G1 Teleimager serves the wrist cameras and sends their TIM2/ZMQ frames to
 Thor. A separate Thor Teleimager serves the stereo head camera; the PATH
 experiment recorder subscribes to both hosts directly.
@@ -36,7 +37,7 @@ setup and launch scripts are in `scripts/`.
 
 ## Thor
 
-`thor-teleop` isolates Televuer/PATH's NumPy 1 environment. `thor` isolates the
+`thor-teleop` isolates Pico, Televuer, and PATH's NumPy 1 environment. `thor` isolates the
 JAX/MJX hand sampler with NumPy 2 and CUDA 13. The processes exchange fresh
 hand frames over the existing local ZMQ endpoint. These ARM64 environments are
 declared separately in `pixi.toml`.

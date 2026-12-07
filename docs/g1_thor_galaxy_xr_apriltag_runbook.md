@@ -1,6 +1,6 @@
-# Thor + G1 Galaxy XR / Dex1-1 / AprilTag 실기 구동 가이드
+# Thor + G1 Pico / Dex1-1 / AprilTag 실기 구동 가이드
 
-이 가이드는 실제 G1에서 Galaxy XR 팔 teleop과 Dex1-1 그리퍼를 사용하고,
+이 가이드는 실제 G1에서 Pico controller teleop과 Dex1-1 그리퍼를 사용하고,
 AprilTag pose를 PATH trial에 기록하는 실행 순서다. 기존
 [Revo2 runbook](g1_thor_galaxy_xr_revo2_runbook.md)은 BrainCo/Revo2 경로를
 설명하므로, 이 가이드에서는 Revo2 MPPI를 실행하지 않는다.
@@ -11,12 +11,12 @@ AprilTag pose를 PATH trial에 기록하는 실행 순서다. 기존
 | --- | --- | --- | --- |
 | G1 PC2 | G1-A | `dex1_1_gripper_server` | Dex1-1 USB 그리퍼 서버와 DDS 상태/명령 |
 | G1 PC2 | G1-B | `scripts/run_g1_teleimager.sh` | G1 wrist TIM2 이미지 서버 |
-| G1 PC2 | G1-C | `scripts/run_g1_dreamwaq_controller.sh` | DreamWaQ body controller와 PATH arm bridge |
+| G1 PC2 | G1-C | `scripts/run_g1_dreamwaq_controller.sh` | DreamWaQ, PATH arm bridge, Dex1 DDS writer |
 | Thor | T-A | Teleimager `image_server` | Thor에 연결된 head stereo 카메라, TIM2 port 55558 |
 | Thor | T-B | `apriltag-dry-run` 또는 `apriltag-track` | TIM2 프레임 처리, pose 확인 또는 port 5568 발행 |
-| Thor | T-C | `path-teleop` | Galaxy XR manager, PATH bridge, Dex1 DDS command, trial recorder |
+| Thor | T-C | `path-teleop` | Pico (default) 또는 Galaxy XR manager, PATH bridge, trial recorder |
 
-T-A부터 T-C까지 각각 별도 터미널을 사용한다. `path-teleop`은 Galaxy XR
+T-A부터 T-C까지 각각 별도 터미널을 사용한다. `path-teleop`은 선택된 XR
 manager와 recorder를 자체적으로 시작하므로 이 둘을 별도로 실행하지 않는다.
 
 ## 1. 호스트와 코드 준비
@@ -137,7 +137,10 @@ head를 Thor의 `127.0.0.1:55558`에서 받고 wrist 둘을 G1에서 받는다.
 ### G1-C — DreamWaQ와 PATH arm bridge
 
 다른 G1 터미널에서 실행한다. 이 launcher가 PATH arm/state bridge도 시작하므로
-bridge를 별도로 띄우지 않는다.
+bridge를 별도로 띄우지 않는다. G1-A Dex1 server를 먼저 켜 둔다. bridge는
+기본 `G1_HAND_BACKEND=dex1`으로 시작하며, `[dex1] Initialized left/right`를
+확인한다. 서버가 없으면 bridge와 DreamWaQ 시작이 중단된다. Dex1 없이
+기동할 때만 `G1_HAND_BACKEND=none`을 지정한다.
 
 ```bash
 cd ~/BOOST
@@ -200,24 +203,28 @@ tracker는 `tcp://*:5568`에서 multipart topic `apriltag_poses`를 발행한다
 검출이 없는 프레임도 빈 `detections` 메시지로 발행한다. tracker는
 `path-teleop`과 별개로 실행되며 자동으로 시작되지 않는다.
 
-## 6. Dex1 bridge control과 PATH recording
+## 6. Pico control과 PATH recording
 
-### T-C — Galaxy XR, PATH bridge, Dex1 command, recorder
+### T-C — Pico, PATH bridge, Dex1 command, recorder
 
 ```bash
 cd ~/BOOST
-PIXI_FROZEN=true pixi run -e thor-teleop path-teleop
+BOOST_XR_DEVICE=pico PIXI_FROZEN=true pixi run -e thor-teleop path-teleop
 ```
 
-PATH bridge가 Televuer의 엄지–검지 끝 거리로 Dex1 목표를 계산해
-`rt/dex1/{left,right}/cmd` DDS topic에 발행하고 server state를 구독한다.
-`DEX1_DDS_INTERFACE`는 G1에 연결된 Thor 네트워크 인터페이스여야 한다.
-이 실행 중에는 같은 command topic을 쓰는 별도 `dex1-publish`를 실행하지 않는다.
+Pico의 XRoboToolkit 앱으로 Thor의 XRoboToolkit PC service에 연결한다.
+`path-teleop`은 기본으로 Pico manager를 선택한다. Galaxy XR을 쓸 때는
+`BOOST_XR_DEVICE=galaxy`를 설정한다.
 
-Galaxy XR headset에서 `https://192.168.0.16:8012/`에 접속한다. Wi-Fi 주소가
-달라졌으면 현재 Thor Wi-Fi 주소를 사용한다. manager log에서 연결과 유효한
-좌우 wrist frame을 확인하고, PATH log에서 최신 XR frame과 G1 state가
-들어오는 것을 확인한다.
+Pico controller trigger 또는 grip을 누르는 동안 해당 Dex1 gripper가 닫히고,
+놓으면 열린다. grip bit는 PATH PDU1 packet을 거쳐 G1 C++ bridge에서 Dex1 DDS
+command가 된다. 이 실행 중에는 같은 command topic을 쓰는 `dex1-publish`를
+실행하지 않는다. Thor recorder는 G1 bridge의 `cmd`와 server의 `state`를
+읽기 전용으로 기록한다. recorder CSV schema는 바뀌지 않는다.
+
+PATH terminal에서 manager의 `targets_valid`, trigger/grip 상태와 최신 XR
+frame을 확인한다. Galaxy XR manager를 선택했다면 headset에서 Thor의 secure
+Televuer URL을 열고 유효한 좌우 wrist frame을 확인한다.
 
 그 다음 **T-C의 PATH 터미널에서** 아래 순서로 한 trial을 기록한다.
 

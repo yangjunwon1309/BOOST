@@ -9,7 +9,8 @@ tracking/speed/distance, Dex1, hand-contact, and camera-index columns.
 
 On G1 PC2, the user runs `sudo ./dex1_1_gripper_server --network eth0`. When
 calibration is needed, run `sudo ./dex1_1_gripper_server --network eth0 -c`
-with the gripper closed. On Thor, run
-`DEX1_DDS_INTERFACE=eth0 pixi run -e thor-teleop dex1-publish`
-beside `path-teleop`. Set `BOOST_TASK` only when a language instruction should
-be written into `summary.json`; an unset or empty value records an empty task.
+with the gripper closed. On Thor, `path-teleop` enables the bridge's Dex1 DDS
+publisher using `DEX1_DDS_INTERFACE` (default `eth0`). Do not run the standalone
+`dex1-publish` at the same time, since both publish to the same Dex1 command
+topics. Set `BOOST_TASK` only when a language instruction should be written into
+`summary.json`; an unset or empty value records an empty task.

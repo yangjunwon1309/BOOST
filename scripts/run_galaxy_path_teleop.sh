@@ -59,6 +59,6 @@ recorder_pid=$!
 
 echo "Galaxy XR hand teleop stack is starting. In this terminal: r=start/resume, s=record start/stop, q=stop and exit."
 echo "Teleop experiment trials: $data_root/path_wrist_experiment_NNN/"
-echo "The Dex1-1 publisher is a separate terminal: DEX1_DDS_INTERFACE=eth0 pixi run -e thor-teleop dex1-publish"
+echo "PATH bridge publishes Dex1 pinch commands on DDS interface $DEX1_DDS_INTERFACE. Do not run dex1-publish at the same time."
 
-bash scripts/run_state_machine_bridge.sh "$@"
+bash scripts/run_state_machine_bridge.sh --dex1-dds-interface "$DEX1_DDS_INTERFACE" "$@"

@@ -61,3 +61,15 @@ values in [0, 1], ordered Thumb, Thumb_aux, Index, Middle, Ring, Pinky.
 Thor's hand MPPI process publishes fresh targets and reads measured state; the
 G1 arm bridge does not publish hand commands. Revo2 hands are independent of
 DreamWaQ's 29-joint rt/lowcmd body array.
+
+## Dex1-1 DDS
+
+The PATH state-machine bridge reads the validated Televuer hand landmarks and
+publishes one `MotorCmds_` entry per side at the configured Dex1 rate. It writes
+`rt/dex1/{left,right}/cmd` and reads `rt/dex1/{left,right}/state` on DDS domain
+0 using `DEX1_DDS_INTERFACE`. The user-run `dex1_1_gripper_server` on G1 PC2
+subscribes to those command topics and publishes the matching state topics.
+The command is the calibrated output-shaft position in radians (`0` closed,
+`5.4` open by default); the pinch mapping and command gains are in
+`configs/hands/dex1_1.yaml`. The standalone `dex1-publish` task uses the same
+topics and must not run alongside the PATH bridge publisher.

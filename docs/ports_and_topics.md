@@ -18,6 +18,7 @@ LAN address.
 | HTTP TCP 8080 | Perception server -> browser | HTTP | Mask, geometry, and operator view |
 | HTTP TCP 8082 | Remote wrist viewer -> browser | HTTP | Optional wrist-mask and target view |
 | LCM UDP 7667, 239.255.76.67 | Thor PATH <-> G1 adapter | G1_PATH_UPPER_COMMAND, G1_ROBOT_STATE | PDU1 arm targets and GST1 robot state |
+| Unitree DDS, domain 0 | Thor PATH bridge -> G1 PC2 Dex1 server | rt/dex1/{left,right}/{cmd,state} | One-axis Dex1-1 gripper commands and feedback |
 | LCM UDP 7667, 239.255.77.67 | G1 camera / Thor relay <-> worker | PATH_V11_WRIST_* | TIM2-derived wrist RGB and perception |
 | ZMQ TCP 55555 | Thor head Teleimager -> local clients | TIM2 preview | Head stereo preview |
 | ZMQ TCP 55556-55557 | Disabled by current presets | Legacy preview ports | Not used by the current recording path |

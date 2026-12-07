@@ -65,19 +65,18 @@ When calibration is needed, run `sudo ./dex1_1_gripper_server --network eth0 -c`
 with the gripper closed.
 
 On Thor, start the combined hand-tracking/PATH/recorder session in an
-interactive terminal, then run the Dex1 publisher in a second terminal:
+interactive terminal. PATH reads Televuer pinch landmarks and publishes the
+Dex1 commands to the G1 server over DDS:
 
 ~~~bash
 DEX1_DDS_INTERFACE=eth0 pixi run -e thor-teleop path-teleop
 ~~~
 
-~~~bash
-DEX1_DDS_INTERFACE=eth0 pixi run -e thor-teleop dex1-publish
-~~~
-
 After Galaxy XR hand tracking is connected, use `r` to start/resume, `s` to
 start or stop a wrist experiment recording, and `q` to stop. `dex1-dry-run`
 prints the pinch mapping and measured gripper position without publishing.
+Do not run `dex1-publish` beside `path-teleop`; it is the standalone publisher
+for sessions that do not use the PATH bridge.
 The optional `BOOST_TASK` environment variable is written to each trial's
 `summary.json`; leaving it unset or empty stores `"task": ""`.
 

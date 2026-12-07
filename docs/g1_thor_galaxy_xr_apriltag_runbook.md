@@ -14,10 +14,9 @@ AprilTag pose를 PATH trial에 기록하는 실행 순서다. 기존
 | G1 PC2 | G1-C | `scripts/run_g1_dreamwaq_controller.sh` | DreamWaQ body controller와 PATH arm bridge |
 | Thor | T-A | Teleimager `image_server` | Thor에 연결된 head stereo 카메라, TIM2 port 55558 |
 | Thor | T-B | `apriltag-dry-run` 또는 `apriltag-track` | TIM2 프레임 처리, pose 확인 또는 port 5568 발행 |
-| Thor | T-C | `dex1-publish` | Galaxy XR pinch 입력을 Dex1 DDS 명령으로 발행 |
-| Thor | T-D | `path-teleop` | Galaxy XR manager, PATH, trial recorder를 실행 |
+| Thor | T-C | `path-teleop` | Galaxy XR manager, PATH bridge, Dex1 DDS command, trial recorder |
 
-T-A부터 T-D까지 각각 별도 터미널을 사용한다. `path-teleop`은 Galaxy XR
+T-A부터 T-C까지 각각 별도 터미널을 사용한다. `path-teleop`은 Galaxy XR
 manager와 recorder를 자체적으로 시작하므로 이 둘을 별도로 실행하지 않는다.
 
 ## 1. 호스트와 코드 준비
@@ -201,31 +200,26 @@ tracker는 `tcp://*:5568`에서 multipart topic `apriltag_poses`를 발행한다
 검출이 없는 프레임도 빈 `detections` 메시지로 발행한다. tracker는
 `path-teleop`과 별개로 실행되며 자동으로 시작되지 않는다.
 
-## 6. Dex1 publisher와 PATH recording
+## 6. Dex1 bridge control과 PATH recording
 
-### T-C — Dex1 command publisher
-
-```bash
-cd ~/BOOST
-DEX1_DDS_INTERFACE=eth0 PIXI_FROZEN=true pixi run -e thor-teleop dex1-publish
-```
-
-`eth0`은 G1과 연결된 Thor 인터페이스여야 한다. 이 publisher가 Galaxy XR
-pinch command를 G1의 Dex1-1 server로 보낸다.
-
-### T-D — Galaxy XR, PATH, recorder
+### T-C — Galaxy XR, PATH bridge, Dex1 command, recorder
 
 ```bash
 cd ~/BOOST
 PIXI_FROZEN=true pixi run -e thor-teleop path-teleop
 ```
 
+PATH bridge가 Televuer의 엄지–검지 끝 거리로 Dex1 목표를 계산해
+`rt/dex1/{left,right}/cmd` DDS topic에 발행하고 server state를 구독한다.
+`DEX1_DDS_INTERFACE`는 G1에 연결된 Thor 네트워크 인터페이스여야 한다.
+이 실행 중에는 같은 command topic을 쓰는 별도 `dex1-publish`를 실행하지 않는다.
+
 Galaxy XR headset에서 `https://192.168.0.16:8012/`에 접속한다. Wi-Fi 주소가
 달라졌으면 현재 Thor Wi-Fi 주소를 사용한다. manager log에서 연결과 유효한
 좌우 wrist frame을 확인하고, PATH log에서 최신 XR frame과 G1 state가
 들어오는 것을 확인한다.
 
-그 다음 **T-D의 PATH 터미널에서** 아래 순서로 한 trial을 기록한다.
+그 다음 **T-C의 PATH 터미널에서** 아래 순서로 한 trial을 기록한다.
 
 1. `r` — 팔 tracking 시작 또는 재개. `r`은 recorder를 시작하지 않는다.
 2. `s` — 새 trial 기록 시작.
@@ -241,7 +235,7 @@ Galaxy XR headset에서 `https://192.168.0.16:8012/`에 접속한다. Wi-Fi 주�
 
 ## 7. Trial 결과 확인
 
-T-D에서 `q`로 종료한 뒤 Thor에서 가장 최근 trial을 확인한다.
+T-C에서 `q`로 종료한 뒤 Thor에서 가장 최근 trial을 확인한다.
 
 ```bash
 data_root="${BOOST_PATH_EXPERIMENT_DATA_ROOT:-$HOME/data/boost/path_wrist_experiments}"
@@ -265,8 +259,8 @@ PY
 
 ## 종료 순서
 
-1. PATH trial이 열려 있으면 T-D에서 `s`로 닫고, `q`로 PATH session을 끝낸다.
-2. T-C Dex1 publisher와 T-B AprilTag tracker에서 각각 `Ctrl+C`.
+1. PATH trial이 열려 있으면 T-C에서 `s`로 닫고, `q`로 PATH session을 끝낸다.
+2. T-B AprilTag tracker에서 `Ctrl+C`.
 3. T-A head Teleimager에서 `Ctrl+C`.
 4. G1-B Teleimager, G1-C DreamWaQ/bridge, G1-A Dex1 server를 각각 `Ctrl+C`.
 

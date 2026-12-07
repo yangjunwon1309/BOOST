@@ -18,27 +18,27 @@ publish:
   topic: apriltag_poses
 
 tags:
-  0: {object_id: cup, size_m: 0.040}
-  1: {object_id: plate, size_m: 0.040}
+  0: {object_id: cup, size_m: 0.050}
+  1: {object_id: plate, size_m: 0.050}
 
 cameras:
   left_wrist_camera:
     width: 640
     height: 480
-    fx: null
-    fy: null
-    cx: null
-    cy: null
-    dist: [0, 0, 0, 0, 0]
+    fx: 303.8303706
+    fy: 304.517467
+    cx: 320.2957221
+    cy: 244.053855
+    dist: [0.06340601777, -0.0508777388, 0.0009195989536, 0.0118414733, 0.00338042206]
     crop: null
   right_wrist_camera:
     width: 640
     height: 480
-    fx: null
-    fy: null
-    cx: null
-    cy: null
-    dist: [0, 0, 0, 0, 0]
+    fx: 320.5116342
+    fy: 328.4650586
+    cx: 291.8984866
+    cy: 274.0997519
+    dist: [-0.02837322413, 0.06675013387, 0.004684544073, -0.01161790865, -0.03660362698]
     crop: null
   head_camera:
     width: 1280

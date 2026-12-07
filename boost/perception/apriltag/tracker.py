@@ -310,9 +310,9 @@ class AprilTagTracker:
             )
 
         # Fail before opening image subscriptions if this OpenCV build lacks aruco.
-        detectors = {
-            name: create_detector(self.config["family"]) for name in camera_names
-        }
+        detectors = {}
+        for name in camera_names:
+            _dictionary, detectors[name] = create_detector(self.config["family"])
         from teleop.utils.recording_image_client import RecordingImageClient
 
         self.image_client = RecordingImageClient(
@@ -338,7 +338,7 @@ class AprilTagTracker:
         for camera_name in camera_names:
             thread = threading.Thread(
                 target=self._camera_loop,
-                args=(camera_name, camera_config[camera_name], detectors[camera_name]),
+                args=(camera_name, self.config["cameras"][camera_name], detectors[camera_name]),
                 name=f"apriltag-{camera_name}",
                 daemon=True,
             )

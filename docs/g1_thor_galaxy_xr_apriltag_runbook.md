@@ -58,7 +58,7 @@ SDK2 C++ 경로를 지정해 빌드한다.
 
 ```bash
 cd ~/BOOST
-UNITREE_SDK2_ROOT=/path/to/unitree_sdk2 ./boost/io/g1_bridge/build.sh
+UNITREE_SDK2_ROOT=/usr/local bash ./boost/io/g1_bridge/build.sh
 ```
 
 Thor의 `configs/perception/apriltag.yaml`에서 사용할 모든 카메라의
@@ -111,6 +111,7 @@ PIXI_FROZEN=true pixi run -e thor-teleop bash scripts/diagnose_g1_teleop_links.s
 G1 PC2의 Dex1-1 server 바이너리가 있는 디렉터리에서 한 번만 실행한다.
 
 ```bash
+cd /home/unitree/dex1_1_service/bin
 sudo ./dex1_1_gripper_server --network eth0
 ```
 
@@ -121,8 +122,13 @@ trial이 끝날 때까지 유지한다.
 ### G1-B — G1 wrist Teleimager
 
 ```bash
+# cd ~/BOOST
+# bash scripts/run_g1_teleimager.sh
+systemctl --user stop teleimager-nature.service
+
 cd ~/BOOST
-bash scripts/run_g1_teleimager.sh
+BOOST_TELEIMAGER_G1_CONFIG=/home/unitree/00_workspace/url_lerobot_nature/g1_deploy/thirdparty/teleimager/config/dex1_cam_nature.yaml \
+  bash scripts/run_g1_teleimager.sh
 ```
 
 기본 preset `hbvcam_4m2214hd_g1.yaml`의 TIM2 wrist stream은 왼쪽 port

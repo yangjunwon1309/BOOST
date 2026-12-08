@@ -7,11 +7,17 @@ objects:
     cad_path: boost/sim/mujoco/assets/box_parcel_room/photo_texture/box_cardboard.obj
     T_obj_tag:
       xyz_m: [-0.006740448, 0.003598938, 0.023850000]
-      quat_wxyz: [0.0, 1.0, 0.0, 0.0]
+      # Previous tag-frame convention value: [0.0, 1.0, 0.0, 0.0].
+      # Corrected to the tracker/IPPE_SQUARE convention by right-multiplying Rx(pi).
+      quat_wxyz: [1.0, 0.0, 0.0, 0.0]
     symmetry: {type: none}
   parcel_orange:
     tag_id: 1
     tag_size_m: 0.050
     cad_path: "/media/yjw/Extreme SSD/parcel_orange/parcel_orange.obj"
-    T_obj_tag: {xyz_m: [0.0003, 0.0054, 0.0536], quat_wxyz: [0.0046, 0.7073, 0.7069, -0.0076]}
+    T_obj_tag:
+      xyz_m: [0.0003, 0.0054, 0.0536]
+      # Previous tag-frame convention value: [0.0046, 0.7073, 0.7069, -0.0076].
+      # Corrected quaternion is q_yaml ⊗ Rx(pi); translation is unchanged.
+      quat_wxyz: [-0.7073, 0.0046, -0.0076, -0.7069]
     symmetry: {type: none}

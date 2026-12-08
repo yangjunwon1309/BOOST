@@ -75,19 +75,19 @@ objects:
     cad_path: boost/sim/mujoco/assets/box_parcel_room/photo_texture/box_cardboard.obj
     T_obj_tag:
       xyz_m: [-0.006740448, 0.003598938, 0.023850000]
-      quat_wxyz: [0.0, 1.0, 0.0, 0.0]  # +X 오른쪽, +Y 아래, +Z 태그 뒷면 방향
+      quat_wxyz: [1.0, 0.0, 0.0, 0.0]  # 이전 값 [0.0, 1.0, 0.0, 0.0] · Rx(pi) 보정
     symmetry: {type: none}
   parcel_orange:
     tag_id: 1
     tag_size_m: 0.050
     cad_path: /media/yjw/Extreme SSD/parcel_orange/parcel_orange.obj
-    T_obj_tag: {xyz_m: [0.0003, 0.0054, 0.0536], quat_wxyz: [0.0046, 0.7073, 0.7069, -0.0076]}
+    T_obj_tag: {xyz_m: [0.0003, 0.0054, 0.0536], quat_wxyz: [-0.7073, 0.0046, -0.0076, -0.7069]}  # 이전 값 [0.0046, 0.7073, 0.7069, -0.0076] · Rx(pi) 보정
     symmetry: {type: none}
 ```
 
-- 태그 좌표계는 OpenCV `SOLVEPNP_IPPE_SQUARE` 정의를 따른다: 중심이 원점, x 오른쪽, y 아래, z는 태그 뒷면 방향.
+- 태그 좌표계는 `stages.py`의 `tag_corners` 및 tracker `IPPE_SQUARE` 입력 순서를 따른다: 중심이 원점, x 오른쪽, y 위, +z는 태그 앞면 바깥(카메라 쪽) 방향.
 - 쿼터니언 순서는 wxyz다. 읽을 때 단위 노름인지 확인하고, 1e-3 안에서 벗어나면 정규화한다. 그 값을 보고한다.
-- 두 태그 모두 태그 z = −z_obj다. 즉 태그 면이 물체 +z(위)를 향한다. 이것은 확인값으로만 보고한다.
+- `T_obj_tag` quaternion은 기존 yaml 값을 `Rx(π)`와 오른쪽 곱해 코드의 태그 좌표계에 맞춘다. 평행이동은 기존 값을 유지한다. 현재 보정 후 두 태그의 +z는 물체 +z와 같은 방향(위)을 향하는지 확인하고 보고한다.
 
 **`configs/perception/camera_extrinsics.yaml`**
 

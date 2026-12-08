@@ -1,5 +1,41 @@
 # BOOST object pose graph v1 report
 
+## continue6 — corrected tag-frame sign and U3 rejudgment (stopped)
+
+- Status: U0–U2 reused unchanged. One complete continue6 U3 analysis ran; its box gate failed by one observation, so U4 and the P0–P7 pipeline were not run. No push was performed.
+- Configuration correction: `T_obj_tag_code = T_obj_tag_previous · Rx(π)`; translations did not change. Box quaternion is identity; parcel quaternion is `[-0.7073, 0.0046, -0.0076, -0.7069]`. The old quaternions remain as comments in `objects.yaml`.
+- Spec §2 now defines the tracker tag frame from the actual IPPE corner order: origin at the tag center, +x right, +y up, +z outward from the tag front. `objects.yaml` quaternion norms are 1.000000 (box) and 1.000030 (parcel_orange).
+- CAD confirmation after the correction (same geometry values as continue5):
+
+| Object | Tag center to surface (mm) | Front normal to surface normal (°) | Nearest point in object frame (m) | Tag +z · object +z | CAD SHA-256 |
+|---|---:|---:|---|---:|---|
+| box | 10.350 | 0.000 | [-0.006740448, 0.003598938, 0.013500000] | 1.000000 | `177eec17897af2b2f7b1eddcad1807ea929932c2174c698c89dcff79c973b921` |
+| parcel_orange | 0.586 | 19.869 | [0.000194376, 0.005568060, 0.054151884] | 0.999842 | `ae97d611b25c073daa4c3421bfea4430fe53b2d97ff45ccf78d04707f6287b75` |
+
+- U3 used rows whose existing `objects_pose.csv` source is `static`, aligned with each trial's saved P5 `delta_ns` (-55 ms), then excluded `[t_c−0.5 s, t_e+0.5 s]`. For 3 events without `t_e`, the closed phase ended at `t_r`. The same filtered observations were used before and after the sign correction. FK used the same waist-inclusive interpolated state and unchanged `T_torso_cam`.
+
+| Object | Static observations | Before object +z z p50 | Before ≤20° | After object +z z p50 | After ≤20° | After ≤30° | U3 decision |
+|---|---:|---:|---:|---:|---:|---:|---|
+| box | 4,754 | -0.988459 | 0/4,754 (0%) | 0.988459 | 4,278/4,754 (89.987%) | 4,278/4,754 (89.987%) | **fail** |
+| parcel_orange | 2,548 | -0.929356 | 0/2,548 (0%) | 0.926722 | 1,101/2,548 (43.21%) | 1,855/2,548 (72.76%) | pass: median z > 0 |
+
+The box threshold requires at least 4,279 of 4,754 observations at ≤20° (90%). The measured 4,278 is short by one, so the specified U3 stop condition applies. The parcel median z condition passes; its 20°/30° rates are recorded only.
+
+| Box static up-axis result | Value |
+|---|---:|
+| Mean pelvis-frame up axis | [-0.030118, 0.113080, 0.993129] |
+| Total tilt from pelvis +z | 6.720° |
+| Pitch component (x–z) | -1.737° |
+| Roll component (y–z) | 6.496° |
+
+The total tilt is 6.720°, not approximately 9°; no extrinsic correction was made. Position medians changed as expected: box [0.509581, -0.007723, -0.142740] m before to [0.501106, -0.011594, -0.187914] m after; parcel_orange [0.634997, -0.458873, -0.180382] m to [0.665309, -0.490810, -0.277160] m. Box yaw p50 remained -98.17°; parcel yaw p50 changed from -41.37° to 48.24°, which does not match the stated yaw-invariance expectation. The specified quaternion product was retained; no additional convention change was made.
+
+U1's maximum decoded-pixel difference of 3 remains recorded as JPEG inverse-IDCT rounding, not a rotation failure. The initial U3 preflight invocation exited before analysis because the root `delta.json` had a null offset; the completed U3 analysis used the saved per-trial P5 offset (-55 ms). U3 runtime was 7.09 s, one worker, peak monitored PSS 175,140,864 bytes; MemoryMax was 80% of available RAM. U0–U2 were not rerun. U4, P0, P3 statistics, D1–D4, P4, P1, P5, P6, P7, and the pipeline report remain unrun due to the U3 stop.
+
+U3 artifact: [continue6 U3 results](../../../data/boost/derived/prep_v1/report/U3_continue6.json).
+
+Continue6 commits: `f7fe31c` Correct object tag frame convention; `eb9d0dc` Reassess U3 using static observations; `7c9a7ae` Read U3 alignment from saved P5 models.
+
 ## continue5 — head 180° restoration (stopped at U3 gate)
 
 - Status: U0–U3 completed; U3 upright gate failed, so U4 and U5 were not run. P2 and earlier pipeline results remain unchanged.
@@ -1661,8 +1697,8 @@ Resume rule: code commit is provenance only; P0 reused 101/101 done records and 
 
 | object | CAD path | sha256 | bbox (m) | tag center to surface (mm) | normal angle (°) | nearest surface point in object frame (m) | quaternion norm | tag z · object z |
 |---|---|---|---|---:|---:|---|---:|---:|
-| box | boost/sim/mujoco/assets/box_parcel_room/photo_texture/box_cardboard.obj | 177eec17897af2b2f7b1eddcad1807ea929932c2174c698c89dcff79c973b921 | 0.200 × 0.237 × 0.099 | 10.350 | 0.000 | [-0.006740448, 0.003598938, 0.013500000] | 1.000000 | -1.000000 |
-| parcel_orange | /media/yjw/Extreme SSD/parcel_orange/parcel_orange.obj | ae97d611b25c073daa4c3421bfea4430fe53b2d97ff45ccf78d04707f6287b75 | 0.199618 × 0.180704 × 0.058997 | 0.586 | 19.869 | [0.000194376, 0.005568060, 0.054151884] | 1.000030 | -0.999842 |
+| box | boost/sim/mujoco/assets/box_parcel_room/photo_texture/box_cardboard.obj | 177eec17897af2b2f7b1eddcad1807ea929932c2174c698c89dcff79c973b921 | 0.200 × 0.237 × 0.099 | 10.350 | 0.000 | [-0.006740448, 0.003598938, 0.013500000] | 1.000000 | 1.000000 |
+| parcel_orange | /media/yjw/Extreme SSD/parcel_orange/parcel_orange.obj | ae97d611b25c073daa4c3421bfea4430fe53b2d97ff45ccf78d04707f6287b75 | 0.199618 × 0.180704 × 0.058997 | 0.586 | 19.869 | [0.000194376, 0.005568060, 0.054151884] | 1.000030 | 0.999842 |
 
 head_camera parent: torso_link; crop: [0, 0, 640, 480]
 T_parent_cam xyz m: [0.092978839059, 0.01753, 0.465225339059]; quat wxyz: [0.255707185749, -0.659252482101, 0.659252482101, -0.255707185749]

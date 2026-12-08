@@ -76,7 +76,8 @@ def _stage_records(started: float) -> tuple[list[list[object]], float | None]:
     rows = []
     report_wall = None
     for stage in ("P0", "P1", "P2", "P4", "P5", "P6", "P7", "report"):
-        path = folder / f"{stage}.execution.json"
+        matches = list(folder.glob(f"{stage}*.execution.json"))
+        path = max(matches, key=lambda item: item.stat().st_mtime_ns) if matches else folder / f"{stage}.execution.json"
         if path.exists():
             doc = read_json(path)
             rows.append([stage, doc.get("wall_time_s"), doc.get("max_pss_bytes"), doc.get("exit_code")])

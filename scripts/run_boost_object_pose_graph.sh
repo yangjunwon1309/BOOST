@@ -33,12 +33,22 @@ run_stage() {
   local available_kib memory_max
   available_kib="$(awk '$1 == "MemAvailable:" {print $2; exit}' /proc/meminfo)"
   memory_max="$((available_kib * 1024 * 80 / 100))"
+  local stem record console attempt
+  stem="$OUTPUT_ROOT/report/$stage"
+  record="$stem.execution.json"
+  console="$stem.console.log"
+  attempt=1
+  while [[ -e "$record" || -e "$console" ]]; do
+    attempt=$((attempt + 1))
+    record="$stem-attempt${attempt}.execution.json"
+    console="$stem-attempt${attempt}.console.log"
+  done
   systemd-run --user --scope --quiet \
     -p "MemoryMax=${memory_max}" \
     -- "$MONITOR_PYTHON" "$MONITOR" \
        --memory-max "$memory_max" \
-       --record "$OUTPUT_ROOT/report/${stage}.execution.json" \
-       --console "$OUTPUT_ROOT/report/${stage}.console.log" \
+       --record "$record" \
+       --console "$console" \
        -- "$PYTHON" "$ENTRY" "$stage"
 }
 

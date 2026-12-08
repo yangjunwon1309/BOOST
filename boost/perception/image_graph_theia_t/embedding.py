@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import importlib.metadata
+import json
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -120,6 +121,52 @@ def _forward_batch(model, images: list[np.ndarray]) -> np.ndarray:
     return pool_spatial_tokens(output.float().cpu().numpy()).astype(np.float16)
 
 
+def _recover_saved_trial_output(output: Path, done_path: Path, signature: dict, rel: str,
+                               source: Path, manifest: dict) -> dict:
+    """Promote an atomic NPZ left by a process interrupted before its done marker."""
+    p0_input = trial_input_signature(manifest, rel)
+    frames = _read_image_index(source / "images_index.csv")
+    camera_stats = {}
+    arrays = np.load(output)
+    try:
+        for camera in CAMERAS:
+            rows = frames[camera]
+            seq = np.asarray([item["frame_sequence"] for item in rows], dtype=np.int64)
+            times_ns = np.asarray([item["capture_monotonic_time_ns"] for item in rows], dtype=np.int64)
+            pooled = arrays[f"{camera}_pooled"]
+            if pooled.ndim != 2 or pooled.shape[0] != len(rows) or pooled.shape[1] == 0 or pooled.shape[1] % 4:
+                raise ImageGraphError(f"partial I1 output shape cannot be recovered: {rel}/{camera}: {pooled.shape}")
+            if not np.array_equal(arrays[f"{camera}_frame_sequence"], seq):
+                raise ImageGraphError(f"partial I1 frame sequence mismatch: {rel}/{camera}")
+            if not np.array_equal(arrays[f"{camera}_capture_monotonic_time_ns"], times_ns):
+                raise ImageGraphError(f"partial I1 capture time mismatch: {rel}/{camera}")
+            camera_stats[camera] = {
+                "frame_count": len(rows),
+                "decode_failed_count": int((~np.all(np.isfinite(pooled), axis=1)).sum()),
+                "image_bytes": int(sum(_safe_image_path(source, item["image_file"]).stat().st_size for item in rows)),
+                "feature_dim": int(pooled.shape[1] // 4),
+                "wall_time_s": 0.0,
+                "recovered_atomic_output": True,
+            }
+    except KeyError as exc:
+        raise ImageGraphError(f"partial I1 output is missing an array: {output}: {exc}") from exc
+    finally:
+        arrays.close()
+    frame_count = sum(value["frame_count"] for value in camera_stats.values())
+    image_bytes = sum(value["image_bytes"] for value in camera_stats.values())
+    if frame_count != int(p0_input["image_count"]) or image_bytes != int(p0_input["image_bytes"]):
+        raise ImageGraphError(f"partial I1 output input count/bytes mismatch for {rel}")
+    result = {
+        "trial": rel, "camera": camera_stats,
+        "decode_failed_count": sum(value["decode_failed_count"] for value in camera_stats.values()),
+        "frame_count": frame_count, "image_bytes_read": image_bytes,
+        "wall_time_s": 0.0, "img_per_s": None, "recovered_atomic_output": True,
+        "output_shape_by_camera": {camera: [camera_stats[camera]["frame_count"], 4 * camera_stats[camera]["feature_dim"]] for camera in CAMERAS},
+    }
+    write_json_once(done_path, {"signature": signature, "code_commit": git_commit(), "result": result})
+    return result
+
+
 def _trial_embedding(model, rel: str, manifest: dict, manifest_sha256: str, config_hash: str, model_revision: str) -> dict:
     check_data_root()
     source = trial_path(rel)
@@ -143,10 +190,12 @@ def _trial_embedding(model, rel: str, manifest: dict, manifest_sha256: str, conf
     stem = Path(rel)
     output = OUTPUT_ROOT / "emb" / stem.with_suffix(".npz")
     done_path = OUTPUT_ROOT / "emb" / stem.with_suffix(".done.json")
-    if validate_done(done_path, signature, [output]):
+    if done_path.is_file() and validate_done(done_path, signature, [output]):
         with done_path.open(encoding="utf-8") as stream:
-            saved = __import__("json").load(stream)["result"]
+            saved = json.load(stream)["result"]
         return {**saved, "skipped": True}
+    if output.exists() and not done_path.exists():
+        return _recover_saved_trial_output(output, done_path, signature, rel, source, manifest)
 
     frames = _read_image_index(source / "images_index.csv")
     frame_count = sum(len(frames[camera]) for camera in CAMERAS)

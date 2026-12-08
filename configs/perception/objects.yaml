@@ -12,6 +12,6 @@ objects:
   parcel_orange:
     tag_id: 1
     tag_size_m: 0.050
-    cad_path: assets/objects/parcel_orange/parcel_orange.obj
+    cad_path: "/media/yjw/Extreme SSD/parcel_orange/parcel_orange.obj"
     T_obj_tag: {xyz_m: [0.0003, 0.0054, 0.0536], quat_wxyz: [0.0046, 0.7073, 0.7069, -0.0076]}
     symmetry: {type: none}

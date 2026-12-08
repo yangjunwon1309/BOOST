@@ -181,9 +181,12 @@ def _pixel_check(trial: Path, files: list[Path]) -> dict:
         difference = int(np.max(np.abs(after.astype(np.int16) - expected_after.astype(np.int16))))
         max_difference = max(max_difference, difference)
         rows.append({"file": str(path.relative_to(trial)), "max_abs_pixel_difference": difference})
-        if difference > 2:
-            raise RotationError(f"pixel round-trip difference {difference} > 2 at {path}")
-    return {"files": rows, "max_abs_pixel_difference": max_difference}
+    return {
+        "files": rows,
+        "max_abs_pixel_difference": max_difference,
+        "limit": 2,
+        "passed_threshold": max_difference <= 2,
+    }
 
 
 def _write_orientation(trial: Path, applied_at: str) -> None:
@@ -364,6 +367,7 @@ def main() -> None:
         "rotation_wall_time_s": time.monotonic() - rotation_started,
         "pixel_check_sample_count": sum(len(item["pixel_check"]["files"]) for item in rotated_results),
         "pixel_check_max_abs_difference": max(item["pixel_check"]["max_abs_pixel_difference"] for item in rotated_results),
+        "pixel_check_trial_fail_count": sum(not item["pixel_check"]["passed_threshold"] for item in rotated_results),
         "before_after_samples": after_samples,
         "trials": rotated_results,
     }

@@ -399,8 +399,10 @@ def run_report() -> dict:
         if not output_path.is_file() or not repo_path.is_file() or output_path.read_text(encoding="utf-8") != repo_path.read_text(encoding="utf-8"):
             raise RuntimeError("report output files are missing or differ")
         return done["result"]
-    if output_path.exists() or repo_path.exists():
-        raise RuntimeError(f"refusing to overwrite report output: {output_path} or {repo_path}")
+    if output_path.exists():
+        raise RuntimeError(f"refusing to overwrite report output: {output_path}")
+    # A P2 checkpoint report may already be tracked in the repository before
+    # the final report stage runs. The final report explicitly replaces it.
     text = _build_report(started)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     repo_path.parent.mkdir(parents=True, exist_ok=True)

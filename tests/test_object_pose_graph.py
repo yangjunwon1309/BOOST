@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import math
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
+import pandas as pd
 from scipy.spatial.transform import Rotation
 
 from boost.perception.object_pose_graph.geometry import (
     axial_normalize, inverse, perturb_right, rotation_distance, transform,
 )
 from boost.perception.object_pose_graph.graph import _bridges, _compute_radii, _feature_vector, _pair_components
+from boost.perception.object_pose_graph.preprocess import _tag_counts
 from boost.perception.object_pose_graph.stages import _fk_candidate_pass, camera_parameters, project_tag
 from boost.perception.object_pose_graph.trajectory import _fit_pose
 
@@ -109,6 +114,29 @@ class ObjectPoseGraphTests(unittest.TestCase):
         _, stats = _bridges(nodes, radius, False, sample_check=True)
         self.assertTrue(stats["sample_validation"]["sample_exact_match"])
         self.assertLessEqual(stats["max_bridge_rho"], 1.0 + 1e-12)
+
+    def test_live_rows_without_tag_id_are_not_counted(self):
+        offline = pd.DataFrame([{
+            "camera": "head_camera",
+            "capture_monotonic_time_ns": 1234,
+            "frame_sequence": 7,
+            "detections_json": '[{"tag_id":0,"object_id":"box","size_m":0.05,"p":[0,0,1],"q_wxyz":[1,0,0,0],"reproj_px":0.2,"corners_px":[[1,1],[2,1],[2,2],[1,2]],"detection_pass":"base"}]',
+        }])
+        live = pd.DataFrame([
+            {"camera": "right_wrist_camera", "tag_id": np.nan, "capture_monotonic_time_ns": np.nan,
+             "p_x": np.nan, "p_y": np.nan, "p_z": np.nan, "q_w": np.nan, "q_x": np.nan, "q_y": np.nan, "q_z": np.nan},
+            {"camera": "head_camera", "tag_id": 0, "capture_monotonic_time_ns": 1234,
+             "p_x": 0.0, "p_y": 0.0, "p_z": 1.0, "q_w": 1.0, "q_x": 0.0, "q_y": 0.0, "q_z": 0.0},
+        ])
+        objects = {"box": {"tag_id": 0, "tag_size_m": 0.05}}
+        april_cfg = {"tags": {"0": {"size_m": 0.05}}}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            offline_path = Path(temp_dir) / "apriltag_head_offline.csv"
+            live_path = Path(temp_dir) / "apriltag.csv"
+            with patch("boost.perception.object_pose_graph.preprocess._csv", side_effect=[offline, live]):
+                result = _tag_counts(offline_path, objects, april_cfg, live_path)
+        self.assertEqual(result["live_detection_counts"], {"head_camera:0": 1})
+        self.assertEqual(result["offline_live_same_capture_match_count"], 1)
 
 
 if __name__ == "__main__":

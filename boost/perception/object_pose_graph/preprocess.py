@@ -96,10 +96,14 @@ def _tag_counts(path: Path, objects: dict, april_cfg: dict, live_path: Path) -> 
     live_by_key = {}
     live_detection_counts = Counter()
     for row in live.itertuples(index=False):
-        live_detection_counts[(str(row.camera), int(row.tag_id))] += 1
-        if str(row.camera) not in ("head_camera", "head"):
+        if pd.isna(row.tag_id):
             continue
-        key = (int(row.capture_monotonic_time_ns), int(row.tag_id))
+        camera = str(row.camera)
+        tag_id = int(row.tag_id)
+        live_detection_counts[(camera, tag_id)] += 1
+        if camera not in ("head_camera", "head"):
+            continue
+        key = (int(row.capture_monotonic_time_ns), tag_id)
         live_by_key.setdefault(key, []).append(row)
     position_errors, rotation_errors = [], []
     match_count = 0

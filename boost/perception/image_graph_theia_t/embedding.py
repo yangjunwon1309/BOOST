@@ -229,8 +229,6 @@ def _trial_embedding(model, rel: str, manifest: dict, manifest_sha256: str, conf
         raise ImageGraphError(f"image bytes read differ from P0 for {rel}: {total_image_bytes}")
     wall_time = time.monotonic() - started
     write_npz_once(output, **outputs)
-    dimensions = sorted({int(item["camera"][camera]["feature_dim"])
-                         for item in trial_results for camera in CAMERAS if item.get("camera", {}).get(camera)})
     result = {
         "trial": rel,
         "camera": camera_stats,
@@ -287,6 +285,8 @@ def run_i1() -> dict:
         result = _trial_embedding(model, rel, manifest, manifest_sha, config_hash, revision)
         trial_results.append(result)
     wall_time = time.monotonic() - started
+    dimensions = sorted({int(item["camera"][camera]["feature_dim"])
+                         for item in trial_results for camera in CAMERAS if item.get("camera", {}).get(camera)})
     by_camera = {
         camera: {
             "frame_count": sum(int(item.get("camera", {}).get(camera, {}).get("frame_count", 0)) for item in trial_results),

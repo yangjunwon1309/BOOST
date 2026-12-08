@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import math
+import unittest
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from boost.perception.object_pose_graph.geometry import (
+    axial_normalize, inverse, perturb_right, rotation_distance, transform,
+)
+from boost.perception.object_pose_graph.graph import _bridges, _compute_radii, _feature_vector, _pair_components
+from boost.perception.object_pose_graph.stages import _fk_candidate_pass, camera_parameters, project_tag
+from boost.perception.object_pose_graph.trajectory import _fit_pose
+
+
+class ObjectPoseGraphTests(unittest.TestCase):
+    def test_ippe_corner_fit_recovers_pose(self):
+        import cv2
+
+        camera = {"cameras": {"head_camera": {"fx": 510.0, "fy": 505.0, "cx": 320.0, "cy": 240.0, "dist": [0, 0, 0, 0, 0]}}}
+        k, dist = camera_parameters(camera)
+        truth = transform(np.asarray([0.03, -0.02, 0.72]), Rotation.from_euler("xyz", [0.08, -0.12, 0.04]).as_matrix())
+        corners = project_tag(truth, 0.05, k, dist)
+        initial = perturb_right(truth, np.asarray([0.0002, -0.0001, 0.0003, 0.002, -0.002, 0.001]))
+        observation = {"t_f_cam": np.eye(4), "corners_px": corners, "tag_size_m": 0.05}
+        estimate, _, info = _fit_pose(initial, [observation], np.eye(4), k, dist)
+        self.assertLess(np.linalg.norm(estimate[:3, 3] - truth[:3, 3]), 0.001)
+        self.assertLess(math.degrees(rotation_distance(estimate[:3, :3], truth[:3, :3])), 0.5)
+        self.assertEqual(info["inliers"], 1)
+        self.assertTrue(cv2.SOLVEPNP_IPPE_SQUARE >= 0)
+
+    def test_fk_validation_limits(self):
+        self.assertTrue(_fk_candidate_pass(0.001, 0.5))
+        self.assertFalse(_fk_candidate_pass(0.00101, 0.5))
+        self.assertFalse(_fk_candidate_pass(0.001, 0.5001))
+        self.assertFalse(_fk_candidate_pass(None, 0.0))
+
+    def test_axial_normalization_is_invariant_to_axis_rotation(self):
+        axis = np.asarray([0.0, 0.0, 1.0])
+        point = np.asarray([0.12, -0.08, 0.03])
+        rotation = Rotation.from_euler("xyz", [0.2, -0.1, 0.3]).as_matrix()
+        turn = Rotation.from_rotvec(1.17 * axis).as_matrix()
+        p0, r0, _ = axial_normalize(point, rotation, axis)
+        p1, r1, _ = axial_normalize(turn @ point, turn @ rotation, axis)
+        np.testing.assert_allclose(p0, p1, atol=1e-10)
+        np.testing.assert_allclose(r0, r1, atol=1e-10)
+
+    def test_axial_component_distance_ignores_reference_and_target_symmetry(self):
+        nodes = {
+            "hand": np.tile(np.eye(4), (2, 2, 1, 1)),
+            "object": np.tile(np.eye(4), (2, 2, 1, 1)),
+            "grip": np.zeros((2, 2)), "phase": np.zeros((2, 2), dtype=np.uint8),
+            "held": np.asarray(["", ""]), "trial_id": np.asarray([0, 1]), "row": np.asarray([0, 0]),
+            "trial_names": np.asarray(["a", "b"]), "object_names": ("box", "parcel_orange"),
+            "symmetry": {"box": {"type": "axial", "axis": [0, 0, 1]}, "parcel_orange": {"type": "none"}},
+        }
+        angle = 0.7
+        relative_p = np.asarray([0.08, -0.03, 0.02])
+        relative_r = Rotation.from_euler("xyz", [0.1, 0.2, -0.1]).as_matrix()
+        turn = Rotation.from_rotvec(angle * np.asarray([0.0, 0.0, 1.0])).as_matrix()
+        nodes["object"][0, 1][:3, :3] = relative_r
+        nodes["object"][0, 1][:3, 3] = relative_p
+        nodes["object"][1, 1][:3, :3] = turn @ relative_r
+        nodes["object"][1, 1][:3, 3] = turn @ relative_p
+        d = _pair_components(nodes, 0, np.asarray([1]), nodes["object_names"], nodes["symmetry"], False)[0]
+        self.assertLess(d[10], 1e-10)
+        self.assertLess(d[11], 1e-10)
+
+        nodes["symmetry"]["box"] = {"type": "none"}
+        nodes["symmetry"]["parcel_orange"] = {"type": "axial", "axis": [0, 0, 1]}
+        nodes["object"][0, 1][:3, :3] = np.eye(3)
+        nodes["object"][1, 1][:3, :3] = Rotation.from_euler("z", angle).as_matrix()
+        nodes["object"][1, 1][:3, 3] = nodes["object"][0, 1][:3, 3]
+        d = _pair_components(nodes, 0, np.asarray([1]), nodes["object_names"], nodes["symmetry"], False)[0]
+        self.assertLess(d[11], 1e-10)
+
+    def test_graph_block_edges_match_pairwise_reference(self):
+        count = 32
+        hands = np.tile(np.eye(4), (count, 2, 1, 1))
+        objects = np.tile(np.eye(4), (count, 2, 1, 1))
+        grips = np.zeros((count, 2), dtype=np.float64)
+        phases = np.zeros((count, 2), dtype=np.uint8)
+        held = np.full(count, "", dtype="U32")
+        trial = np.repeat(np.arange(2, dtype=np.int32), count // 2)
+        rows = np.tile(np.arange(count // 2, dtype=np.int64) * 5, 2)
+        for i in range(count):
+            hands[i, 0, 0, 3] = i * 0.0004
+            hands[i, 1, 1, 3] = i * 0.0002
+            objects[i, 0, 2, 3] = i * 0.0001
+            objects[i, 1, 0, 3] = 0.15 + i * 0.0001
+            grips[i] = [i * 0.002, i * 0.001]
+            phases[i] = [i % 2, (i // 2) % 2]
+            held[i] = "box" if i % 2 else ""
+        nodes = {
+            "hand": hands, "object": objects, "grip": grips, "phase": phases,
+            "held": held, "trial_id": trial, "row": rows,
+            "trial_names": np.asarray(["trial-a", "trial-b"], dtype="U16"),
+            "object_names": ("box", "parcel_orange"),
+            "symmetry": {"box": {"type": "none"}, "parcel_orange": {"type": "none"}},
+        }
+        feature = np.asarray([
+            _feature_vector(hands[i], objects[i], grips[i], nodes["object_names"], nodes["symmetry"], False)
+            for i in range(count)
+        ])
+        mean, std = feature.mean(0), feature.std(0)
+        std[std < 1e-6] = 1.0
+        radius, _ = _compute_radii(nodes, (feature - mean) / std, False)
+        _, stats = _bridges(nodes, radius, False, sample_check=True)
+        self.assertTrue(stats["sample_validation"]["sample_exact_match"])
+        self.assertLessEqual(stats["max_bridge_rho"], 1.0 + 1e-12)
+
+
+if __name__ == "__main__":
+    unittest.main()

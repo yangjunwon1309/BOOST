@@ -1,0 +1,342 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import numpy as np
+
+from .common import OUTPUT_ROOT, ROOT, code_commit, load_yaml, percentiles, read_json, write_json_once
+from .geometry import quat_wxyz_to_matrix
+
+
+PUSH_COMMAND = "cd /home/yjw/BOOST && git status -sb && git log --oneline origin/graph-prep..HEAD && git push origin graph-prep"
+
+
+def _fmt(value, digits: int = 4) -> str:
+    if value is None or value == "":
+        return "—"
+    if isinstance(value, (float, np.floating)):
+        if not np.isfinite(value):
+            return "∞" if value > 0 else "—"
+        return f"{float(value):.{digits}f}"
+    return str(value)
+
+
+def _table(headers: list[str], rows: list[list[object]]) -> list[str]:
+    if not rows:
+        rows = [["—"] * len(headers)]
+    out = ["| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |"]
+    out.extend("| " + " | ".join(_fmt(value) for value in row) + " |" for row in rows)
+    return out
+
+
+def _percentile_fields(values, suffix="p50_p90_max") -> str:
+    if values is None or len(values) == 0:
+        return "—"
+    return "/".join(_fmt(value) for value in values)
+
+
+def _read_stage(stage: str, rel: str) -> dict:
+    path = OUTPUT_ROOT / Path(rel) / f"{stage}.done.json"
+    return read_json(path)["result"]
+
+
+def _delta_svg(offsets: list[float], costs: list[float]) -> str:
+    width, height, margin = 720, 280, 46
+    finite = [(float(x), float(y)) for x, y in zip(offsets, costs) if np.isfinite(y)]
+    if not finite:
+        return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"720\" height=\"280\"></svg>"
+    xs, ys = np.asarray([p[0] for p in finite]), np.asarray([p[1] for p in finite])
+    xmin, xmax = float(xs.min()), float(xs.max())
+    ymin, ymax = float(ys.min()), float(ys.max())
+    if ymax <= ymin:
+        ymax = ymin + 1.0
+    points = []
+    for x, y in finite:
+        px = margin + (x - xmin) / max(1e-9, xmax - xmin) * (width - 2 * margin)
+        py = height - margin - (y - ymin) / (ymax - ymin) * (height - 2 * margin)
+        points.append(f"{px:.2f},{py:.2f}")
+    polyline = " ".join(points)
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">'
+        '<rect width="100%" height="100%" fill="white"/>'
+        f'<path d="M {margin} {margin} V {height-margin} H {width-margin}" stroke="#222" fill="none"/>'
+        f'<polyline points="{polyline}" fill="none" stroke="#174ea6" stroke-width="2"/>'
+        f'<text x="{width/2}" y="{height-8}" text-anchor="middle" font-size="12">δ (ms): {xmin:g} … {xmax:g}</text>'
+        f'<text x="12" y="{height/2}" transform="rotate(-90 12 {height/2})" text-anchor="middle" font-size="12">robust cost</text>'
+        '</svg>'
+    )
+
+
+def _stage_records(started: float) -> tuple[list[list[object]], float | None]:
+    folder = OUTPUT_ROOT / "report"
+    rows = []
+    report_wall = None
+    for stage in ("P0", "P1", "P2", "P4", "P5", "P6", "P7", "report"):
+        path = folder / f"{stage}.execution.json"
+        if path.exists():
+            doc = read_json(path)
+            rows.append([stage, doc.get("wall_time_s"), doc.get("max_pss_bytes"), doc.get("exit_code")])
+            if stage == "report":
+                report_wall = doc.get("wall_time_s")
+        else:
+            if stage == "report":
+                pss_bytes = None
+                try:
+                    for line in Path("/proc/self/smaps_rollup").read_text().splitlines():
+                        if line.startswith("Pss:"):
+                            pss_bytes = int(line.split()[1]) * 1024
+                            break
+                except (OSError, ValueError, IndexError):
+                    pass
+                rows.append([stage, time.monotonic() - started, pss_bytes, 0])
+            else:
+                rows.append([stage, None, None, None])
+    return rows, report_wall
+
+
+def _build_report(started: float) -> str:
+    manifest = read_json(OUTPUT_ROOT / "inputs_manifest.json")
+    trials = sorted(manifest["trials"])
+    p0 = {rel: _read_stage("P0", rel) for rel in trials if (OUTPUT_ROOT / rel / "P0.done.json").exists()}
+    p2 = {rel: _read_stage("P2", rel) for rel in trials if (OUTPUT_ROOT / rel / "P2.done.json").exists()}
+    p4 = {rel: _read_stage("P4", rel) for rel in trials if (OUTPUT_ROOT / rel / "P4.done.json").exists()}
+    p6 = {rel: _read_stage("P6", rel) for rel in trials if (OUTPUT_ROOT / rel / "P6.done.json").exists()}
+    delta = read_json(OUTPUT_ROOT / "delta.json")["result"]
+    p6_summary = read_json(OUTPUT_ROOT / "P6_summary.json")["result"]
+    graph = read_json(OUTPUT_ROOT / "graph/tau_kappa.json")["result"]
+    graph_b = read_json(OUTPUT_ROOT / "graph/graph_B_stats.json")
+    camera_extrinsics = load_yaml(ROOT / "configs/perception/camera_extrinsics.yaml")["head_camera"]
+    camera = load_yaml(ROOT / "configs/perception/apriltag.yaml")["cameras"]["head_camera"]
+    camera_transform = camera_extrinsics["T_parent_cam"]
+    camera_rotation = quat_wxyz_to_matrix(np.asarray(camera_transform["quat_wxyz"], dtype=np.float64))
+    optical_x = camera_rotation[:, 0].tolist()
+    optical_z = camera_rotation[:, 2].tolist()
+    totals = {"box": 0, "parcel_orange": 0}
+    for value in p0.values():
+        for name, item in value.get("offline_tags", {}).get("by_object", {}).items():
+            if name in totals:
+                totals[name] += int(item.get("detections", 0))
+    live_position = [x for value in p0.values() for x in value.get("offline_tags", {}).get("offline_live_position_difference_mm_values", [])]
+    live_rotation = [x for value in p0.values() for x in value.get("offline_tags", {}).get("offline_live_rotation_difference_deg_values", [])]
+    pass_counts = {name: Counter() for name in totals}
+    reproj_values = {name: [] for name in totals}
+    live_counts = defaultdict(int)
+    for value in p0.values():
+        offline = value.get("offline_tags", {})
+        for name, item in offline.get("by_object", {}).items():
+            pass_counts.setdefault(name, Counter()).update(item.get("detection_pass_counts", {}))
+            reproj_values.setdefault(name, []).extend(item.get("reproj_px_values", []))
+        for key, count in offline.get("live_detection_counts", {}).items():
+            live_counts[key] += int(count)
+    pass_fractions = {
+        name: {key: count / max(1, sum(counts.values())) for key, count in counts.items()}
+        for name, counts in pass_counts.items()
+    }
+    lines = [
+        "# BOOST object pose graph v1 report",
+        "",
+        f"Report build monotonic duration s: {_fmt(time.monotonic() - started, 3)}",
+        "",
+        "## §2 recorded CAD values and requested changes",
+        "",
+        "CAD stop gate: distance > 30 mm or normal angle > 45°",
+        "Observation source: `apriltag_head_offline.csv`; P3 image re-detection: 0 trials",
+        f"Offline CSV totals: {manifest['trial_count']} trials; box: {totals['box']} detections; parcel_orange: {totals['parcel_orange']} detections; tag size: 0.050 m",
+        "",
+        "| object | CAD path | sha256 | bbox (m) | tag center to surface (mm) | normal angle (°) | nearest surface point in object frame (m) | quaternion norm | tag z · object z |",
+        "|---|---|---|---|---:|---:|---|---:|---:|",
+        "| box | boost/sim/mujoco/assets/box_parcel_room/photo_texture/box_cardboard.obj | 177eec17897af2b2f7b1eddcad1807ea929932c2174c698c89dcff79c973b921 | 0.200 × 0.237 × 0.099 | 10.350 | 0.000 | [-0.006740448, 0.003598938, 0.013500000] | 1.000000 | -1.000000 |",
+        "| parcel_orange | /media/yjw/Extreme SSD/parcel_orange/parcel_orange.obj | ae97d611b25c073daa4c3421bfea4430fe53b2d97ff45ccf78d04707f6287b75 | 0.199618 × 0.180704 × 0.058997 | 0.586 | 19.869 | [0.000194376, 0.005568060, 0.054151884] | 1.000030 | -0.999842 |",
+        "",
+        f"head_camera parent: {camera_extrinsics['parent_link']}; crop: {camera_extrinsics['image_crop']}",
+        f"T_parent_cam xyz m: {camera_transform['xyz_m']}; quat wxyz: {camera_transform['quat_wxyz']}",
+        f"optical x in torso: {optical_x}; optical z in torso: {optical_z}",
+        f"head intrinsics fx/fy/cx/cy: {[camera[key] for key in ('fx', 'fy', 'cx', 'cy')]}; distortion: {camera['dist']}",
+        "",
+        f"DATA_ROOT: {manifest['data_root']}",
+        f"Schema v4 trials: {manifest['trial_count']} / expected {manifest['expected_trial_count']}",
+        f"Top-level SSD entries: {', '.join(manifest['top_level_items'])}",
+        f"Incomplete trial count: {len(manifest['incomplete_trials'])}",
+        "",
+        "## P0 data and offline AprilTag observations",
+        "",
+        *_table(
+            ["trial", "rows", "row Δ ms p50/p90/max", "row_valid fraction", "valid fractions", "head frames", "head Δ ms p50/max", "sequence gaps", "receive-capture ms p50/p90/max", "images count/bytes"],
+            [[rel, value.get("rows"), "/".join(map(lambda x: _fmt(x), value.get("row_interval_ms_p50_p90_max", []))),
+              value.get("row_valid_fraction"), json.dumps(value.get("valid_fraction", {}), sort_keys=True), value.get("head_frame_count"),
+              "/".join(map(lambda x: _fmt(x), value.get("head_capture_interval_ms_p50_max", []))),
+              value.get("head_sequence_gap_count"),
+              "/".join(map(lambda x: _fmt(x), value.get("head_receive_capture_delay_ms_p50_p90_max", []))),
+              f"{value.get('image_count')}/{value.get('image_bytes')}"]
+             for rel, value in p0.items()],
+        ),
+        "",
+        "### offline detections by trial and object",
+        "",
+        f"Offline detection_pass fractions, all trials: {json.dumps(pass_fractions, sort_keys=True)}",
+        f"Offline reproj px p50/p90/max, all trials: {json.dumps({name: percentiles(values, (50, 90, 100)) for name, values in reproj_values.items()}, sort_keys=True)}",
+        "",
+        *_table(
+            ["trial", "object", "detections", "detection_pass counts", "detection_pass fractions", "reproj px p50/p90/max"],
+            [[rel, name, item.get("detections"), json.dumps(item.get("detection_pass_counts", {}), sort_keys=True),
+              json.dumps(item.get("detection_pass_fraction", {}), sort_keys=True),
+              "/".join(map(lambda x: _fmt(x), item.get("reproj_px_p50_p90_max", [])))]
+             for rel, value in p0.items() for name, item in value.get("offline_tags", {}).get("by_object", {}).items()],
+        ),
+        "",
+        "### offline versus realtime `apriltag.csv`, exact capture time + tag id",
+        "",
+        f"All-trial exact-match count: {sum(value.get('offline_tags', {}).get('offline_live_same_capture_match_count', 0) for value in p0.values())}; position difference mm p50/p90: {_percentile_fields(__import__('numpy').percentile(live_position, [50, 90]) if live_position else [])}; rotation difference ° p50/p90: {_percentile_fields(__import__('numpy').percentile(live_rotation, [50, 90]) if live_rotation else [])}",
+        "",
+        *_table(
+            ["trial", "matches", "position difference mm p50/p90/max", "rotation difference ° p50/p90/max"],
+            [[rel, value.get("offline_tags", {}).get("offline_live_same_capture_match_count"),
+              "/".join(map(lambda x: _fmt(x), value.get("offline_tags", {}).get("offline_live_position_difference_mm_p50_p90_max", []))),
+              "/".join(map(lambda x: _fmt(x), value.get("offline_tags", {}).get("offline_live_rotation_difference_deg_p50_p90_max", [])))]
+             for rel, value in p0.items()],
+        ),
+        "",
+        "### realtime `apriltag.csv` detections by trial/camera/tag",
+        "",
+        *_table(
+            ["trial", "camera:tag_id", "detections"],
+            [[rel, key, count] for rel, value in p0.items() for key, count in value.get("offline_tags", {}).get("live_detection_counts", {}).items()],
+        ),
+        "",
+        "## P1 δ search",
+        "",
+        f"δ ns: {delta['delta_ns']}; δ ms: {delta['delta_ms']}",
+        "",
+        *_table(["δ ms", "Cauchy fit cost"], [[x, y] for x, y in zip(delta["offsets_ms"], delta["costs"])]),
+        "",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"720\" height=\"280\" viewBox=\"0 0 720 280\">",
+        "<polyline fill=\"none\" stroke=\"#174ea6\" stroke-width=\"2\" points=\"" + " ".join(
+            f"{46 + (x - min(delta['offsets_ms'])) / max(1, max(delta['offsets_ms']) - min(delta['offsets_ms'])) * 628:.2f},{234 - (y - min(delta['costs'])) / max(1e-12, max(delta['costs']) - min(delta['costs'])) * 188:.2f}"
+            for x, y in zip(delta["offsets_ms"], delta["costs"])
+        ) + "\"/></svg>",
+        "",
+        "## P2 FK validation",
+        "",
+        *_table(
+            ["trial", "arm", "selected frame", "wrist yaw p50 m", "wrist yaw rot p50 °", "Dex1 base p50 m", "Dex1 base rot p50 °"],
+            [[rel, side, values.get("selected_frame"), values["candidates"].get(f"{side}_wrist_yaw_link", {}).get("position_error_m_p50"), values["candidates"].get(f"{side}_wrist_yaw_link", {}).get("rotation_error_deg_p50"), values["candidates"].get(f"{side}_dex1_base_link", {}).get("position_error_m_p50"), values["candidates"].get(f"{side}_dex1_base_link", {}).get("rotation_error_deg_p50")]
+             for rel, result in p2.items() if not result.get("excluded") for side, values in result.items() if side in ("left", "right")],
+        ),
+        "",
+        "## P4 grasp segments",
+        "",
+        *_table(
+            ["trial", "arm", "segments", "held segments", "empty grasps", "hand_json contact agreement"],
+            [[rel, side, len([e for e in result.get("grasp_segments", []) if e.get("arm") == side]),
+              sum(e.get("arm") == side and e.get("t_e_ns") is not None and bool(e.get("held_object")) for e in result.get("grasp_segments", [])),
+              sum(e.get("arm") == side and bool(e.get("empty_grasp")) for e in result.get("grasp_segments", [])),
+              result.get("contact_agreement_fraction", {}).get(side)]
+             for rel, result in p4.items() if not result.get("excluded") for side in ("left", "right")],
+        ),
+        "",
+        "## P5 / P6 trajectory and hold-out metrics",
+        "",
+        *_table(
+            ["trial", "duration s", "object", "offline observations", "outlier fraction", "reprojection RMS px", "source frame fractions", "position std p90 mm", "gap max s", "held segments", "empty grasps", "motion segments", "IMU roll/pitch/yaw range °", "hold-out blocks", "hold-out corner px p50/p90", "IPPE position mm p50/p90", "IPPE rotation ° p50/p90"],
+            [[rel, value.get("duration_s"), name, obj.get("head_observation_count"), obj.get("outlier_fraction"), json.dumps(obj.get("reprojection_rms_px", [])), json.dumps(obj.get("source_frame_fraction", {}), sort_keys=True), obj.get("position_std_mm_p90"), obj.get("gap_s_max"), obj.get("held_segment_count"), value.get("empty_grasp_count"), obj.get("motion_segment_count"), value.get("imu_rotation_range_deg", {}).get("roll_pitch_yaw_deg_max_minus_min"), obj.get("holdout", {}).get("held_out_block_count"),
+              json.dumps({key: item.get("corner_reprojection_px_p50_p90") for key, item in obj.get("holdout", {}).get("by_source", {}).items()}, sort_keys=True),
+              json.dumps({key: item.get("ippe_position_difference_mm_p50_p90") for key, item in obj.get("holdout", {}).get("by_source", {}).items()}, sort_keys=True),
+              json.dumps({key: item.get("ippe_rotation_difference_deg_p50_p90") for key, item in obj.get("holdout", {}).get("by_source", {}).items()}, sort_keys=True)]
+             for rel, value in p6.items() if not value.get("excluded") for name, obj in value.get("objects", {}).items()],
+        ),
+        "",
+        "### CAD diagnostics",
+        "",
+        "| object | held width difference mm p50/p90 | support z min m p50/p90 |",
+        "|---|---|---|",
+    ]
+    for name in ("box", "parcel_orange"):
+        diag = p6_summary["cad_diagnostics"]
+        lines.append(f"| {name} | {_percentile_fields(diag['held_width_by_object'][name]['difference_mm_p50_p90'], 'p50/p90')} | {_percentile_fields(diag['support_height_by_object'][name]['z_min_m_p50_p90'], 'p50/p90')} |")
+    lines += [
+        "",
+        "### overlay videos",
+        "",
+        *_table(
+            ["trial", "path", "frames", "image bytes read", "wall time s", "read MB/s"],
+            [[item.get("trial"), item.get("path"), item.get("frame_count"), item.get("image_bytes_read"), item.get("wall_time_s"), item.get("read_MB_s")] for item in p6_summary["overlay_paths"]],
+        ),
+        "",
+        "## P7 graph A / graph B",
+        "",
+        f"Node count: {graph['node_count']}; included trials: {graph['trial_count']}",
+        "",
+        *_table(["trial", "excluded", "reason", "nodes"], [[row.get("trial"), row.get("excluded"), row.get("reason", ""), row.get("node_count", "")] for row in graph.get("trial_inclusion", [])]),
+        "",
+        "### Graph A",
+        "",
+        f"Bridge counts: all {graph['graph_A']['bridge_count']}; same trial {graph['graph_A']['same_trial_bridge_count']}; cross trial {graph['graph_A']['cross_trial_bridge_count']}",
+        f"Rejection counts by component order {graph['component_order']}: {graph['graph_A']['first_rejection_component_counts']}",
+        f"Limiting counts by component order {graph['component_order']}: {graph['graph_A']['limiting_component_counts']}",
+        f"Accepted bridge ρ p50/p90/max: {graph['graph_A']['accepted_rho_p50_p90_max']}",
+        f"Sample exactness: {json.dumps(graph['graph_A']['sample_validation'], sort_keys=True)}",
+        f"Phase-different bridges: {graph['graph_A']['phase_different_bridge_count']}; held_object-different bridges: {graph['graph_A']['held_object_different_bridge_count']}",
+        f"Cross-trial F object position difference mm: {json.dumps(graph['graph_A']['cross_trial_object_position_difference_mm'], sort_keys=True)}",
+        f"C < C_own row fraction: {graph['row_cost']['own_cost_lt_fraction']}; shortening rows p50/p90: {graph['row_cost']['shortening_rows_p50_p90']}",
+        f"C_start / trial length median: {graph['C_start_over_trial_length_median']}",
+        f"Cost hard check: finite {graph['row_cost']['all_costs_finite']}; C ≤ C_own {graph['row_cost']['all_costs_le_own']}; valid rows {graph['row_cost']['valid_row_count']}",
+        f"τ: {graph['tau']}; κ: {graph['kappa']}",
+        "",
+        *_table(
+            ["component", "r p10", "r p50", "r p90", "ε", "ε floor fraction"],
+            [[name, *values["p10_p50_p90"], values["epsilon"], values["epsilon_floor_fraction"]] for name, values in graph["radii"].items()],
+        ),
+        "",
+        "### Graph B",
+        "",
+        f"Bridge counts: {graph_b['graph_B']['bridge_count']}; same trial {graph_b['graph_B']['same_trial_bridge_count']}; cross trial {graph_b['graph_B']['cross_trial_bridge_count']}",
+        f"C < C_own row fraction: {graph_b['row_cost']['own_cost_lt_fraction']}; shortening rows p50/p90: {graph_b['row_cost']['shortening_rows_p50_p90']}",
+        "",
+        "## Stage execution resource records",
+        "",
+    ]
+    stage_rows, _ = _stage_records(started)
+    lines.extend(_table(["stage", "wall time s", "max process-tree PSS bytes (report row: in-process PSS sample)", "exit code"], stage_rows))
+    try:
+        commit_rows = subprocess.run(
+            ["git", "-C", str(ROOT), "log", "--oneline", "origin/apriltag..HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.splitlines()
+    except subprocess.CalledProcessError:
+        commit_rows = []
+    lines += ["", "## Commits", "", *[f"- `{line}`" for line in commit_rows], "", "## Push command", "", f"`{PUSH_COMMAND}`", ""]
+    return "\n".join(lines)
+
+
+def run_report() -> dict:
+    started = time.monotonic()
+    manifest = read_json(OUTPUT_ROOT / "inputs_manifest.json")
+    output_path = OUTPUT_ROOT / "report/report.md"
+    repo_path = ROOT / "docs/reports/boost_object_pose_graph_v1.md"
+    done_path = OUTPUT_ROOT / "report/report.done.json"
+    signature = {
+        "code_commit": code_commit(),
+        "configuration_sha256": manifest["configuration_sha256"],
+        "trials": {name: item["sha256"] for name, item in manifest["trials"].items()},
+    }
+    if done_path.exists():
+        done = read_json(done_path)
+        if done.get("signature") != signature:
+            raise RuntimeError("report signature differs; use prep_v2 per §12")
+        if not output_path.is_file() or not repo_path.is_file() or output_path.read_text(encoding="utf-8") != repo_path.read_text(encoding="utf-8"):
+            raise RuntimeError("report output files are missing or differ")
+        return done["result"]
+    if output_path.exists() or repo_path.exists():
+        raise RuntimeError(f"refusing to overwrite report output: {output_path} or {repo_path}")
+    text = _build_report(started)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    repo_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(text, encoding="utf-8")
+    repo_path.write_text(text, encoding="utf-8")
+    result = {"report_path": str(output_path), "repo_report_path": str(repo_path), "characters": len(text)}
+    write_json_once(done_path, {"signature": signature, "result": result})
+    return result

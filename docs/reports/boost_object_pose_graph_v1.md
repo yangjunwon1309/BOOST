@@ -1,40 +1,243 @@
 # BOOST object pose graph v1 report
 
-## continue6 — corrected tag-frame sign and U3 rejudgment (stopped)
+## continue6 — tag-frame correction, upright CSV, stopped at P4 (`held=0`)
 
-- Status: U0–U2 reused unchanged. One complete continue6 U3 analysis ran; its box gate failed by one observation, so U4 and the P0–P7 pipeline were not run. No push was performed.
-- Configuration correction: `T_obj_tag_code = T_obj_tag_previous · Rx(π)`; translations did not change. Box quaternion is identity; parcel quaternion is `[-0.7073, 0.0046, -0.0076, -0.7069]`. The old quaternions remain as comments in `objects.yaml`.
-- Spec §2 now defines the tracker tag frame from the actual IPPE corner order: origin at the tag center, +x right, +y up, +z outward from the tag front. `objects.yaml` quaternion norms are 1.000000 (box) and 1.000030 (parcel_orange).
-- CAD confirmation after the correction (same geometry values as continue5):
+- Trials: 101. U0–U2 were not rerun; P2 was reused. U3 used the user-selected `pass (user override)` decision. U4, P0, P3, P4 and D1–D4 completed. P4 produced 117 events: held 0, empty 117. P1, P5, P6 and P7 were not run after the P4 stop condition.
+- Input: `apriltag_head_offline_upright.csv`; SSD read-only. P0 manifest contains raw and upright CSV hashes and the current config hash. Output root: `/home/yjw/data/boost/derived/prep_v1/`.
+- Tag transform: `T_obj_tag_code = T_obj_tag_previous · Rx(π)`; translation unchanged. The old quaternion values remain comments in `configs/perception/objects.yaml`. The spec tag axes match the tracker/IPPE corner order: +x right, +y up, +z outward from the tag front.
 
-| Object | Tag center to surface (mm) | Front normal to surface normal (°) | Nearest point in object frame (m) | Tag +z · object +z | CAD SHA-256 |
+### CAD tag-surface check after the sign correction
+
+| Object | Tag center to CAD surface (mm) | Tag front normal to surface normal (°) | Nearest surface point in object frame (m) | Tag +z · object +z | CAD SHA-256 |
 |---|---:|---:|---|---:|---|
 | box | 10.350 | 0.000 | [-0.006740448, 0.003598938, 0.013500000] | 1.000000 | `177eec17897af2b2f7b1eddcad1807ea929932c2174c698c89dcff79c973b921` |
 | parcel_orange | 0.586 | 19.869 | [0.000194376, 0.005568060, 0.054151884] | 0.999842 | `ae97d611b25c073daa4c3421bfea4430fe53b2d97ff45ccf78d04707f6287b75` |
 
-- U3 used rows whose existing `objects_pose.csv` source is `static`, aligned with each trial's saved P5 `delta_ns` (-55 ms), then excluded `[t_c−0.5 s, t_e+0.5 s]`. For 3 events without `t_e`, the closed phase ended at `t_r`. The same filtered observations were used before and after the sign correction. FK used the same waist-inclusive interpolated state and unchanged `T_torso_cam`.
+### U3 sign check and decision
 
-| Object | Static observations | Before object +z z p50 | Before ≤20° | After object +z z p50 | After ≤20° | After ≤30° | U3 decision |
+| Object | Static observations | Before `object +z` z p50 | Before ≤20° | After `object +z` z p50 | After ≤20° | After ≤30° | Decision |
 |---|---:|---:|---:|---:|---:|---:|---|
-| box | 4,754 | -0.988459 | 0/4,754 (0%) | 0.988459 | 4,278/4,754 (89.987%) | 4,278/4,754 (89.987%) | **fail** |
+| box | 4,754 | -0.988459 | 0/4,754 (0%) | 0.988459 | 4,278/4,754 (89.987%) | 4,278/4,754 (89.987%) | **pass (user override)** |
 | parcel_orange | 2,548 | -0.929356 | 0/2,548 (0%) | 0.926722 | 1,101/2,548 (43.21%) | 1,855/2,548 (72.76%) | pass: median z > 0 |
 
-The box threshold requires at least 4,279 of 4,754 observations at ≤20° (90%). The measured 4,278 is short by one, so the specified U3 stop condition applies. The parcel median z condition passes; its 20°/30° rates are recorded only.
+For box, the 476 observations >30° are treated as IPPE ambiguity per the user decision; the ≤20° and ≤30° proportions are both 89.987%. The second `solvePnPGeneric` IPPE solution is ≤20° for 476/476 observations (100%); its angle p50/p90/max is 8.397/10.205/13.117°.
 
-| Box static up-axis result | Value |
-|---|---:|
-| Mean pelvis-frame up axis | [-0.030118, 0.113080, 0.993129] |
-| Total tilt from pelvis +z | 6.720° |
-| Pitch component (x–z) | -1.737° |
-| Roll component (y–z) | 6.496° |
+| Box mean pelvis-frame up axis | Total tilt (°) | Pitch x–z (°) | Roll y–z (°) |
+|---|---:|---:|---:|
+| [-0.030118, 0.113080, 0.993129] | 6.720 | -1.737 | 6.496 |
 
-The total tilt is 6.720°, not approximately 9°; no extrinsic correction was made. Position medians changed as expected: box [0.509581, -0.007723, -0.142740] m before to [0.501106, -0.011594, -0.187914] m after; parcel_orange [0.634997, -0.458873, -0.180382] m to [0.665309, -0.490810, -0.277160] m. Box yaw p50 remained -98.17°; parcel yaw p50 changed from -41.37° to 48.24°, which does not match the stated yaw-invariance expectation. The specified quaternion product was retained; no additional convention change was made.
+Parcel tilt is the observed physical tilt while the parcel is set down; it is descriptive only and is not a classification or correction target. FK used the same waist-inclusive state for `torso_link` and the head camera; `T_torso_cam` was unchanged.
 
-U1's maximum decoded-pixel difference of 3 remains recorded as JPEG inverse-IDCT rounding, not a rotation failure. The initial U3 preflight invocation exited before analysis because the root `delta.json` had a null offset; the completed U3 analysis used the saved per-trial P5 offset (-55 ms). U3 runtime was 7.09 s, one worker, peak monitored PSS 175,140,864 bytes; MemoryMax was 80% of available RAM. U0–U2 were not rerun. U4, P0, P3 statistics, D1–D4, P4, P1, P5, P6, P7, and the pipeline report remain unrun due to the U3 stop.
+### Same-observation yaw conversion check
 
-U3 artifact: [continue6 U3 results](../../../data/boost/derived/prep_v1/report/U3_continue6.json).
+| Object | Observations | Expected after−before mod 360 (°) | Measured p50/p90/max (°) | Within 0.1° |
+|---|---:|---:|---:|---:|
+| box | 4,754 | 0 | 0.000/0.000/0.000 | 4,754/4,754 |
+| parcel_orange | 2,548 | 180 | 180.061/180.065/180.173 | 2,546/2,548 |
 
-Continue6 commits: `f7fe31c` Correct object tag frame convention; `eb9d0dc` Reassess U3 using static observations; `7c9a7ae` Read U3 alignment from saved P5 models.
+The parcel values compare each observation with its own converted counterpart. No trial-placement yaw comparison was used. U1 maximum decoded-pixel difference remains 3.
+
+### U4, P0 and P3
+
+- U4 current support-z samples: box n=4,754, p10/p50/p90/max = -0.261215/-0.209272/-0.200824/-0.173525 m; parcel n=2,548, -0.368211/-0.301880/-0.137922/-0.034732 m.
+- U4 observation-gate rejections: box depth/FK/camera-facing = 0/0/0; parcel = 0/0/0. The zero-observation static-range fix rejects an empty range instead of emitting a pose. Old D4 reference: 741 static segments, 399 support outliers, 120 raw-observation-zero, 374 fit/inlier-zero. New post-U4 static-segment gate rows were not generated because P5 was not run after P4 held=0.
+- P0 manifest: 101 trials completed; stage exit 0.
+- P3 input: upright offline CSV; 101 trials; box 8,862 detections and parcel_orange 11,605; tag size 0.050 m.
+
+| Object | Detection pass counts: apriltag / clahe_upscaled / standard / upscaled | Reprojection p50/p90/max (px) |
+|---|---|---|
+| box | 139 / 69 / 8,623 / 31 | 0.2623 / 0.3772 / 1.5300 |
+| parcel_orange | 3,979 / 449 / 6,682 / 495 | 0.3919 / 0.6909 / 1.9773 |
+
+At the same capture time, 7,588 live/offline detections matched. Position difference p50/p90/max = 6.94e-14/1.13e-13/2.42e-13 mm; rotation difference = 0/0/2.09e-6°.
+
+### D1 grip distances
+
+The current P5 `objects_pose.csv` was not produced because P5 is after the P4 held=0 stop. D1 therefore uses the U3 corrected upright static single-observation pose, selecting the latest pose at or before `t_c` and holding it through `[t_c,t_r]`; first-future fallback occurred for 7 box and 26 parcel event poses. All 117 events were right-arm events; distances were computed for both hands. Full event times and row values are in `/home/yjw/data/boost/derived/prep_v1/report/diagnostic_D_continue6.json`.
+
+Surface and object-origin distance summaries below are p10/p50/p90/max in mm.
+
+| Hand | Object | Surface at t_c | Surface at t_e | Surface interval min | Origin at t_c | Origin at t_e | Origin interval min |
+|---|---|---|---|---|---|---|---|
+| left | box | 274.5/314.8/367.0/408.3 | 275.3/314.0/370.0/401.0 | 272.4/304.8/354.5/392.1 | 429.6/464.4/526.0/561.3 | 429.7/464.8/526.6/556.5 | 426.7/455.1/509.7/542.4 |
+| left | parcel_orange | 304.3/786.4/889.8/972.3 | 302.5/784.1/892.7/979.4 | 299.5/780.3/882.0/967.2 | 389.6/867.4/976.9/1,056.5 | 387.4/866.0/977.8/1,063.5 | 389.0/864.4/976.6/1,054.0 |
+| right | box | 234.9/311.8/368.5/420.1 | 237.1/313.4/365.1/398.3 | 204.2/238.1/280.5/338.1 | 401.3/472.4/530.9/583.2 | 404.2/472.4/526.0/565.9 | 376.5/404.5/445.8/501.4 |
+| right | parcel_orange | 356.3/497.6/580.8/633.0 | 343.3/498.6/581.0/631.8 | 251.3/497.6/579.4/631.7 | 463.7/579.9/664.3/719.5 | 449.9/578.9/662.8/721.1 | 346.8/578.0/661.5/719.5 |
+
+### D2 box stability
+
+| Measure across 101 trials | p50 | p90 | max |
+|---|---:|---:|---:|
+| Within-trial maximum position deviation from trial median (mm) | 33.07 | 45.16 | 57.08 |
+| Within-trial yaw range (°) | 12.36 | 14.35 | 16.20 |
+| Between-trial distance of trial median positions (mm) | 8.38 | 15.06 | 20.83 |
+| Between-trial absolute yaw difference (°) | 0.72 | 1.94 | — |
+
+Per-trial motion counts in the diagnostic detail are references from `P5.r2`; current motion segmentation was not run. Per-trial current sample rows and references are in the D diagnostic file.
+
+### D3 parcel first-static sample
+
+- 97/101 trials had a U3 first-static parcel sample; missing samples: 034, 051, 081, 087.
+- Trial-median xyz (pelvis, m): [0.663074, -0.512909, -0.286165]. Distance to the overall median p50/p90/max = 88.15/569.37/614.40 mm; maximum pairwise distance = 798.39 mm.
+- `parcel_y < 0`: 89/97. `parcel_y - box_y` p50/p90 = -0.493309/0.009832 m. Yaw p10/p50/p90/max = -128.40/55.53/107.68/168.41°.
+- Seven trials: the five named candidates (006, 017, 043, 044, 061) plus 100 and 101, the two nearest remaining first-static centers among trials with `|parcel_y-box_y| ≤ 0.05 m`. Parcel pairwise distance p90 is 640.21 mm including these seven and 618.57 mm excluding them.
+
+| Trial | Parcel xyz pelvis (m) | parcel_y−box_y (m) | Center distance (mm) | CAD surface distance (mm) | Parcel bottom−box top (mm) | first static / t_c / t_e / t_r (s from trial start) | Initial-range finding |
+|---|---|---:|---:|---:|---:|---|---|
+| 006 | [0.42209, -0.01079, -0.08666] | 0.00094 | 120.2 | 0.833 | -59.5 | 10.17 / 4.33 / 4.53 / 8.86 | After grip release; range-selection error |
+| 017 | [0.48978, 0.03341, -0.09909] | 0.04522 | 92.2 | 2.222 | -66.2 | 10.07 / 6.13 / 6.33 / 10.89 | Inside grip interval; range-selection error |
+| 043 | [0.52418, 0.00403, -0.04741] | 0.02296 | 136.2 | 2.067 | -61.5 | 6.78 / 4.33 / 4.53 / 7.91 | Inside grip interval; range-selection error |
+| 044 | [0.48749, 0.01608, -0.06927] | 0.02482 | 124.9 | 0.024 | -44.5 | 6.33 / 3.59 / 3.79 / 6.45 | Inside grip interval; range-selection error |
+| 061 | [0.46590, 0.00688, -0.09738] | 0.01650 | 102.0 | 0.221 | -53.5 | 9.39 / 5.43 / 5.63 / 9.73 | Inside grip interval; range-selection error |
+| 100 | [0.50960, 0.00152, -0.14257] | 0.00661 | 44.8 | 0.042 | -79.8 | 10.23 / 4.87 / 5.07 / 9.59 | After grip release; range-selection error |
+| 101 | [0.49152, -0.00027, -0.14130] | 0.00970 | 49.7 | 0.011 | -65.0 | 10.65 / 4.56 / 4.76 / 9.76 | After grip release; range-selection error |
+
+All seven selected U3 samples are inside or after the P4 grip interval; none is a pre-grip first-static sample. In these poses the parcel bottom is 44.5–79.8 mm below the box top. The seven samples do not provide an initial-on-box observation.
+
+### D4 and P4 association
+
+- P4 nearest CAD surface distance at `t_e`, p10/p50/p90/max = 239.22/314.02/381.80/664.16 mm; minimum = 202.76 mm; events within the 50 mm association radius = 0/117.
+- Per-trial P4 event/held/empty counts for all 101 trials are in `/home/yjw/data/boost/derived/prep_v1/report/diagnostic_D_continue6.md`.
+- Actual execution order was U3 checks → U4 → P0 → P3 → P4 → D1–D4. P4 was run before D1–D4; its `held=0` result stopped P1, P5, P6 and P7. The post-U4 static-segment gate list is unavailable because P5 did not run.
+
+#### P4 per-trial held/empty counts
+
+| Trial | Events | Held | Empty |
+|---|---:|---:|---:|
+| path_wrist_experiment_001 | 1 | 0 | 1 |
+| path_wrist_experiment_002 | 1 | 0 | 1 |
+| path_wrist_experiment_003 | 1 | 0 | 1 |
+| path_wrist_experiment_004 | 2 | 0 | 2 |
+| path_wrist_experiment_005 | 1 | 0 | 1 |
+| path_wrist_experiment_006 | 1 | 0 | 1 |
+| path_wrist_experiment_007 | 1 | 0 | 1 |
+| path_wrist_experiment_008 | 1 | 0 | 1 |
+| path_wrist_experiment_009 | 1 | 0 | 1 |
+| path_wrist_experiment_010 | 4 | 0 | 4 |
+| path_wrist_experiment_011 | 1 | 0 | 1 |
+| path_wrist_experiment_012 | 1 | 0 | 1 |
+| path_wrist_experiment_013 | 1 | 0 | 1 |
+| path_wrist_experiment_014 | 1 | 0 | 1 |
+| path_wrist_experiment_015 | 1 | 0 | 1 |
+| path_wrist_experiment_016 | 1 | 0 | 1 |
+| path_wrist_experiment_017 | 1 | 0 | 1 |
+| path_wrist_experiment_018 | 1 | 0 | 1 |
+| path_wrist_experiment_019 | 1 | 0 | 1 |
+| path_wrist_experiment_020 | 1 | 0 | 1 |
+| path_wrist_experiment_021 | 1 | 0 | 1 |
+| path_wrist_experiment_022 | 3 | 0 | 3 |
+| path_wrist_experiment_023 | 2 | 0 | 2 |
+| path_wrist_experiment_024 | 1 | 0 | 1 |
+| path_wrist_experiment_025 | 1 | 0 | 1 |
+| path_wrist_experiment_026 | 1 | 0 | 1 |
+| path_wrist_experiment_027 | 1 | 0 | 1 |
+| path_wrist_experiment_028 | 1 | 0 | 1 |
+| path_wrist_experiment_029 | 5 | 0 | 5 |
+| path_wrist_experiment_030 | 1 | 0 | 1 |
+| path_wrist_experiment_031 | 1 | 0 | 1 |
+| path_wrist_experiment_032 | 1 | 0 | 1 |
+| path_wrist_experiment_033 | 1 | 0 | 1 |
+| path_wrist_experiment_034 | 1 | 0 | 1 |
+| path_wrist_experiment_035 | 1 | 0 | 1 |
+| path_wrist_experiment_036 | 1 | 0 | 1 |
+| path_wrist_experiment_037 | 1 | 0 | 1 |
+| path_wrist_experiment_038 | 1 | 0 | 1 |
+| path_wrist_experiment_039 | 1 | 0 | 1 |
+| path_wrist_experiment_040 | 1 | 0 | 1 |
+| path_wrist_experiment_041 | 1 | 0 | 1 |
+| path_wrist_experiment_042 | 1 | 0 | 1 |
+| path_wrist_experiment_043 | 1 | 0 | 1 |
+| path_wrist_experiment_044 | 1 | 0 | 1 |
+| path_wrist_experiment_045 | 1 | 0 | 1 |
+| path_wrist_experiment_046 | 3 | 0 | 3 |
+| path_wrist_experiment_047 | 1 | 0 | 1 |
+| path_wrist_experiment_048 | 1 | 0 | 1 |
+| path_wrist_experiment_049 | 2 | 0 | 2 |
+| path_wrist_experiment_050 | 1 | 0 | 1 |
+| path_wrist_experiment_051 | 1 | 0 | 1 |
+| path_wrist_experiment_052 | 1 | 0 | 1 |
+| path_wrist_experiment_053 | 1 | 0 | 1 |
+| path_wrist_experiment_054 | 1 | 0 | 1 |
+| path_wrist_experiment_055 | 1 | 0 | 1 |
+| path_wrist_experiment_056 | 1 | 0 | 1 |
+| path_wrist_experiment_057 | 1 | 0 | 1 |
+| path_wrist_experiment_058 | 3 | 0 | 3 |
+| path_wrist_experiment_059 | 1 | 0 | 1 |
+| path_wrist_experiment_060 | 1 | 0 | 1 |
+| path_wrist_experiment_061 | 1 | 0 | 1 |
+| path_wrist_experiment_062 | 1 | 0 | 1 |
+| path_wrist_experiment_063 | 1 | 0 | 1 |
+| path_wrist_experiment_064 | 1 | 0 | 1 |
+| path_wrist_experiment_065 | 1 | 0 | 1 |
+| path_wrist_experiment_066 | 1 | 0 | 1 |
+| path_wrist_experiment_067 | 1 | 0 | 1 |
+| path_wrist_experiment_068 | 1 | 0 | 1 |
+| path_wrist_experiment_069 | 1 | 0 | 1 |
+| path_wrist_experiment_070 | 1 | 0 | 1 |
+| path_wrist_experiment_071 | 1 | 0 | 1 |
+| path_wrist_experiment_072 | 1 | 0 | 1 |
+| path_wrist_experiment_073 | 1 | 0 | 1 |
+| path_wrist_experiment_074 | 1 | 0 | 1 |
+| path_wrist_experiment_075 | 1 | 0 | 1 |
+| path_wrist_experiment_076 | 1 | 0 | 1 |
+| path_wrist_experiment_077 | 1 | 0 | 1 |
+| path_wrist_experiment_078 | 1 | 0 | 1 |
+| path_wrist_experiment_079 | 1 | 0 | 1 |
+| path_wrist_experiment_080 | 1 | 0 | 1 |
+| path_wrist_experiment_081 | 1 | 0 | 1 |
+| path_wrist_experiment_082 | 1 | 0 | 1 |
+| path_wrist_experiment_083 | 1 | 0 | 1 |
+| path_wrist_experiment_084 | 1 | 0 | 1 |
+| path_wrist_experiment_085 | 1 | 0 | 1 |
+| path_wrist_experiment_086 | 1 | 0 | 1 |
+| path_wrist_experiment_087 | 1 | 0 | 1 |
+| path_wrist_experiment_088 | 1 | 0 | 1 |
+| path_wrist_experiment_089 | 1 | 0 | 1 |
+| path_wrist_experiment_090 | 1 | 0 | 1 |
+| path_wrist_experiment_091 | 1 | 0 | 1 |
+| path_wrist_experiment_092 | 1 | 0 | 1 |
+| path_wrist_experiment_093 | 1 | 0 | 1 |
+| path_wrist_experiment_094 | 1 | 0 | 1 |
+| path_wrist_experiment_095 | 1 | 0 | 1 |
+| path_wrist_experiment_096 | 1 | 0 | 1 |
+| path_wrist_experiment_097 | 1 | 0 | 1 |
+| path_wrist_experiment_098 | 1 | 0 | 1 |
+| path_wrist_experiment_099 | 1 | 0 | 1 |
+| path_wrist_experiment_100 | 1 | 0 | 1 |
+| path_wrist_experiment_101 | 1 | 0 | 1 |
+
+### Stage times and resource records
+
+MemoryMax was set to 80% of available RAM for each monitored stage. `systemd-inhibit` was active; `OMP_NUM_THREADS=OPENBLAS_NUM_THREADS=MKL_NUM_THREADS=1`; CPU workers ≤4. Maximum PSS is process-tree PSS in bytes.
+
+| Stage/attempt | Wall time (s) | Workers | Maximum PSS (bytes) | Exit |
+|---|---:|---:|---:|---:|
+| U3 | 7.092 | 1 | 175,140,864 | 3 (gate result; override applied) |
+| U3 yaw/IPPE checks | 3.039 | 1 | 222,652,416 | 0 |
+| U4 support baseline | 6.260 | 4 | 491,896,832 | 0 |
+| P0 manifest | 115.661 | 1 | 195,951,616 | 0 |
+| P3 statistics | 1.027 | 1 | 8,680,448 | 0 |
+| P4 | 28.588 | 4 | 584,002,560 | 0 |
+| D1–D4 serialization attempt 1 | 138.345 | 4 | 2,786,136,064 | 1 |
+| D1–D4 serialization attempt 2 | 140.613 | 4 | 2,827,693,056 | 1 |
+| D1–D4 final | 168.590 | 4 | 3,003,551,744 | 0 |
+
+### Continue6 commits through D1–D4 diagnostics
+
+- `bfb0789` Record continue6 D1-D4 diagnostics
+- `33a36bb` Record continue6 static fit gate diagnostics
+- `63b23cd` Reject empty static ranges and record pose gates
+- `7ceb435` Use upright head observations in pose pipeline
+- `bd3e200` Treat parcel tilt as descriptive in U3 checks
+- `438f384` Add saved U3 convention diagnostics
+
+Commit for this report is recorded in repository history. No push was performed.
+
+Push command:
+
+```bash
+cd /home/yjw/BOOST && git status -sb && git fetch origin && git log --oneline origin/graph-prep..HEAD && git push origin graph-prep
+```
 
 ## continue5 — head 180° restoration (stopped at U3 gate)
 

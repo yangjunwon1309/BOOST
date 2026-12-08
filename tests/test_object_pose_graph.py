@@ -49,33 +49,40 @@ class ObjectPoseGraphTests(unittest.TestCase):
 
     def test_p2_reports_link_error_distribution_and_constant_local_offset(self):
         class FakeKin:
-            def sample_row(self, row):
+            joint_names = ("waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint")
+
+            def placements(self, q29, grip):
                 left = np.eye(4)
-                left[:3, 3] = [0.010, 0.0, 0.0]
-                left[:3, :3] = Rotation.from_euler("z", 2.0, degrees=True).as_matrix()
-                base = left.copy()
-                base[:3, 3] += left[:3, :3] @ np.asarray([0.0415, 0.0, 0.0])
+                left[:3, 3] = [0.010 + q29[0], 0.0, 0.0]
+                left[:3, :3] = Rotation.from_euler("z", 2.0 + np.degrees(q29[0]), degrees=True).as_matrix()
+                base = left @ t_wd["left"]
                 right = left.copy()
                 right[:3, 3] *= -1
+                right_base = right @ t_wd["right"]
                 return {
                     "left_wrist_yaw_link": left, "left_dex1_base_link": base,
-                    "right_wrist_yaw_link": right, "right_dex1_base_link": right,
+                    "right_wrist_yaw_link": right, "right_dex1_base_link": right_base,
                 }
 
+        t_wd = {side: transform(np.asarray([0.0415, 0.0, 0.0]), np.eye(3)) for side in ("left", "right")}
         table = pd.DataFrame({
             "robot_state_valid": [1, 1, 1], "left_wrist_valid": [1, 1, 1],
             "right_wrist_valid": [1, 1, 1],
+            "q_waist_yaw_joint": [0.0, 0.1, 0.2],
+            "q_waist_roll_joint": [0.0, 0.0, 0.0],
+            "q_waist_pitch_joint": [0.0, 0.0, 0.0],
+            "dex1_left_q": [0.0, 0.0, 0.0], "dex1_right_q": [0.0, 0.0, 0.0],
             **{f"{side}_wrist_pos_{axis}": [0.0] * 3 for side in ("left", "right") for axis in "xyz"},
             **{f"{side}_wrist_rot_{r}{c}": [float(r == c)] * 3 for side in ("left", "right") for r in range(3) for c in range(3)},
         })
-        result, raw = _pose_error_rows(table, FakeKin())
-        wrist = result["left"]["candidates"]["left_wrist_yaw_link"]
+        result, raw = _pose_error_rows(table, FakeKin(), t_wd)
+        wrist = result["left"]["same_model_wrist_yaw"]
         self.assertEqual(wrist["position_error_mm_p50_p90_max"], [10.0, 10.0, 10.0])
         self.assertAlmostEqual(wrist["rotation_error_deg_p50_p90_max"][0], 2.0)
         self.assertLess(wrist["position_offset_local_scatter_mm"], 1e-12)
-        gate = _aggregate_p2(result, {"a": raw})
-        self.assertTrue(gate["continue_to_p5"])
-        self.assertTrue(gate["links"]["left_wrist_yaw_link"]["constant_offset_gate_pass"])
+        gate = _aggregate_p2({"a": raw}, t_wd, None)
+        self.assertFalse(gate["stop_required"])
+        self.assertEqual(gate["T_wd"]["left"]["translation_mm"], [41.5, 0.0, 0.0])
 
     def test_process_map_preserves_task_order(self):
         self.assertEqual(process_map_ordered(_square, [5, 1, 3], max_workers=3), [25, 1, 9])

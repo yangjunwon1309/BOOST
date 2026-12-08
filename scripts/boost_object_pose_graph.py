@@ -38,7 +38,7 @@ def main() -> int:
     else:
         raise InputError(f"unsupported stage: {stage}")
     print(json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
-    if stage == "P2" and not result.get("continue_to_p5", False):
+    if stage == "P2" and result.get("stop_required", False):
         return 3
     return 0
 

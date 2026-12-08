@@ -105,6 +105,22 @@ def _stage_records(started: float) -> tuple[list[list[object]], float | None]:
     return rows, report_wall
 
 
+def _p2_pose_rows(by_side: dict, key: str) -> list[list[object]]:
+    rows = []
+    for side in ("left", "right"):
+        value = by_side[side][key]
+        rows.append([
+            side, value["rows"],
+            "/".join(_fmt(x) for x in value["position_error_mm_p50_p90_max"]),
+            "/".join(_fmt(x) for x in value["rotation_error_deg_p50_p90_max"]),
+            ",".join(_fmt(x) for x in value["position_offset_local_mean_mm"]),
+            ",".join(_fmt(x) for x in value["position_offset_local_std_mm"]),
+            ",".join(_fmt(x) for x in value["rotation_offset_local_mean_deg"]),
+            ",".join(_fmt(x) for x in value["rotation_offset_local_std_deg"]),
+        ])
+    return rows
+
+
 def _build_report(started: float) -> str:
     manifest = read_json(OUTPUT_ROOT / "inputs_manifest.json")
     trials = sorted(manifest["trials"])
@@ -233,17 +249,50 @@ def _build_report(started: float) -> str:
         "",
         "## P2 FK validation",
         "",
+        "### (a) Recorded pose vs same-model FK (`q_waist = 0`, wrist_yaw_link)",
+        "",
         *_table(
-            ["link", "rows", "position error p50/p90/max mm", "rotation error p50/p90/max °", "local position offset mean mm", "position vector scatter / norm std mm", "local rotation offset mean °", "rotation vector scatter / norm std °", "median gate", "constant offset gate"],
-            [[name, value["rows"], "/".join(_fmt(x) for x in value["position_error_mm_p50_p90_max"]),
-              "/".join(_fmt(x) for x in value["rotation_error_deg_p50_p90_max"]),
-              ",".join(_fmt(x) for x in value["position_offset_local_mean_mm"]),
-              f"{_fmt(value['position_offset_local_scatter_mm'])} / {_fmt(value['position_error_norm_std_mm'])}",
-              ",".join(_fmt(x) for x in value["rotation_offset_local_mean_deg"]),
-              f"{_fmt(value['rotation_offset_local_scatter_deg'])} / {_fmt(value['rotation_error_norm_std_deg'])}", value["median_gate_pass"], value["constant_offset_gate_pass"]]
-             for name, value in p2_summary["links"].items()],
+            ["side", "rows", "position error p50/p90/max mm", "rotation error p50/p90/max °", "local position mean mm", "local position std xyz mm", "local rotation mean °", "local rotation std xyz °"],
+            _p2_pose_rows(p2_summary["by_side"], "same_model_wrist_yaw"),
         ),
-        f"P5 gate: {p2_summary['continue_to_p5']} ({p2_summary['gate_reason']}, measured frame {p2_summary['measurement_frame']}); recorded wrist pose source: measured-q arm FK with waist locked, not the teleop command.",
+        "",
+        "### (b) Waist effect: full FK vs `q_waist = 0` FK (wrist_yaw_link)",
+        "",
+        *_table(
+            ["side", "rows", "position difference p50/p90/max mm", "rotation difference p50/p90/max °"],
+            [[side, p2_summary["by_side"][side]["waist_effect_wrist_yaw"]["rows"],
+              "/".join(_fmt(x) for x in p2_summary["by_side"][side]["waist_effect_wrist_yaw"]["position_difference_mm_p50_p90_max"]),
+              "/".join(_fmt(x) for x in p2_summary["by_side"][side]["waist_effect_wrist_yaw"]["rotation_difference_deg_p50_p90_max"])]
+             for side in ("left", "right")],
+        ),
+        *_table(
+            ["waist joint", "|q| p50/p90/max °"],
+            [[joint, "/".join(_fmt(x) for x in values["abs_q_deg_p50_p90_max"])]
+             for joint, values in p2_summary["waist_q_abs_deg"].items()],
+        ),
+        "",
+        "### (c) Recorded pose × URDF `T_wd` vs `q_waist = 0` FK (`dex1_base_link`)",
+        "",
+        *_table(
+            ["side", "T_wd translation xyz mm", "T_wd rotation °"],
+            [[side, ",".join(_fmt(x) for x in values["translation_mm"]), values["rotation_deg"]]
+             for side, values in p2_summary["T_wd"].items()],
+        ),
+        *_table(
+            ["side", "rows", "position error p50/p90/max mm", "rotation error p50/p90/max °", "local position mean mm", "local position std xyz mm", "local rotation mean °", "local rotation std xyz °"],
+            _p2_pose_rows(p2_summary["by_side"], "dex1_base_adjusted"),
+        ),
+        "",
+        "### Previous P2 checkpoint: whole FK vs recorded wrist pose",
+        "",
+        *_table(
+            ["link", "position error p50/p90/max mm", "rotation error p50/p90/max °"],
+            [[name, "/".join(_fmt(x) for x in values["position_error_mm_p50_p90_max"]),
+              "/".join(_fmt(x) for x in values["rotation_error_deg_p50_p90_max"])]
+             for name, values in p2_summary["whole_fk_vs_recorded_previous_checkpoint"].items()],
+        ),
+        f"P2 stop required: {p2_summary['stop_required']} (position p50 > 20 mm or rotation p50 > 5° for either same-model wrist).",
+        "`data.csv` wrist values are measured-q arm FK with waist/legs fixed at identity; P4–P7 use full measured-q FK for Dex1 base and torso camera from the same placements, applying `T_torso_cam` to the camera.",
         "",
         "## P4 grasp segments",
         "",

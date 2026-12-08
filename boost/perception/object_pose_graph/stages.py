@@ -298,64 +298,118 @@ def run_p1() -> dict:
     return {**result, "worker_count": min(MAX_WORKERS, len(pending))}
 
 
-def _pose_error_rows(table: pd.DataFrame, kin: G1Dex1Kinematics) -> tuple[dict, dict]:
-    result = {}
-    raw = {}
+def _p2_percentiles(values: np.ndarray) -> list[float | None]:
+    return [float(x) for x in np.percentile(values, [50, 90, 100])] if len(values) else [None] * 3
+
+
+def _p2_pose_summary(position_local_mm: np.ndarray, rotation_local_deg: np.ndarray) -> dict:
+    position_local_mm = np.asarray(position_local_mm, dtype=np.float64).reshape(-1, 3)
+    rotation_local_deg = np.asarray(rotation_local_deg, dtype=np.float64).reshape(-1, 3)
+    position_error = np.linalg.norm(position_local_mm, axis=1)
+    rotation_error = np.linalg.norm(rotation_local_deg, axis=1)
+    p_std = np.std(position_local_mm, axis=0, ddof=0) if len(position_local_mm) else np.full(3, np.nan)
+    r_std = np.std(rotation_local_deg, axis=0, ddof=0) if len(rotation_local_deg) else np.full(3, np.nan)
+    return {
+        "rows": int(len(position_error)),
+        "position_error_mm_p50_p90_max": _p2_percentiles(position_error),
+        "rotation_error_deg_p50_p90_max": _p2_percentiles(rotation_error),
+        "position_offset_local_mean_mm": np.mean(position_local_mm, axis=0).tolist() if len(position_local_mm) else [None] * 3,
+        "position_offset_local_std_mm": p_std.tolist() if len(position_local_mm) else [None] * 3,
+        "position_offset_local_scatter_mm": float(np.linalg.norm(p_std)) if len(position_local_mm) else None,
+        "rotation_offset_local_mean_deg": np.mean(rotation_local_deg, axis=0).tolist() if len(rotation_local_deg) else [None] * 3,
+        "rotation_offset_local_std_deg": r_std.tolist() if len(rotation_local_deg) else [None] * 3,
+        "rotation_offset_local_scatter_deg": float(np.linalg.norm(r_std)) if len(rotation_local_deg) else None,
+    }
+
+
+def _p2_distance_summary(position_error_mm: np.ndarray, rotation_error_deg: np.ndarray) -> dict:
+    return {
+        "rows": int(len(position_error_mm)),
+        "position_difference_mm_p50_p90_max": _p2_percentiles(position_error_mm),
+        "rotation_difference_deg_p50_p90_max": _p2_percentiles(rotation_error_deg),
+    }
+
+
+def _pose_error_rows(table: pd.DataFrame, kin: G1Dex1Kinematics, t_wd: dict) -> tuple[dict, dict]:
+    result, raw = {}, {"waist_q_abs_deg": []}
     robot_valid = pd.to_numeric(table["robot_state_valid"], errors="coerce").to_numpy(dtype=np.float64) == 1
+    waist_names = ("waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint")
+    waist_indices = [kin.joint_names.index(name) for name in waist_names]
+    waist_columns = [f"q_{name}" for name in waist_names]
+    waist_rows = table.loc[robot_valid, waist_columns].to_numpy(dtype=np.float64)
+    raw["waist_q_abs_deg"] = np.abs(np.degrees(waist_rows[np.all(np.isfinite(waist_rows), axis=1)]))
     for side in ("left", "right"):
         wrist_valid = pd.to_numeric(table[f"{side}_wrist_valid"], errors="coerce").to_numpy(dtype=np.float64) == 1
         indices = np.flatnonzero(robot_valid & wrist_valid)
-        frames = (f"{side}_wrist_yaw_link", f"{side}_dex1_base_link")
-        trans = {frame: [] for frame in frames}
-        rot = {frame: [] for frame in frames}
+        local_a_p, local_a_r, waist_p, waist_r = [], [], [], []
+        local_c_p, local_c_r = [], []
+        reference = {frame: {"position_error_mm": [], "rotation_error_deg": []}
+                     for frame in (f"{side}_wrist_yaw_link", f"{side}_dex1_base_link")}
         for i in indices:
             check_data_root()
             row = table.iloc[int(i)]
             try:
-                placements = kin.sample_row(row)
+                q29 = np.asarray([float(row[f"q_{name}"]) for name in kin.joint_names], dtype=np.float64)
+                grip = {s: float(row[f"dex1_{s}_q"]) for s in ("left", "right")}
+                if not np.all(np.isfinite(q29)):
+                    continue
+                placements_full = kin.placements(q29, grip)
+                q_waist_zero = q29.copy()
+                q_waist_zero[waist_indices] = 0.0
+                placements_zero = kin.placements(q_waist_zero, grip)
                 p_data = np.array([float(row[f"{side}_wrist_pos_{axis}"]) for axis in "xyz"], dtype=np.float64)
                 r_data = np.array([[float(row[f"{side}_wrist_rot_{r}{c}"]) for c in range(3)] for r in range(3)], dtype=np.float64)
                 if not np.all(np.isfinite(p_data)) or not np.all(np.isfinite(r_data)):
                     continue
-                for frame in trans:
-                    t = placements[frame]
-                    # Express the pose residual in the recorded wrist frame. A fixed
-                    # link offset then remains constant as the arm changes posture.
-                    trans[frame].append(r_data.T @ (t[:3, 3] - p_data))
-                    rot[frame].append(Rotation.from_matrix(r_data.T @ t[:3, :3]).as_rotvec())
+                t_recorded = transform(p_data, r_data)
+                t_recorded_dex = t_recorded @ t_wd[side]
+                t_zero_wrist = placements_zero[f"{side}_wrist_yaw_link"]
+                t_full_wrist = placements_full[f"{side}_wrist_yaw_link"]
+                t_zero_dex = placements_zero[f"{side}_dex1_base_link"]
+
+                a_error = inverse(t_recorded) @ t_zero_wrist
+                local_a_p.append(a_error[:3, 3] * 1000.0)
+                local_a_r.append(Rotation.from_matrix(a_error[:3, :3]).as_rotvec() * (180.0 / math.pi))
+                waist_p.append(float(np.linalg.norm(t_full_wrist[:3, 3] - t_zero_wrist[:3, 3]) * 1000.0))
+                waist_r.append(math.degrees(rotation_distance(t_full_wrist[:3, :3], t_zero_wrist[:3, :3])))
+
+                c_error = inverse(t_recorded_dex) @ t_zero_dex
+                local_c_p.append(c_error[:3, 3] * 1000.0)
+                local_c_r.append(Rotation.from_matrix(c_error[:3, :3]).as_rotvec() * (180.0 / math.pi))
+                for frame in reference:
+                    t_full = placements_full[frame]
+                    reference[frame]["position_error_mm"].append(float(np.linalg.norm(t_full[:3, 3] - p_data) * 1000.0))
+                    reference[frame]["rotation_error_deg"].append(math.degrees(rotation_distance(t_full[:3, :3], r_data)))
             except (ValueError, KeyError, FloatingPointError):
                 continue
-        candidates = {}
-        raw[side] = {}
-        for frame in trans:
-            p_local_m = np.asarray(trans[frame], dtype=np.float64).reshape(-1, 3)
-            r_local_rad = np.asarray(rot[frame], dtype=np.float64).reshape(-1, 3)
-            p_error_mm = np.linalg.norm(p_local_m, axis=1) * 1000.0
-            r_error_deg = np.linalg.norm(r_local_rad, axis=1) * (180.0 / math.pi)
-            p_std_mm = np.std(p_local_m, axis=0, ddof=0) * 1000.0 if len(p_local_m) else np.full(3, np.nan)
-            r_local_deg = r_local_rad * (180.0 / math.pi)
-            r_std_deg = np.std(r_local_deg, axis=0, ddof=0) if len(r_local_deg) else np.full(3, np.nan)
-            candidates[frame] = {
-                "rows": int(len(p_error_mm)),
-                "position_error_mm_p50_p90_max": [float(x) for x in np.percentile(p_error_mm, [50, 90, 100])] if len(p_error_mm) else [None] * 3,
-                "rotation_error_deg_p50_p90_max": [float(x) for x in np.percentile(r_error_deg, [50, 90, 100])] if len(r_error_deg) else [None] * 3,
-                "position_offset_local_mean_mm": (np.mean(p_local_m, axis=0) * 1000.0).tolist() if len(p_local_m) else [None] * 3,
-                "position_offset_local_std_mm": p_std_mm.tolist() if len(p_local_m) else [None] * 3,
-                "position_offset_local_scatter_mm": float(np.linalg.norm(p_std_mm)) if len(p_local_m) else None,
-                "position_error_norm_std_mm": float(np.std(p_error_mm, ddof=0)) if len(p_error_mm) else None,
-                "rotation_offset_local_mean_deg": np.mean(r_local_deg, axis=0).tolist() if len(r_local_deg) else [None] * 3,
-                "rotation_offset_local_std_deg": r_std_deg.tolist() if len(r_local_deg) else [None] * 3,
-                "rotation_offset_local_scatter_deg": float(np.linalg.norm(r_std_deg)) if len(r_local_deg) else None,
-                "rotation_error_norm_std_deg": float(np.std(r_error_deg, ddof=0)) if len(r_error_deg) else None,
-            }
-            raw[side][frame] = {"position_error_mm": p_error_mm, "rotation_error_deg": r_error_deg,
-                                "position_offset_local_mm": p_local_m * 1000.0,
-                                "rotation_offset_local_deg": r_local_deg}
-        selected = [frame for frame, values in candidates.items() if _fk_candidate_pass(
-            None if values["position_error_mm_p50_p90_max"][0] is None else values["position_error_mm_p50_p90_max"][0] / 1000.0,
-            values["rotation_error_deg_p50_p90_max"][0]
-        )]
-        result[side] = {"candidates": candidates, "selected_frame": selected[0] if selected else None, "valid_rows": len(indices)}
+        a_p = np.asarray(local_a_p, dtype=np.float64).reshape(-1, 3)
+        a_r = np.asarray(local_a_r, dtype=np.float64).reshape(-1, 3)
+        c_p = np.asarray(local_c_p, dtype=np.float64).reshape(-1, 3)
+        c_r = np.asarray(local_c_r, dtype=np.float64).reshape(-1, 3)
+        b_p = np.asarray(waist_p, dtype=np.float64)
+        b_r = np.asarray(waist_r, dtype=np.float64)
+        reference_summary = {}
+        for frame, values in reference.items():
+            frame_short = "wrist_yaw_link" if frame.endswith("_wrist_yaw_link") else "dex1_base_link"
+            reference_summary[frame_short] = _p2_distance_summary(
+                np.asarray(values["position_error_mm"], dtype=np.float64),
+                np.asarray(values["rotation_error_deg"], dtype=np.float64),
+            )
+        result[side] = {
+            "same_model_wrist_yaw": _p2_pose_summary(a_p, a_r),
+            "waist_effect_wrist_yaw": _p2_distance_summary(b_p, b_r),
+            "dex1_base_adjusted": _p2_pose_summary(c_p, c_r),
+            "whole_fk_vs_recorded_wrist": reference_summary,
+        }
+        raw[side] = {
+            "same_model_wrist_yaw": {"position_local_mm": a_p, "rotation_local_deg": a_r},
+            "waist_effect_wrist_yaw": {"position_mm": b_p, "rotation_deg": b_r},
+            "dex1_base_adjusted": {"position_local_mm": c_p, "rotation_local_deg": c_r},
+            "whole_fk_vs_recorded_wrist": {
+                frame: {key: np.asarray(value, dtype=np.float64) for key, value in stats.items()}
+                for frame, stats in reference.items()
+            },
+        }
     return result, raw
 
 
@@ -377,65 +431,75 @@ def _p1_trial_worker(task: tuple) -> tuple[str, dict]:
 
 
 def _p2_trial_worker(task: tuple) -> tuple[str, dict, dict]:
-    trial, manifest, sim_cfg, recompute = task
+    trial, manifest, sim_cfg, t_wd, replace_done = task
     check_data_root()
     rel = trial["rel"]
     done = stage_done("P2", rel, manifest)
-    if done and not recompute:
-        return rel, done["result"], {}
     if trial["missing"]:
         result, raw = {"trial": rel, "excluded": True, "missing": trial["missing"]}, {}
     else:
         kin = G1Dex1Kinematics(ROOT, sim_cfg)
         table = _csv(trial["path"] / "data.csv")
-        result, raw = _pose_error_rows(table, kin)
+        result, raw = _pose_error_rows(table, kin, t_wd)
         result["trial"] = rel
-    if not done:
+    if not done or replace_done:
+        done_path = trial_output(rel) / "P2.done.json"
+        if done_path.exists():
+            done_path.unlink()
         write_stage_done("P2", rel, manifest, result)
     return rel, result, raw
 
 
-def _aggregate_p2(results: dict, raw_by_trial: dict) -> dict:
-    links = {}
+def _aggregate_p2(raw_by_trial: dict, t_wd: dict, previous_checkpoint: dict | None) -> dict:
+    combined = {}
     for side in ("left", "right"):
-        for suffix in ("wrist_yaw_link", "dex1_base_link"):
-            frame = f"{side}_{suffix}"
-            raw_items = [trial_raw[side][frame] for trial_raw in raw_by_trial.values() if side in trial_raw and frame in trial_raw[side]]
-            p_err = np.concatenate([item["position_error_mm"] for item in raw_items]) if raw_items else np.zeros(0)
-            r_err = np.concatenate([item["rotation_error_deg"] for item in raw_items]) if raw_items else np.zeros(0)
-            p_offsets = np.concatenate([item["position_offset_local_mm"] for item in raw_items], axis=0) if raw_items else np.zeros((0, 3))
-            r_offsets = np.concatenate([item["rotation_offset_local_deg"] for item in raw_items], axis=0) if raw_items else np.zeros((0, 3))
-            p_std = np.std(p_offsets, axis=0, ddof=0) if len(p_offsets) else np.full(3, np.nan)
-            r_std = np.std(r_offsets, axis=0, ddof=0) if len(r_offsets) else np.full(3, np.nan)
-            p_pcts = [float(x) for x in np.percentile(p_err, [50, 90, 100])] if len(p_err) else [None] * 3
-            r_pcts = [float(x) for x in np.percentile(r_err, [50, 90, 100])] if len(r_err) else [None] * 3
-            p_scatter = float(np.linalg.norm(p_std)) if len(p_offsets) else None
-            r_scatter = float(np.linalg.norm(r_std)) if len(r_offsets) else None
-            median_ok = p_pcts[0] is not None and p_pcts[0] <= 5.0 and r_pcts[0] <= 2.0
-            constant_ok = p_scatter is not None and p_scatter <= 2.0 and r_scatter <= 1.0
-            links[frame] = {
-                "rows": int(len(p_err)),
-                "position_error_mm_p50_p90_max": p_pcts,
-                "rotation_error_deg_p50_p90_max": r_pcts,
-                "position_offset_local_mean_mm": np.mean(p_offsets, axis=0).tolist() if len(p_offsets) else [None] * 3,
-                "position_offset_local_std_mm": p_std.tolist() if len(p_offsets) else [None] * 3,
-                "position_offset_local_scatter_mm": p_scatter,
-                "position_error_norm_std_mm": float(np.std(p_err, ddof=0)) if len(p_err) else None,
-                "rotation_offset_local_mean_deg": np.mean(r_offsets, axis=0).tolist() if len(r_offsets) else [None] * 3,
-                "rotation_offset_local_std_deg": r_std.tolist() if len(r_offsets) else [None] * 3,
-                "rotation_offset_local_scatter_deg": r_scatter,
-                "rotation_error_norm_std_deg": float(np.std(r_err, ddof=0)) if len(r_err) else None,
-                "median_gate_pass": bool(median_ok),
-                "constant_offset_gate_pass": bool(constant_ok),
-                "continue_gate_pass": bool(median_ok or constant_ok),
-            }
-    # The recorder's L_ee frame uses a zero offset by default, so the measured
-    # wrist pose is compared with wrist_yaw_link. Dex1 base is reported as a
-    # frame diagnostic but its fixed physical offset cannot release the gate.
-    continue_gate = all(links[f"{side}_wrist_yaw_link"]["continue_gate_pass"] for side in ("left", "right"))
-    return {"links": links, "continue_to_p5": continue_gate,
-            "measurement_frame": "wrist_yaw_link",
-            "gate_reason": "median_threshold" if all(links[f"{side}_wrist_yaw_link"]["median_gate_pass"] for side in ("left", "right")) else ("constant_offset" if continue_gate else "failed")}
+        side_raw = [value[side] for value in raw_by_trial.values() if side in value]
+        combined[side] = {
+            "same_model_wrist_yaw": _p2_pose_summary(
+                np.concatenate([item["same_model_wrist_yaw"]["position_local_mm"] for item in side_raw], axis=0),
+                np.concatenate([item["same_model_wrist_yaw"]["rotation_local_deg"] for item in side_raw], axis=0),
+            ),
+            "waist_effect_wrist_yaw": _p2_distance_summary(
+                np.concatenate([item["waist_effect_wrist_yaw"]["position_mm"] for item in side_raw]),
+                np.concatenate([item["waist_effect_wrist_yaw"]["rotation_deg"] for item in side_raw]),
+            ),
+            "dex1_base_adjusted": _p2_pose_summary(
+                np.concatenate([item["dex1_base_adjusted"]["position_local_mm"] for item in side_raw], axis=0),
+                np.concatenate([item["dex1_base_adjusted"]["rotation_local_deg"] for item in side_raw], axis=0),
+            ),
+            "whole_fk_vs_recorded_wrist": {},
+        }
+        for frame in (f"{side}_wrist_yaw_link", f"{side}_dex1_base_link"):
+            frame_short = "wrist_yaw_link" if frame.endswith("wrist_yaw_link") else "dex1_base_link"
+            p_values = np.concatenate([item["whole_fk_vs_recorded_wrist"][frame]["position_error_mm"] for item in side_raw])
+            r_values = np.concatenate([item["whole_fk_vs_recorded_wrist"][frame]["rotation_error_deg"] for item in side_raw])
+            combined[side]["whole_fk_vs_recorded_wrist"][frame_short] = _p2_distance_summary(p_values, r_values)
+    all_waist = np.concatenate([value["waist_q_abs_deg"] for value in raw_by_trial.values() if len(value["waist_q_abs_deg"])], axis=0)
+    waist_q = {
+        name: {"abs_q_deg_p50_p90_max": _p2_percentiles(all_waist[:, index])}
+        for index, name in enumerate(("waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint"))
+    }
+    stop_required = False
+    for summary in combined.values():
+        p50 = summary["same_model_wrist_yaw"]["position_error_mm_p50_p90_max"][0]
+        r50 = summary["same_model_wrist_yaw"]["rotation_error_deg_p50_p90_max"][0]
+        stop_required |= (p50 is not None and p50 > 20.0) or (r50 is not None and r50 > 5.0)
+    return {
+        "diagnostic_schema": 2,
+        "by_side": combined,
+        "waist_q_abs_deg": waist_q,
+        "T_wd": {side: {"translation_mm": (value[:3, 3] * 1000.0).tolist(),
+                         "rotation_deg": math.degrees(rotation_distance(np.eye(3), value[:3, :3]))}
+                 for side, value in t_wd.items()},
+        "whole_fk_vs_recorded_previous_checkpoint": previous_checkpoint or {
+            f"{side}_{frame}": stat
+            for side, values in combined.items()
+            for frame, stat in values["whole_fk_vs_recorded_wrist"].items()
+        },
+        "stop_required": bool(stop_required),
+        "stop_condition": "same_model_wrist_yaw position p50 > 20 mm or rotation p50 > 5 deg",
+        "camera_hand_fk_same_q_waist_included": True,
+    }
 
 
 def run_p2() -> dict:
@@ -449,25 +513,36 @@ def run_p2() -> dict:
     summary_signature = {"configuration_sha256": manifest["configuration_sha256"],
                          "trials": {name: item["sha256"] for name, item in manifest["trials"].items()},
                          "code_commit": code_commit()}
+    previous_checkpoint = None
     if summary_path.exists():
         saved = read_json(summary_path)
         if not signature_matches_inputs(saved.get("signature", {}), summary_signature):
             raise InputError("P2 summary input/configuration hashes differ; use prep_v2 per §12")
-        return {**saved["result"], "worker_count": 0}
+        if saved.get("result", {}).get("diagnostic_schema") == 2:
+            return {**saved["result"], "worker_count": 0}
+        previous_checkpoint = saved.get("result", {}).get("links")
+    kin = G1Dex1Kinematics(ROOT, sim_cfg)
+    zero_q = np.zeros(len(kin.joint_names), dtype=np.float64)
+    zero_grip = {side: 0.0 for side in ("left", "right")}
+    zero_placements = kin.placements(zero_q, zero_grip)
+    t_wd = {side: inverse(zero_placements[f"{side}_wrist_yaw_link"]) @ zero_placements[f"{side}_dex1_base_link"]
+            for side in ("left", "right")}
     pending = []
     for trial in trials:
         check_data_root()
         rel = trial["rel"]
         done = stage_done("P2", rel, manifest)
-        recompute = done is not None
-        pending.append((trial, manifest, sim_cfg, recompute))
+        replace_done = done is not None and "same_model_wrist_yaw" not in done["result"].get("left", {})
+        pending.append((trial, manifest, sim_cfg, t_wd, replace_done))
     for rel, result, raw in process_map_ordered(_p2_trial_worker, pending):
         results[rel] = result
         if raw:
             raw_by_trial[rel] = raw
-    gate = _aggregate_p2(results, raw_by_trial)
+    gate = _aggregate_p2(raw_by_trial, t_wd, previous_checkpoint)
     summary = {"trial_count": len(trials), "results": results, **gate,
                "worker_count": min(MAX_WORKERS, len(pending))}
+    if summary_path.exists():
+        summary_path.unlink()
     write_json_once(summary_path, {"signature": summary_signature, "result": summary})
     return summary
 

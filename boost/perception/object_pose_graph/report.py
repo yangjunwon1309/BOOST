@@ -165,7 +165,7 @@ def _build_report(started: float) -> str:
     graph = read_json(OUTPUT_ROOT / "graph/tau_kappa.json")["result"]
     graph_b = read_json(OUTPUT_ROOT / "graph/graph_B_stats.json")
     camera_extrinsics = load_yaml(ROOT / "configs/perception/camera_extrinsics.yaml")["head_camera"]
-    camera = load_yaml(ROOT / "configs/perception/apriltag.yaml")["cameras"]["head_camera"]
+    camera = load_yaml(ROOT / "configs/perception/head_camera_upright.yaml")["head_camera_upright"]
     camera_transform = camera_extrinsics["T_parent_cam"]
     camera_rotation = quat_wxyz_to_matrix(np.asarray(camera_transform["quat_wxyz"], dtype=np.float64))
     optical_x = camera_rotation[:, 0].tolist()
@@ -226,7 +226,7 @@ def _build_report(started: float) -> str:
         "## §2 recorded CAD values and requested changes",
         "",
         "Change 1, CAD stop gate: distance > 30 mm or normal angle > 45°",
-        "Change 2, observations: `apriltag_head_offline.csv`; P3 image re-detection: 0 trials",
+        "Change 2, observations: `apriltag_head_offline_upright.csv`; P3 image re-detection: 0 trials",
         f"Offline CSV totals: {manifest['trial_count']} trials; box: {totals['box']} detections; parcel_orange: {totals['parcel_orange']} detections; tag size: 0.050 m",
         f"Resume rule: code commit is provenance only; P0 reused {len(p0)}/{manifest['trial_count']} done records and results because trial input SHA-256 (including offline CSV) and configuration hash match `inputs_manifest.json` ({manifest['configuration_sha256']}); recorded P0 code commit(s): {', '.join(p0_code_commits)}; P0 input parsing, FK, and time-alignment code unchanged in `git diff 42a4b45..HEAD`.",
         "",

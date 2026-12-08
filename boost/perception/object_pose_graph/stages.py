@@ -48,10 +48,18 @@ from .preprocess import _csv
 
 
 def configs() -> tuple[dict, dict, dict, dict]:
+    april_cfg = load_yaml(ROOT / "configs/perception/apriltag.yaml")
+    upright_cfg = load_yaml(ROOT / "configs/perception/head_camera_upright.yaml")["head_camera_upright"]
+    april_cfg["cameras"]["head_camera"] = {
+        "width": 640, "height": 480,
+        "fx": upright_cfg["fx"], "fy": upright_cfg["fy"],
+        "cx": upright_cfg["cx"], "cy": upright_cfg["cy"],
+        "dist": upright_cfg["dist"], "crop": None,
+    }
     return (
         load_yaml(ROOT / "configs/perception/objects.yaml"),
         load_yaml(ROOT / "configs/perception/camera_extrinsics.yaml"),
-        load_yaml(ROOT / "configs/perception/apriltag.yaml"),
+        april_cfg,
         load_yaml(ROOT / "configs/sim/mujoco_dex1.yaml"),
     )
 
@@ -77,11 +85,22 @@ def project_tag(t_cam_tag: np.ndarray, size_m: float, k: np.ndarray, dist: np.nd
     return image.reshape(4, 2)
 
 
-def offline_observations(path: Path, objects_cfg: dict) -> list[dict]:
+def offline_observations(
+    path: Path, objects_cfg: dict, april_cfg: dict | None = None,
+    gate_counts: dict[str, dict[str, int]] | None = None,
+) -> list[dict]:
     check_data_root()
     table = _csv(path / OFFLINE_TAG_FILE)
-    k, dist = camera_parameters(load_yaml(ROOT / "configs/perception/apriltag.yaml"))
+    if april_cfg is None:
+        _, _, april_cfg, _ = configs()
+    k, dist = camera_parameters(april_cfg)
     expected = {name: spec for name, spec in objects_cfg["objects"].items()}
+    if gate_counts is not None:
+        for name in expected:
+            gate_counts.setdefault(name, {}).setdefault("detections", 0)
+            gate_counts[name].setdefault("camera_facing_hypotheses", 0)
+            gate_counts[name].setdefault("detections_without_camera_facing_hypothesis", 0)
+            gate_counts[name].setdefault("accepted_detections", 0)
     result = []
     for row in table.itertuples(index=False):
         if str(row.camera) != "head_camera":
@@ -92,6 +111,8 @@ def offline_observations(path: Path, objects_cfg: dict) -> list[dict]:
             if name not in expected:
                 continue
             spec = expected[name]
+            if gate_counts is not None:
+                gate_counts[name]["detections"] += 1
             t_cam_tag = transform_from_quat(np.asarray(item["p"], dtype=np.float64), np.asarray(item["q_wxyz"], dtype=np.float64))
             corners = np.asarray(item["corners_px"], dtype=np.float64).reshape(4, 2)
             # Keep the recorded IPPE solution as the first initialization. Re-solve
@@ -106,18 +127,26 @@ def offline_observations(path: Path, objects_cfg: dict) -> list[dict]:
                     rotation, _ = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64))
                     hypotheses.append(transform(np.asarray(tvec, dtype=np.float64).reshape(3), rotation))
             scored = []
+            facing_hypotheses = 0
             for candidate in hypotheses:
                 normal = candidate[:3, 2]
                 ray = candidate[:3, 3]
                 ray_norm = float(np.linalg.norm(ray))
                 if ray_norm <= 1e-12 or float(normal @ (ray / ray_norm)) >= 0.0:
                     continue
+                facing_hypotheses += 1
                 projected = project_tag(candidate, float(spec["tag_size_m"]), k, dist)
                 rms = float(np.sqrt(np.mean(np.sum((projected - corners) ** 2, axis=1))))
                 if not any(np.allclose(candidate, prior, atol=1e-9) for _, prior in scored):
                     scored.append((rms, candidate))
+            if gate_counts is not None:
+                gate_counts[name]["camera_facing_hypotheses"] += facing_hypotheses
             if not scored:
+                if gate_counts is not None:
+                    gate_counts[name]["detections_without_camera_facing_hypothesis"] += 1
                 continue
+            if gate_counts is not None:
+                gate_counts[name]["accepted_detections"] += 1
             t_cam_tag = min(scored, key=lambda pair: pair[0])[1]
             result.append({
                 "object": name,
@@ -212,7 +241,7 @@ def _delta_trial_costs(trial: dict, objects_cfg: dict, camera_cfg: dict, april_c
         for event in p4.get("grasp_segments", [])
         if event.get("held_object") and event.get("t_e_ns") is not None
     ]
-    observations = offline_observations(path, objects_cfg)
+    observations = offline_observations(path, objects_cfg, april_cfg)
     speed = _row_hand_speed(table, G1Dex1Kinematics(ROOT, sim_cfg))
     kin = G1Dex1Kinematics(ROOT, sim_cfg)
     k, dist = camera_parameters(april_cfg)
@@ -589,7 +618,7 @@ def _grasp_associations(
     row_ns = row_times(table)
     series = StateSeries.from_table(table)
     kin = G1Dex1Kinematics(ROOT, sim_cfg)
-    observations = offline_observations(path, objects_cfg)
+    observations = offline_observations(path, objects_cfg, april_cfg)
     k, dist = camera_parameters(april_cfg)
     ext = camera_cfg["head_camera"]["T_parent_cam"]
     t_parent_cam = transform_from_quat(np.asarray(ext["xyz_m"], dtype=np.float64), np.asarray(ext["quat_wxyz"], dtype=np.float64))

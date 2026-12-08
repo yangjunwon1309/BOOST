@@ -30,6 +30,9 @@ from .common import (
 from .geometry import quat_wxyz_to_matrix, rotation_distance
 
 
+S_HEAD_180 = np.diag([-1.0, -1.0, 1.0])
+
+
 def _csv(path: Path) -> pd.DataFrame:
     check_data_root()
     try:
@@ -109,10 +112,10 @@ def _tag_counts(path: Path, objects: dict, april_cfg: dict, live_path: Path) -> 
     match_count = 0
     for item in detections:
         for live_row in live_by_key.get((item["t_img_ns"], item["tag_id"]), []):
-            p_live = np.array([live_row.p_x, live_row.p_y, live_row.p_z], dtype=np.float64)
+            p_live = S_HEAD_180 @ np.array([live_row.p_x, live_row.p_y, live_row.p_z], dtype=np.float64)
             q_live = np.array([live_row.q_w, live_row.q_x, live_row.q_y, live_row.q_z], dtype=np.float64)
             p_offline = np.asarray(item["p"], dtype=np.float64)
-            r_live = quat_wxyz_to_matrix(q_live)
+            r_live = S_HEAD_180 @ quat_wxyz_to_matrix(q_live)
             r_offline = quat_wxyz_to_matrix(np.asarray(item["q_wxyz"], dtype=np.float64))
             position_errors.append(float(np.linalg.norm(p_live - p_offline) * 1000.0))
             rotation_errors.append(math.degrees(rotation_distance(r_live, r_offline)))

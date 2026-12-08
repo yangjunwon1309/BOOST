@@ -133,7 +133,7 @@ def _trial_holdout(trial: dict, fit_doc: dict, objects_cfg: dict, camera_cfg: di
         obj_tag_cfg = spec["T_obj_tag"]
         t_obj_tag = transform_from_quat(np.asarray(obj_tag_cfg["xyz_m"], dtype=np.float64), np.asarray(obj_tag_cfg["quat_wxyz"], dtype=np.float64))
         observations = []
-        for obs in offline_observations(path, {"objects": {name: spec}}):
+        for obs in offline_observations(path, {"objects": {name: spec}}, april_cfg):
             aligned = int(obs["t_img_ns"] - delta_ns)
             placements = kin.at(series, aligned)
             if placements is None:
@@ -374,7 +374,7 @@ def _generate_overlay_worker(task: tuple) -> dict:
     row_ns = pd.to_numeric(poses["t_row_ns"], errors="coerce").to_numpy(dtype=np.int64)
     series = StateSeries.from_table(data)
     kin = G1Dex1Kinematics(Path(__file__).resolve().parents[3], sim_cfg)
-    offline = offline_observations(path, objects_cfg)
+    offline = offline_observations(path, objects_cfg, april_cfg)
     by_frame = {}
     for obs in offline:
         by_frame.setdefault((obs["frame_seq"], obs["t_img_ns"]), []).append(obs)

@@ -16,9 +16,10 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 DATA_ROOT = Path("/media/yjw/Extreme SSD/box_parcel_orange")
 OUTPUT_ROOT = Path("/home/yjw/data/boost/derived/prep_v1")
-OFFLINE_TAG_FILE = "apriltag_head_offline.csv"
+RAW_OFFLINE_TAG_FILE = "apriltag_head_offline.csv"
+OFFLINE_TAG_FILE = "apriltag_head_offline_upright.csv"
 LIVE_TAG_FILE = "apriltag.csv"
-REQUIRED_FILES = ("data.csv", "summary.json", OFFLINE_TAG_FILE, LIVE_TAG_FILE, "images_index.csv", "images")
+REQUIRED_FILES = ("data.csv", "summary.json", RAW_OFFLINE_TAG_FILE, OFFLINE_TAG_FILE, LIVE_TAG_FILE, "images_index.csv", "images")
 MAX_WORKERS = 4
 
 
@@ -134,6 +135,7 @@ def config_paths(objects: dict | None = None) -> list[Path]:
         ROOT / "configs/perception/objects.yaml",
         ROOT / "configs/perception/camera_extrinsics.yaml",
         ROOT / "configs/perception/apriltag.yaml",
+        ROOT / "configs/perception/head_camera_upright.yaml",
         ROOT / "configs/hands/dex1_1.yaml",
         ROOT / "configs/sim/mujoco_dex1.yaml",
         ROOT / "assets/robot/g1_29dof_with_dex1.urdf",
@@ -270,7 +272,7 @@ def current_manifest() -> dict:
         rel, path = trial["rel"], trial["path"]
         if trial["missing"]:
             incomplete.append({"trial": rel, "missing": trial["missing"]})
-        file_names = ("data.csv", "summary.json", OFFLINE_TAG_FILE, LIVE_TAG_FILE, "images_index.csv")
+        file_names = ("data.csv", "summary.json", RAW_OFFLINE_TAG_FILE, OFFLINE_TAG_FILE, LIVE_TAG_FILE, "images_index.csv")
         hashes = {name: hash_file(path / name) for name in file_names if (path / name).is_file()}
         images = path / "images"
         image_count, image_bytes = 0, 0

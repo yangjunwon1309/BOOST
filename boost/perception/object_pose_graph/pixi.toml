@@ -21,3 +21,25 @@ opencv-python-headless = "==4.11.0.86"
 [environments.prep]
 features = ["prep"]
 no-default-feature = true
+
+[feature.emb.dependencies]
+python = "3.11.*"
+
+[feature.emb.pypi-dependencies]
+numpy = "==1.26.4"
+pandas = "*"
+pyyaml = "*"
+opencv-python-headless = "==4.11.0.86"
+scipy = "*"
+scikit-learn = "*"
+transformers = "*"
+accelerate = "*"
+safetensors = "*"
+torch = ">=2.7"
+
+[feature.emb.pypi-options]
+extra-index-urls = ["https://download.pytorch.org/whl/cu128"]
+
+[environments.emb]
+features = ["emb"]
+no-default-feature = true

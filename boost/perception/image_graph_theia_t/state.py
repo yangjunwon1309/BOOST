@@ -112,7 +112,7 @@ def _p2_first_row_check(table: pd.DataFrame, valid: np.ndarray, kin: G1Dex1Kinem
             "rotation_error_deg": re,
             "P2_position_p50_p90_max_mm": p50p90max,
             "P2_rotation_p50_p90_max_deg": r50r90max,
-            "within_P2_p50_to_max": bool(p50p90max[0] <= pe <= p50p90max[2] and r50r90max[0] <= re <= r50r90max[2]),
+            "within_P2_max": bool(pe <= p50p90max[2] and re <= r50r90max[2]),
         }
     return output
 

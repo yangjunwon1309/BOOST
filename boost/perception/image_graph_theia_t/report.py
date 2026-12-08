@@ -97,16 +97,19 @@ def run_report() -> dict:
         per=load_json(done_path)["result"]["first_valid_row_P2_check"]
         for side in ("left","right"):
             val=per.get("by_side",{}).get(side,{"available":False,"reason":per.get("reason","unavailable")})
+            within_max=(bool(val["position_error_mm"]<=val["P2_position_p50_p90_max_mm"][2] and
+                             val["rotation_error_deg"]<=val["P2_rotation_p50_p90_max_deg"][2])
+                        if "position_error_mm" in val and val.get("available",True) else False)
             first_checks.append([rel,per.get("row","—"),side,
                                  _fmt(val.get("position_error_mm")),_fmt(val.get("rotation_error_deg")),
                                  val.get("P2_position_p50_p90_max_mm","—"),val.get("P2_rotation_p50_p90_max_deg","—"),
-                                 val.get("within_P2_p50_to_max",False)])
+                                 within_max])
     lines += ["## I2 행과 프레임 연결", ""]
     lines += _table(["camera","rows with link","missing rows","age ms p50","age ms p90","age ms max"],[
         [c,len(age_by_camera[c]),missing_by_camera[c],*_map_fmt(np.percentile(age_by_camera[c],[50,90,100]) if age_by_camera[c] else [None]*3)] for c in CAMERAS])
     lines += ["",f"data.csv rows: {row_count}; row_valid and all three linked cameras: {all_linked}.",
               "", "### 첫 유효 행 FK와 P2(c)", ""]
-    lines += _table(["trial","row","side","position error mm","rotation error °","P2(c) position p50/p90/max mm","P2(c) rotation p50/p90/max °","within p50–max"],first_checks)
+    lines += _table(["trial","row","side","position error mm","rotation error °","P2(c) position p50/p90/max mm","P2(c) rotation p50/p90/max °","within P2(c) maxima"],first_checks)
     lines += ["", "손 pose: G1Dex1Kinematics.sample_row, measured q29 with waist; pelvis frame. P2 단계 결과 재사용.", ""]
 
     lines += ["## I3 그래프", ""]

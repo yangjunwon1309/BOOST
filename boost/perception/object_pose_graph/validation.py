@@ -481,7 +481,7 @@ def run_p6() -> dict:
         results[rel] = result
     results = {trial["rel"]: results[trial["rel"]] for trial in trials}
     diagnostics = _cad_diagnostics(trials, objects_cfg, sim_cfg)
-    overlays = _generate_overlays(trials, objects_cfg, camera_cfg, april_cfg, sim_cfg)
+    overlays = _generate_overlays(trials, objects_cfg, camera_cfg, april_cfg, sim_cfg, delta_ns)
     summary = {"trial_count": len(trials), "results": results, "cad_diagnostics": diagnostics,
                "overlay_paths": overlays, "worker_count": min(MAX_WORKERS, len(pending)),
                "overlay_worker_count": min(3, len(overlays))}

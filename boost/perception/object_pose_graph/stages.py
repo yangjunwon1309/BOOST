@@ -100,6 +100,7 @@ def offline_observations(
             gate_counts.setdefault(name, {}).setdefault("detections", 0)
             gate_counts[name].setdefault("camera_facing_hypotheses", 0)
             gate_counts[name].setdefault("detections_without_camera_facing_hypothesis", 0)
+            gate_counts[name].setdefault("camera_facing_rejected_times_ns", [])
             gate_counts[name].setdefault("accepted_detections", 0)
     result = []
     for row in table.itertuples(index=False):
@@ -125,18 +126,27 @@ def offline_observations(
             if ok:
                 for rvec, tvec in zip(rvecs, tvecs):
                     rotation, _ = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64))
-                    hypotheses.append(transform(np.asarray(tvec, dtype=np.float64).reshape(3), rotation))
+                    candidate = transform(np.asarray(tvec, dtype=np.float64).reshape(3), rotation)
+                    hypotheses.append(candidate)
             scored = []
             facing_hypotheses = 0
+            ippe_metrics = []
             for candidate in hypotheses:
                 normal = candidate[:3, 2]
                 ray = candidate[:3, 3]
                 ray_norm = float(np.linalg.norm(ray))
-                if ray_norm <= 1e-12 or float(normal @ (ray / ray_norm)) >= 0.0:
-                    continue
-                facing_hypotheses += 1
+                camera_facing = ray_norm > 1e-12 and float(normal @ (ray / ray_norm)) < 0.0
                 projected = project_tag(candidate, float(spec["tag_size_m"]), k, dist)
                 rms = float(np.sqrt(np.mean(np.sum((projected - corners) ** 2, axis=1))))
+                if candidate is not t_cam_tag:
+                    ippe_metrics.append({
+                        "reproj_px": rms,
+                        "depth_m": float(candidate[2, 3]),
+                        "camera_facing": bool(camera_facing),
+                    })
+                if not camera_facing:
+                    continue
+                facing_hypotheses += 1
                 if not any(np.allclose(candidate, prior, atol=1e-9) for _, prior in scored):
                     scored.append((rms, candidate))
             if gate_counts is not None:
@@ -144,6 +154,7 @@ def offline_observations(
             if not scored:
                 if gate_counts is not None:
                     gate_counts[name]["detections_without_camera_facing_hypothesis"] += 1
+                    gate_counts[name]["camera_facing_rejected_times_ns"].append(int(row.capture_monotonic_time_ns))
                 continue
             if gate_counts is not None:
                 gate_counts[name]["accepted_detections"] += 1
@@ -157,6 +168,7 @@ def offline_observations(
                 "t_cam_tag": t_cam_tag,
                 "reproj_px": float(item["reproj_px"]),
                 "detection_pass": str(item.get("detection_pass", "")),
+                "ippe_solutions": ippe_metrics,
                 "tag_size_m": float(spec["tag_size_m"]),
                 "t_obj_tag": transform_from_quat(
                     np.asarray(spec["T_obj_tag"]["xyz_m"], dtype=np.float64),
@@ -599,10 +611,13 @@ def _load_mesh(path: Path) -> trimesh.Trimesh:
 
 
 def _diagnostic_support_z_medians() -> dict[str, float]:
-    path = OUTPUT_ROOT / "report/diagnostic_D.json"
+    path = OUTPUT_ROOT / "report/U4_continue6_pre.json"
     if not path.is_file():
-        raise InputError(f"missing pre-change D4 support-z medians: {path}")
-    values = read_json(path).get("D4", {}).get("support_z_median_by_object", {})
+        path = OUTPUT_ROOT / "report/diagnostic_D.json"
+    if not path.is_file():
+        raise InputError(f"missing U4 D4 support-z baseline: {path}")
+    document = read_json(path)
+    values = document.get("support_z_median_by_object", document.get("D4", {}).get("support_z_median_by_object", {}))
     required = {"box", "parcel_orange"}
     if not required.issubset(values):
         raise InputError(f"D4 support-z medians missing objects: {path}")

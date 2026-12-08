@@ -13,7 +13,7 @@ from scipy.spatial.transform import Rotation
 
 from .common import (
     MAX_WORKERS, OUTPUT_ROOT, InputError, check_data_root, code_commit, discover_trials,
-    load_or_create_manifest, process_map_ordered, read_json, stage_done, trial_output, verify_manifest,
+    load_or_create_manifest, percentiles, process_map_ordered, read_json, stage_done, trial_output, verify_manifest,
     write_json_once, write_stage_done,
 )
 from .geometry import (
@@ -184,6 +184,7 @@ def _fit_object(
     dist: np.ndarray,
     support_z_median: dict[str, float],
     cad_path: str,
+    camera_facing_rejected_times_ns: list[int] | None = None,
 ) -> dict:
     if not observations:
         return {"valid": False, "observations": [], "variables": [], "events": [], "motions": [], "static_ranges": [], "invalid_static_ranges": [], "static_validation": []}
@@ -246,7 +247,12 @@ def _fit_object(
         if segment not in all_static_fits:
             continue
         for run in _motion_runs(selected, all_static_fits[segment], t_obj_tag, k, dist):
-            motion = {"start_ns": min(o["t_aligned_ns"] for o in run), "end_ns": max(o["t_aligned_ns"] for o in run), "observations": run}
+            motion = {
+                "source_segment": segment,
+                "start_ns": min(o["t_aligned_ns"] for o in run),
+                "end_ns": max(o["t_aligned_ns"] for o in run),
+                "observations": run,
+            }
             motions.append(motion)
             for obs in run:
                 obs["mode"] = "motion"
@@ -289,6 +295,19 @@ def _fit_object(
                 depths = []
             depth_min = min(depths) if depths else None
             depth_max = max(depths) if depths else None
+            ippe_stats = {}
+            for solution_index in (0, 1):
+                for field, suffix in (("reproj_px", "reproj_px"), ("depth_m", "depth_m")):
+                    values = [
+                        float(obs["ippe_solutions"][solution_index][field])
+                        for obs in selected if len(obs.get("ippe_solutions", [])) > solution_index
+                    ]
+                    ippe_stats[f"ippe_h{solution_index + 1}_{suffix}_p50_p90_max"] = percentiles(values)
+            camera_facing_rejected = sum(
+                int(a) <= int(time_ns) < int(b)
+                for time_ns in (camera_facing_rejected_times_ns or [])
+            )
+            source_motions = [motion for motion in motions if motion["source_segment"] == source_segment]
             reasons = []
             if len(inliers) < 3:
                 reasons.append("inlier_observations_lt_3")
@@ -301,7 +320,11 @@ def _fit_object(
                 "source_segment": int(source_segment), "start_ns": int(a), "end_ns": int(b),
                 "observations": len(selected), "inliers": len(inliers), "support_z_m": support_z,
                 "support_z_median_m": object_support_median, "depth_min_m": depth_min,
-                "depth_max_m": depth_max, "valid": valid_static, "reasons": reasons,
+                "depth_max_m": depth_max, "depth_p50_p90_max_m": percentiles(depths),
+                "camera_facing_rejected_detections": int(camera_facing_rejected),
+                "source_segment_motion_count": len(source_motions),
+                "source_segment_motion_observation_count": sum(len(motion["observations"]) for motion in source_motions),
+                **ippe_stats, "valid": valid_static, "reasons": reasons,
             }
             static_validation.append(record)
             if not valid_static:
@@ -589,6 +612,7 @@ def _serialize_model(model: dict) -> dict:
         "variables": variables,
         "events": [{key: value for key, value in event.items() if key != "observations"} for event in model["events"]],
         "motions": [{
+            "source_segment": m.get("source_segment"),
             "start_ns": m["start_ns"], "end_ns": m["end_ns"], "observation_count": len(m["observations"]),
             "outlier_count": sum(o.get("motion_fit", {}).get("outliers", 0) for o in m["observations"]),
             "inlier_count": sum(o.get("motion_fit", {}).get("inliers", 0) for o in m["observations"]),
@@ -638,6 +662,8 @@ def _trial_p5(
     for name, spec in objects_cfg["objects"].items():
         object_obs = [o for o in prepared if o["object"] == name]
         object_gate_counts = observation_gate_counts.setdefault(name, {})
+        rejected_times = object_gate_counts.pop("camera_facing_rejected_times_ns", [])
+        object_gate_counts["camera_facing_rejected_detections"] = len(rejected_times)
         object_gate_counts["fk_available_observations"] = len(object_obs)
         object_gate_counts["fk_unavailable_observations"] = (
             object_gate_counts.get("accepted_detections", 0) - len(object_obs)
@@ -646,6 +672,7 @@ def _trial_p5(
         object_models[name] = _fit_object(
             name, object_obs, events, row_ns, series, kin, object_to_tag, k, dist,
             support_z_median, spec["cad_path"],
+            [int(value) - int(delta_ns) for value in rejected_times],
         )
         static_validation = object_models[name].get("static_validation", [])
         object_gate_counts.update({
@@ -660,6 +687,9 @@ def _trial_p5(
             ),
             "motion_segments": len(object_models[name].get("motions", [])),
             "motion_observations": sum(len(item["observations"]) for item in object_models[name].get("motions", [])),
+            "static_segments_with_camera_facing_rejections": sum(
+                int(item["camera_facing_rejected_detections"]) > 0 for item in static_validation
+            ),
         })
 
     rows = []

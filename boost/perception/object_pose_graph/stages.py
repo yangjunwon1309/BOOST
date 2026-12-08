@@ -297,10 +297,15 @@ def run_p1() -> dict:
         if value.get("excluded"):
             continue
         total += np.asarray(value["costs"], dtype=np.float64)
-    best = int(np.argmin(total))
+    eligible_total = sum(
+        sum(int(count) for count in value.get("eligible_observation_counts", []))
+        for value in costs_by_trial.values() if not value.get("excluded")
+    )
+    best = int(np.argmin(total)) if eligible_total else None
     result = {
-        "delta_ms": int(offsets[best]),
-        "delta_ns": int(offsets[best] * 1e6),
+        "delta_ms": int(offsets[best]) if best is not None else None,
+        "delta_ns": int(offsets[best] * 1e6) if best is not None else None,
+        "eligible_observation_count": int(eligible_total),
         "offsets_ms": offsets,
         "costs": total.tolist(),
         "trial_costs": costs_by_trial,

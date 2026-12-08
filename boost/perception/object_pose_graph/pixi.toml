@@ -1,0 +1,23 @@
+[workspace]
+name = "boost-object-pose-graph"
+version = "0.1.0"
+description = "BOOST object-pose preprocessing and graph construction"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[feature.prep.dependencies]
+python = "==3.12.3"
+numpy = "==1.26.4"
+scipy = "*"
+pandas = "*"
+pyyaml = "*"
+trimesh = "*"
+imageio-ffmpeg = "*"
+
+[feature.prep.pypi-dependencies]
+pin = "*"
+opencv-python-headless = "==4.11.0.86"
+
+[environments.prep]
+features = ["prep"]
+no-default-feature = true

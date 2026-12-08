@@ -1,0 +1,265 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[3]
+DATA_ROOT = Path("/media/yjw/Extreme SSD/box_parcel_orange")
+OUTPUT_ROOT = Path("/home/yjw/data/boost/derived/prep_v1")
+OFFLINE_TAG_FILE = "apriltag_head_offline.csv"
+LIVE_TAG_FILE = "apriltag.csv"
+REQUIRED_FILES = ("data.csv", "summary.json", OFFLINE_TAG_FILE, LIVE_TAG_FILE, "images_index.csv", "images")
+
+
+class InputError(RuntimeError):
+    pass
+
+
+def check_data_root() -> None:
+    try:
+        result = subprocess.run(
+            ["findmnt", "-T", str(DATA_ROOT), "-n", "-o", "TARGET"],
+            check=True, capture_output=True, text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise InputError(f"DATA_ROOT mount unavailable: {exc}") from exc
+    if result.stdout.strip() != "/media/yjw/Extreme SSD" or not DATA_ROOT.is_dir() or not os.access(DATA_ROOT, os.R_OK):
+        raise InputError(f"DATA_ROOT is not mounted/readable: {DATA_ROOT}")
+    try:
+        with os.scandir(DATA_ROOT) as entries:
+            next(entries, None)
+    except OSError as exc:
+        raise InputError(f"DATA_ROOT read failed: {exc}") from exc
+
+
+def hash_file(path: Path) -> str:
+    check_data_root() if path.is_relative_to(DATA_ROOT) else None
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        raise InputError(f"file read failed: {path}: {exc}") from exc
+    return digest.hexdigest()
+
+
+def json_bytes(value: object) -> bytes:
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
+def write_json_once(path: Path, value: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("xb") as stream:
+            stream.write(json_bytes(value))
+    except FileExistsError as exc:
+        raise InputError(f"refusing to overwrite existing output: {path}") from exc
+    except OSError as exc:
+        raise InputError(f"local output write failed: {path}: {exc}") from exc
+
+
+def read_json(path: Path) -> dict:
+    with path.open(encoding="utf-8") as stream:
+        return json.load(stream)
+
+
+def load_yaml(path: Path) -> dict:
+    with path.open(encoding="utf-8") as stream:
+        value = yaml.safe_load(stream)
+    if not isinstance(value, dict):
+        raise InputError(f"expected mapping in {path}")
+    return value
+
+
+def discover_trials() -> list[dict]:
+    check_data_root()
+    trials = []
+    try:
+        for summary_path in DATA_ROOT.rglob("summary.json"):
+            check_data_root()
+            summary = read_json(summary_path)
+            if summary.get("schema_version") != 4:
+                continue
+            rel = summary_path.parent.relative_to(DATA_ROOT).as_posix()
+            missing = [name for name in REQUIRED_FILES if not (summary_path.parent / name).exists()]
+            trials.append({"rel": rel, "path": summary_path.parent, "summary": summary, "missing": missing})
+    except OSError as exc:
+        raise InputError(f"trial discovery failed while reading SSD: {exc}") from exc
+    return sorted(trials, key=lambda item: item["rel"])
+
+
+def config_paths(objects: dict | None = None) -> list[Path]:
+    base = [
+        ROOT / "configs/perception/objects.yaml",
+        ROOT / "configs/perception/camera_extrinsics.yaml",
+        ROOT / "configs/perception/apriltag.yaml",
+        ROOT / "configs/hands/dex1_1.yaml",
+        ROOT / "configs/sim/mujoco_dex1.yaml",
+        ROOT / "assets/robot/g1_29dof_with_dex1.urdf",
+    ]
+    if objects:
+        for spec in objects.get("objects", {}).values():
+            path = Path(spec["cad_path"])
+            base.append(path if path.is_absolute() else ROOT / path)
+    return base
+
+
+def configuration_hash() -> str:
+    digest = hashlib.sha256()
+    for path in sorted(config_paths(), key=lambda value: str(value)):
+        digest.update(str(path).encode())
+        digest.update(bytes.fromhex(hash_file(path)))
+    return digest.hexdigest()
+
+
+def code_commit() -> str:
+    result = subprocess.run(
+        [
+            "git", "-C", str(ROOT), "log", "-1", "--format=%H", "--",
+            "boost/perception/object_pose_graph", "scripts/boost_prep_monitor.py",
+            "scripts/boost_object_pose_graph.py", "scripts/run_boost_object_pose_graph.sh",
+            "tests/test_object_pose_graph.py",
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    return result.stdout.strip()
+
+
+def trial_output(rel: str) -> Path:
+    return OUTPUT_ROOT / Path(rel)
+
+
+def input_entry(manifest: dict, rel: str) -> dict:
+    try:
+        return manifest["trials"][rel]
+    except KeyError as exc:
+        raise InputError(f"trial is absent from inputs_manifest.json: {rel}") from exc
+
+
+def stage_signature(manifest: dict, rel: str) -> dict:
+    entry = input_entry(manifest, rel)
+    return {
+        "trial": rel,
+        "input_hashes": entry["sha256"],
+        "configuration_sha256": manifest["configuration_sha256"],
+        "code_commit": code_commit(),
+    }
+
+
+def stage_done(stage: str, rel: str, manifest: dict) -> dict | None:
+    path = trial_output(rel) / f"{stage}.done.json"
+    if not path.exists():
+        return None
+    done = read_json(path)
+    expected = stage_signature(manifest, rel)
+    if done.get("signature") != expected:
+        raise InputError(f"resume signature differs for {path}; use prep_v2 per §12")
+    return done
+
+
+def write_stage_done(stage: str, rel: str, manifest: dict, result: dict) -> None:
+    write_json_once(
+        trial_output(rel) / f"{stage}.done.json",
+        {"stage": stage, "signature": stage_signature(manifest, rel), "result": result},
+    )
+
+
+def fail_trial(stage: str, rel: str, exc: BaseException) -> None:
+    path = trial_output(rel) / f"{stage}.failed.json"
+    if not path.exists():
+        write_json_once(path, {"stage": stage, "trial": rel, "error": type(exc).__name__, "message": str(exc)})
+
+
+def percentiles(values, qs=(50, 90, 100)) -> list[float | None]:
+    arr = np.asarray(list(values), dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    if not len(arr):
+        return [None for _ in qs]
+    return [float(x) for x in np.percentile(arr, qs)]
+
+
+def current_manifest() -> dict:
+    check_data_root()
+    objects = load_yaml(ROOT / "configs/perception/objects.yaml")
+    apriltag = load_yaml(ROOT / "configs/perception/apriltag.yaml")
+    tag_sizes = {str(key): float(value["size_m"]) for key, value in apriltag["tags"].items()}
+    expected_objects = {int(spec["tag_id"]): name for name, spec in objects["objects"].items()}
+    trials = discover_trials()
+    if not trials:
+        raise InputError("no schema_version 4 trials were found")
+    manifest_trials: dict[str, dict] = {}
+    incomplete = []
+    for trial in trials:
+        check_data_root()
+        rel, path = trial["rel"], trial["path"]
+        if trial["missing"]:
+            incomplete.append({"trial": rel, "missing": trial["missing"]})
+        file_names = ("data.csv", "summary.json", OFFLINE_TAG_FILE, LIVE_TAG_FILE, "images_index.csv")
+        hashes = {name: hash_file(path / name) for name in file_names if (path / name).is_file()}
+        images = path / "images"
+        image_count, image_bytes = 0, 0
+        if images.is_dir():
+            try:
+                for item in images.rglob("*"):
+                    if item.is_file():
+                        stat = item.stat()
+                        image_count += 1
+                        image_bytes += stat.st_size
+            except OSError as exc:
+                raise InputError(f"image metadata read failed for {rel}: {exc}") from exc
+        manifest_trials[rel] = {
+            "sha256": hashes,
+            "image_count": image_count,
+            "image_bytes": image_bytes,
+            "missing": trial["missing"],
+        }
+    files_missing = [entry for entry in manifest_trials.items() if entry[1]["missing"]]
+    cad_hashes = {}
+    for path in config_paths(objects):
+        if not path.is_file():
+            raise InputError(f"configured input file is absent: {path}")
+        cad_hashes[str(path)] = hash_file(path)
+    config_digest = hashlib.sha256()
+    for path, digest in sorted(cad_hashes.items()):
+        config_digest.update(path.encode())
+        config_digest.update(bytes.fromhex(digest))
+    top_level = sorted(item.name for item in DATA_ROOT.iterdir())
+    return {
+        "data_root": str(DATA_ROOT),
+        "schema_version": 4,
+        "expected_trial_count": 101,
+        "trial_count": len(trials),
+        "top_level_items": top_level,
+        "incomplete_trials": incomplete,
+        "tag_source": OFFLINE_TAG_FILE,
+        "trials": manifest_trials,
+        "configuration_files_sha256": cad_hashes,
+        "configuration_sha256": config_digest.hexdigest(),
+    }
+
+
+def load_or_create_manifest() -> dict:
+    path = OUTPUT_ROOT / "inputs_manifest.json"
+    latest = current_manifest()
+    if path.exists():
+        saved = read_json(path)
+        if saved != latest:
+            raise InputError("inputs_manifest.json does not match current external inputs/config; use prep_v2 per §12")
+        return saved
+    write_json_once(path, latest)
+    return latest
+
+
+def verify_manifest(manifest: dict) -> None:
+    current = current_manifest()
+    if current != manifest:
+        raise InputError("external SSD inputs changed since inputs_manifest.json; use prep_v2 per §12")

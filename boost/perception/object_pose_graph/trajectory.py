@@ -7,6 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pandas as pd
+import trimesh
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
@@ -22,7 +23,12 @@ from .geometry import (
 from .grasp import row_times, segment_grasps
 from .kinematics import G1Dex1Kinematics, StateSeries
 from .preprocess import _csv
-from .stages import camera_parameters, configs, offline_observations, project_tag, tag_corners
+from .stages import (
+    _diagnostic_support_z_medians, camera_parameters, configs,
+    offline_observations, project_tag, tag_corners,
+)
+
+_CAD_VERTICES: dict[str, np.ndarray] = {}
 
 
 def _vec3(value) -> np.ndarray:
@@ -130,18 +136,40 @@ def _is_motion(obs: dict, static_pose: np.ndarray) -> bool:
     return position > 0.008 or rotation > 4.0
 
 
-def _motion_runs(observations: list[dict], static_pose: np.ndarray) -> list[list[dict]]:
-    out, current = [], []
-    for obs in observations:
-        if _is_motion(obs, static_pose):
-            current.append(obs)
-        else:
-            if len(current) >= 5:
-                out.append(current)
-            current = []
-    if len(current) >= 5:
-        out.append(current)
-    return out
+def _cad_vertices(cad_path: str) -> np.ndarray:
+    path = Path(cad_path)
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parents[3] / path
+    key = str(path)
+    if key not in _CAD_VERTICES:
+        check_data_root()
+        mesh = trimesh.load(path, force="mesh", process=False)
+        _CAD_VERTICES[key] = np.asarray(mesh.vertices, dtype=np.float64)
+    return _CAD_VERTICES[key]
+
+
+def _static_reprojection_rms(obs: dict, pose: np.ndarray, object_to_tag: np.ndarray, k: np.ndarray, dist: np.ndarray) -> float:
+    predicted = project_tag(
+        inverse(obs["t_f_cam"]) @ pose @ object_to_tag,
+        obs["tag_size_m"], k, dist,
+    )
+    return float(np.sqrt(np.mean(np.sum((predicted - obs["corners_px"]) ** 2, axis=1))))
+
+
+def _motion_runs(
+    observations: list[dict], static_pose: np.ndarray, object_to_tag: np.ndarray, k: np.ndarray, dist: np.ndarray,
+) -> list[list[dict]]:
+    errors = [_static_reprojection_rms(obs, static_pose, object_to_tag, k, dist) for obs in observations]
+    runs, begin = [], None
+    for index, error in enumerate(errors):
+        if error > 4.0 and begin is None:
+            begin = index
+        if begin is not None and (error <= 4.0 or index == len(errors) - 1):
+            end = index if error > 4.0 else index - 1
+            if end - begin + 1 >= 5:
+                runs.append(observations[begin:end + 1])
+            begin = None
+    return runs
 
 
 def _fit_object(
@@ -154,9 +182,11 @@ def _fit_object(
     t_obj_tag: np.ndarray,
     k: np.ndarray,
     dist: np.ndarray,
+    support_z_median: dict[str, float],
+    cad_path: str,
 ) -> dict:
     if not observations:
-        return {"valid": False, "observations": [], "variables": [], "events": [], "motions": [], "static_ranges": []}
+        return {"valid": False, "observations": [], "variables": [], "events": [], "motions": [], "static_ranges": [], "invalid_static_ranges": [], "static_validation": []}
 
     # Split a trial/object timeline into static intervals around associated grasps.
     associated = sorted((e for e in events if e.get("held_object") == object_name), key=lambda e: e["t_c_ns"])
@@ -215,7 +245,7 @@ def _fit_object(
         )
         if segment not in all_static_fits:
             continue
-        for run in _motion_runs(selected, all_static_fits[segment]):
+        for run in _motion_runs(selected, all_static_fits[segment], t_obj_tag, k, dist):
             motion = {"start_ns": min(o["t_aligned_ns"] for o in run), "end_ns": max(o["t_aligned_ns"] for o in run), "observations": run}
             motions.append(motion)
             for obs in run:
@@ -225,6 +255,10 @@ def _fit_object(
     # Re-split static intervals on either side of detected motion spans.
     variables: list[dict] = []
     static_lookup = []
+    invalid_static_ranges = []
+    static_validation = []
+    vertices = _cad_vertices(cad_path)
+    object_support_median = float(support_z_median[object_name])
     for lo, hi, source_segment in static_ranges:
         intervals = [(lo, hi)]
         for motion in motions:
@@ -237,8 +271,51 @@ def _fit_object(
                         next_intervals.append((motion["end_ns"] + 1, b))
                 intervals = next_intervals
         for a, b in intervals:
+            selected = sorted(
+                [o for o in observations if o.get("mode") == "static" and a <= int(o["t_aligned_ns"]) < b],
+                key=lambda item: int(item["t_aligned_ns"]),
+            )
+            if selected:
+                initial = robust_transform_mean([o["t_f_obj_ippe"] for o in selected])
+                candidate, _, fit_info = _fit_pose(initial, selected, t_obj_tag, k, dist)
+                inliers = [o for o in selected if _static_reprojection_rms(o, candidate, t_obj_tag, k, dist) <= 4.0]
+                support_z = float(np.min((candidate[:3, :3] @ vertices.T + candidate[:3, 3:4])[2]))
+                depths = [float(o["t_cam_tag"][2, 3]) for o in inliers]
+            else:
+                candidate = np.eye(4)
+                fit_info = {"observations": 0, "inliers": 0}
+                inliers = []
+                support_z = None
+                depths = []
+            depth_min = min(depths) if depths else None
+            depth_max = max(depths) if depths else None
+            reasons = []
+            if len(inliers) < 3:
+                reasons.append("inlier_observations_lt_3")
+            if support_z is None or abs(support_z - object_support_median) > 0.10:
+                reasons.append("support_z_outside_global_median_0.10m")
+            if not depths or any(depth < 0.2 or depth > 1.5 for depth in depths):
+                reasons.append("depth_outside_0.2_1.5m")
+            valid_static = not reasons
+            record = {
+                "source_segment": int(source_segment), "start_ns": int(a), "end_ns": int(b),
+                "observations": len(selected), "inliers": len(inliers), "support_z_m": support_z,
+                "support_z_median_m": object_support_median, "depth_min_m": depth_min,
+                "depth_max_m": depth_max, "valid": valid_static, "reasons": reasons,
+            }
+            static_validation.append(record)
+            if not valid_static:
+                invalid_static_ranges.append({
+                    "source_segment": int(source_segment), "start_ns": int(a), "end_ns": int(b),
+                    "reasons": reasons,
+                })
+                continue
             idx = len(variables)
-            variables.append({"kind": "static", "id": idx, "start_ns": int(a), "end_ns": int(b), "source_segment": source_segment})
+            variables.append({
+                "kind": "static", "id": idx, "start_ns": int(a), "end_ns": int(b),
+                "source_segment": source_segment, "initial": candidate,
+                "support_z_m": support_z, "static_validation": record,
+            })
             static_lookup.append((a, b, idx))
     held_variables = {}
     for event in event_windows:
@@ -273,7 +350,8 @@ def _fit_object(
     for variable in variables:
         items = [o for o in observations if o.get("variable_id") == variable["id"] and "initial_variable_pose" in o]
         if items:
-            variable["initial"] = robust_transform_mean([o["initial_variable_pose"] for o in items])
+            if not (variable["kind"] == "static" and "static_validation" in variable):
+                variable["initial"] = robust_transform_mean([o["initial_variable_pose"] for o in items])
         else:
             nearest = min(observations, key=lambda o: abs(o["t_aligned_ns"] - variable["start_ns"]))
             placements = kin.at(series, int(nearest["t_aligned_ns"]))
@@ -387,6 +465,8 @@ def _fit_object(
         "events": event_windows,
         "motions": motions,
         "static_ranges": static_ranges,
+        "invalid_static_ranges": invalid_static_ranges,
+        "static_validation": static_validation,
     }
 
 
@@ -459,6 +539,35 @@ def _model_at(model: dict, time_ns: int, side: str, kin: G1Dex1Kinematics, serie
                 covariance = (1 - u) * left["motion_covariance"] + u * right["motion_covariance"]
                 gap = min(time_ns - int(stamps[index - 1]), int(stamps[index]) - time_ns) * 1e-9
             return {"pose": pose, "source": "motion", "segment_id": f"motion_{motion['observations'][0]['motion_id']}", "covariance": covariance, "gap_s": gap}
+    for invalid in model.get("invalid_static_ranges", []):
+        if int(invalid["start_ns"]) <= time_ns < int(invalid["end_ns"]):
+            before = [
+                v for v in model["variables"]
+                if v["kind"] == "static" and int(v["end_ns"]) <= int(invalid["start_ns"])
+            ]
+            after = [
+                v for v in model["variables"]
+                if v["kind"] == "static" and int(v["start_ns"]) >= int(invalid["end_ns"])
+            ]
+            if before and after:
+                left = max(before, key=lambda value: int(value["end_ns"]))
+                right = min(after, key=lambda value: int(value["start_ns"]))
+                from .geometry import interpolate_transform
+                u = (time_ns - int(invalid["start_ns"])) / max(
+                    1, int(invalid["end_ns"]) - int(invalid["start_ns"]),
+                )
+                pose = interpolate_transform(left["pose"], right["pose"], u)
+                covariance = (1.0 - u) * left["covariance"] + u * right["covariance"]
+                gap = min(
+                    (abs(time_ns - int(o["t_aligned_ns"])) for o in model["observations"]),
+                    default=0,
+                ) * 1e-9
+                return {
+                    "pose": pose, "source": "transient",
+                    "segment_id": int(invalid["source_segment"]),
+                    "covariance": covariance, "gap_s": gap,
+                }
+            return None
     statics = [v for v in model["variables"] if v["kind"] == "static" and v["start_ns"] <= time_ns < v["end_ns"]]
     if statics:
         variable = statics[0]
@@ -483,13 +592,18 @@ def _serialize_model(model: dict) -> dict:
             "inlier_count": sum(o.get("motion_fit", {}).get("inliers", 0) for o in m["observations"]),
         } for m in model["motions"]],
         "static_ranges": model["static_ranges"],
+        "invalid_static_ranges": model.get("invalid_static_ranges", []),
+        "static_validation": model.get("static_validation", []),
         "observation_count": len(model["observations"]),
         "outlier_count": sum(v.get("fit", {}).get("outliers", 0) for v in model["variables"]),
         "inlier_count": sum(v.get("fit", {}).get("inliers", 0) for v in model["variables"]),
     }
 
 
-def _trial_p5(trial: dict, objects_cfg: dict, camera_cfg: dict, april_cfg: dict, sim_cfg: dict, delta_ns: int) -> dict:
+def _trial_p5(
+    trial: dict, objects_cfg: dict, camera_cfg: dict, april_cfg: dict,
+    sim_cfg: dict, delta_ns: int, support_z_median: dict[str, float],
+) -> dict:
     check_data_root()
     path, rel = trial["path"], trial["rel"]
     table = _csv(path / "data.csv")
@@ -521,7 +635,10 @@ def _trial_p5(trial: dict, objects_cfg: dict, camera_cfg: dict, april_cfg: dict,
     for name, spec in objects_cfg["objects"].items():
         object_obs = [o for o in prepared if o["object"] == name]
         object_to_tag = transform_from_quat(_vec3(spec["T_obj_tag"]["xyz_m"]), np.asarray(spec["T_obj_tag"]["quat_wxyz"], dtype=np.float64))
-        object_models[name] = _fit_object(name, object_obs, events, row_ns, series, kin, object_to_tag, k, dist)
+        object_models[name] = _fit_object(
+            name, object_obs, events, row_ns, series, kin, object_to_tag, k, dist,
+            support_z_median, spec["cad_path"],
+        )
 
     rows = []
     valid_rows = _row_valid(table)
@@ -608,6 +725,7 @@ def run_p5() -> dict:
     verify_manifest(manifest)
     objects_cfg, camera_cfg, april_cfg, sim_cfg = configs()
     delta = read_json(OUTPUT_ROOT / "delta.json")["result"]
+    support_z_median = _diagnostic_support_z_medians()
     trials = discover_trials()
     results = {}
     pending = []
@@ -617,7 +735,10 @@ def run_p5() -> dict:
         if stage_done("P5", rel, manifest):
             results[rel] = read_json(trial_output(rel) / "P5.done.json")["result"]
             continue
-        pending.append((trial, manifest, objects_cfg, camera_cfg, april_cfg, sim_cfg, int(delta["delta_ns"])))
+        pending.append((
+            trial, manifest, objects_cfg, camera_cfg, april_cfg, sim_cfg,
+            int(delta["delta_ns"]), support_z_median,
+        ))
     for rel, result in process_map_ordered(_p5_trial_worker, pending):
         results[rel] = result
     results = {trial["rel"]: results[trial["rel"]] for trial in trials}
@@ -626,12 +747,14 @@ def run_p5() -> dict:
 
 
 def _p5_trial_worker(task: tuple) -> tuple[str, dict]:
-    trial, manifest, objects_cfg, camera_cfg, april_cfg, sim_cfg, delta_ns = task
+    trial, manifest, objects_cfg, camera_cfg, april_cfg, sim_cfg, delta_ns, support_z_median = task
     check_data_root()
     rel = trial["rel"]
     if trial["missing"]:
         result = {"trial": rel, "excluded": True, "missing": trial["missing"]}
     else:
-        result = _trial_p5(trial, objects_cfg, camera_cfg, april_cfg, sim_cfg, delta_ns)
+        result = _trial_p5(
+            trial, objects_cfg, camera_cfg, april_cfg, sim_cfg, delta_ns, support_z_median,
+        )
     write_stage_done("P5", rel, manifest, result)
     return rel, result

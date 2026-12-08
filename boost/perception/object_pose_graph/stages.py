@@ -107,10 +107,17 @@ def offline_observations(path: Path, objects_cfg: dict) -> list[dict]:
                     hypotheses.append(transform(np.asarray(tvec, dtype=np.float64).reshape(3), rotation))
             scored = []
             for candidate in hypotheses:
+                normal = candidate[:3, 2]
+                ray = candidate[:3, 3]
+                ray_norm = float(np.linalg.norm(ray))
+                if ray_norm <= 1e-12 or float(normal @ (ray / ray_norm)) >= 0.0:
+                    continue
                 projected = project_tag(candidate, float(spec["tag_size_m"]), k, dist)
                 rms = float(np.sqrt(np.mean(np.sum((projected - corners) ** 2, axis=1))))
                 if not any(np.allclose(candidate, prior, atol=1e-9) for _, prior in scored):
                     scored.append((rms, candidate))
+            if not scored:
+                continue
             t_cam_tag = min(scored, key=lambda pair: pair[0])[1]
             result.append({
                 "object": name,
@@ -199,8 +206,12 @@ def _delta_trial_costs(trial: dict, objects_cfg: dict, camera_cfg: dict, april_c
     table = _csv(path / "data.csv")
     row_ns = row_times(table).astype(np.int64)
     series = StateSeries.from_table(table)
-    grasps = segment_grasps(table)
-    events = [(side, event) for side in ("left", "right") for event in grasps[side]["events"] if event.get("t_e_ns") is not None]
+    p4 = read_json(trial_output(rel) / "grasp_segments.json")
+    events = [
+        (event["arm"], event)
+        for event in p4.get("grasp_segments", [])
+        if event.get("held_object") and event.get("t_e_ns") is not None
+    ]
     observations = offline_observations(path, objects_cfg)
     speed = _row_hand_speed(table, G1Dex1Kinematics(ROOT, sim_cfg))
     kin = G1Dex1Kinematics(ROOT, sim_cfg)
@@ -225,7 +236,7 @@ def _delta_trial_costs(trial: dict, objects_cfg: dict, camera_cfg: dict, april_c
             if len(selected) < 2:
                 continue
             best_cost = None
-            for object_name in sorted(by_object):
+            for object_name in (event["held_object"],):
                 object_obs = [obs for obs in selected if obs["object"] == object_name]
                 if len(object_obs) < 2:
                     continue
@@ -553,7 +564,21 @@ def _load_mesh(path: Path) -> trimesh.Trimesh:
     return mesh if isinstance(mesh, trimesh.Trimesh) else mesh.dump(concatenate=True)
 
 
-def _grasp_associations(trial: dict, events: dict, delta_ns: int, objects_cfg: dict, camera_cfg: dict, april_cfg: dict, sim_cfg: dict) -> list[dict]:
+def _diagnostic_support_z_medians() -> dict[str, float]:
+    path = OUTPUT_ROOT / "report/diagnostic_D.json"
+    if not path.is_file():
+        raise InputError(f"missing pre-change D4 support-z medians: {path}")
+    values = read_json(path).get("D4", {}).get("support_z_median_by_object", {})
+    required = {"box", "parcel_orange"}
+    if not required.issubset(values):
+        raise InputError(f"D4 support-z medians missing objects: {path}")
+    return {name: float(values[name]) for name in required}
+
+
+def _grasp_associations(
+    trial: dict, events: dict, delta_ns: int, objects_cfg: dict, camera_cfg: dict,
+    april_cfg: dict, sim_cfg: dict, support_z_median: dict[str, float],
+) -> list[dict]:
     path = trial["path"]
     table = _csv(path / "data.csv")
     row_ns = row_times(table)
@@ -590,12 +615,15 @@ def _grasp_associations(trial: dict, events: dict, delta_ns: int, objects_cfg: d
                     )
                     static_by_object = {}
                     for name in objects_cfg["objects"]:
-                        selected = [obs for obs in static_observations if obs["object"] == name]
+                        selected = sorted(
+                            [obs for obs in static_observations if obs["object"] == name],
+                            key=lambda item: int(item["t_img_ns"]),
+                        )
                         if not selected:
                             continue
                         fits = []
                         for obs in selected:
-                            t_state = obs["t_img_ns"] - delta_ns
+                            t_state = obs["t_img_ns"]
                             placements = kin.at(series, t_state)
                             if placements is None:
                                 continue
@@ -604,16 +632,61 @@ def _grasp_associations(trial: dict, events: dict, delta_ns: int, objects_cfg: d
                             fits.append({**obs, "t_f_cam": t_f_cam, "initial": t_f_obj})
                         if not fits:
                             continue
-                        initial = robust_transform_mean([item["initial"] for item in fits])
-                        def residual(xi):
-                            pose = perturb_right(initial, xi)
-                            values = []
-                            for item in fits:
+
+                        def fit_static(items):
+                            initial = robust_transform_mean([item["initial"] for item in items])
+                            def residual(xi):
+                                pose = perturb_right(initial, xi)
+                                values = []
+                                for item in items:
+                                    t_cam_obj = inverse(item["t_f_cam"]) @ pose @ item["t_obj_tag"]
+                                    values.extend((project_tag(t_cam_obj, item["tag_size_m"], k, dist) - item["corners_px"]).reshape(-1))
+                                return np.asarray(values, dtype=np.float64)
+                            fit = least_squares(residual, np.zeros(6), method="trf", loss="cauchy", f_scale=1.5, x_scale="jac")
+                            pose = perturb_right(initial, fit.x)
+                            errors = []
+                            for item in items:
                                 t_cam_obj = inverse(item["t_f_cam"]) @ pose @ item["t_obj_tag"]
-                                values.extend((project_tag(t_cam_obj, item["tag_size_m"], k, dist) - item["corners_px"]).reshape(-1))
-                            return np.asarray(values, dtype=np.float64)
-                        fit = least_squares(residual, np.zeros(6), method="trf", loss="cauchy", f_scale=1.5, x_scale="jac")
-                        static_by_object[name] = perturb_right(initial, fit.x)
+                                projected = project_tag(t_cam_obj, item["tag_size_m"], k, dist)
+                                errors.append(float(np.sqrt(np.mean(np.sum((projected - item["corners_px"]) ** 2, axis=1)))))
+                            return pose, np.asarray(errors, dtype=np.float64)
+
+                        _, static_errors = fit_static(fits)
+                        moving = np.zeros(len(fits), dtype=bool)
+                        begin = None
+                        for index, error in enumerate(static_errors):
+                            if error > 4.0 and begin is None:
+                                begin = index
+                            if begin is not None and (error <= 4.0 or index == len(static_errors) - 1):
+                                end = index if error > 4.0 else index - 1
+                                if end - begin + 1 >= 5:
+                                    moving[begin:end + 1] = True
+                                begin = None
+                        static_indices = np.flatnonzero(~moving)
+                        if not len(static_indices):
+                            continue
+                        boundaries = np.flatnonzero(np.diff(static_indices) > 1) + 1
+                        static_runs = [run for run in np.split(static_indices, boundaries) if len(run)]
+                        mesh = meshes[name]
+                        vertices = np.asarray(mesh.vertices, dtype=np.float64)
+                        for static_run in reversed(static_runs):
+                            run_fits = [fits[int(index)] for index in static_run]
+                            static_pose, errors = fit_static(run_fits)
+                            inliers = [item for item, error in zip(run_fits, errors) if error <= 4.0]
+                            if len(inliers) < 3:
+                                continue
+                            static_pose, errors = fit_static(inliers)
+                            inliers = [item for item, error in zip(inliers, errors) if error <= 4.0]
+                            if len(inliers) < 3:
+                                continue
+                            support_z = float(np.min((static_pose[:3, :3] @ vertices.T + static_pose[:3, 3:4])[2]))
+                            depths = [float(item["t_cam_tag"][2, 3]) for item in inliers]
+                            if abs(support_z - support_z_median[name]) > 0.10:
+                                continue
+                            if not depths or any(depth < 0.2 or depth > 1.5 for depth in depths):
+                                continue
+                            static_by_object[name] = static_pose
+                            break
                     for name, t_f_obj in static_by_object.items():
                         mesh = meshes[name]
                         center_obj = (inverse(t_f_obj) @ np.r_[center, 1.0])[:3]
@@ -621,7 +694,7 @@ def _grasp_associations(trial: dict, events: dict, delta_ns: int, objects_cfg: d
                         distance = float(distances[0])
                         if nearest_distance is None or distance < nearest_distance:
                             nearest_distance, associated = distance, name
-            if nearest_distance is None or nearest_distance > 0.03:
+            if nearest_distance is None or nearest_distance > 0.05:
                 associated = None
             result.append({
                 "arm": side,
@@ -641,8 +714,8 @@ def run_p4() -> dict:
     manifest = load_or_create_manifest()
     verify_manifest(manifest)
     objects_cfg, camera_cfg, april_cfg, sim_cfg = configs()
-    delta_doc = read_json(OUTPUT_ROOT / "delta.json")
-    delta_ns = int(delta_doc["result"]["delta_ns"])
+    delta_ns = 0
+    support_z_median = _diagnostic_support_z_medians()
     trials = discover_trials()
     results = {}
     pending = []
@@ -652,7 +725,7 @@ def run_p4() -> dict:
         if stage_done("P4", rel, manifest):
             results[rel] = read_json(trial_output(rel) / "P4.done.json")["result"]
             continue
-        pending.append((trial, manifest, delta_ns, objects_cfg, camera_cfg, april_cfg, sim_cfg))
+        pending.append((trial, manifest, delta_ns, objects_cfg, camera_cfg, april_cfg, sim_cfg, support_z_median))
     for rel, result in process_map_ordered(_p4_trial_worker, pending):
         results[rel] = result
     results = {trial["rel"]: results[trial["rel"]] for trial in trials}
@@ -661,7 +734,7 @@ def run_p4() -> dict:
 
 
 def _p4_trial_worker(task: tuple) -> tuple[str, dict]:
-    trial, manifest, delta_ns, objects_cfg, camera_cfg, april_cfg, sim_cfg = task
+    trial, manifest, delta_ns, objects_cfg, camera_cfg, april_cfg, sim_cfg, support_z_median = task
     check_data_root()
     rel = trial["rel"]
     if trial["missing"]:
@@ -669,7 +742,9 @@ def _p4_trial_worker(task: tuple) -> tuple[str, dict]:
     else:
         table = _csv(trial["path"] / "data.csv")
         events = segment_grasps(table)
-        grasp_list = _grasp_associations(trial, events, delta_ns, objects_cfg, camera_cfg, april_cfg, sim_cfg)
+        grasp_list = _grasp_associations(
+            trial, events, delta_ns, objects_cfg, camera_cfg, april_cfg, sim_cfg, support_z_median,
+        )
         result = {
             "trial": rel,
             "grasp_segments": grasp_list,

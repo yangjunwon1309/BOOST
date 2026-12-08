@@ -31,7 +31,7 @@ RAW_NAME = "apriltag_head_offline.csv"
 UPRIGHT_NAME = "apriltag_head_offline_upright.csv"
 U0_PATH = OUTPUT_ROOT / "report/U0_preflight.json"
 U1_PATH = OUTPUT_ROOT / "report/U1_rotation.json"
-SUMMARY_PATH = OUTPUT_ROOT / "report/U2_pose_transform.json"
+SUMMARY_PATH = OUTPUT_ROOT / "report/U2_pose_transform.r1.json"
 S = np.diag([-1.0, -1.0, 1.0])
 
 
@@ -266,17 +266,41 @@ def _sample_reextract(trials: list[dict], april: dict, upright: dict, objects: d
 
 
 def _live_comparison_note(trials: list[dict]) -> dict:
-    """Record that live detections are compared in the same rotated camera frame."""
-    # Both pose vectors are left-multiplied by the same proper rotation S. This preserves
-    # relative translation norm and rotation distance while expressing them upright.
+    """Compare exact-time live and offline head detections in the upright camera frame."""
+    live_by_key: dict[tuple[int, int], list[tuple[np.ndarray, np.ndarray]]] = {}
     live_rows = 0
     for trial in trials:
         path = trial["path"] / "apriltag.csv"
         if not path.is_file():
             continue
         with path.open(newline="", encoding="utf-8") as stream:
-            live_rows += sum(bool(row.get("tag_id")) for row in csv.DictReader(stream))
-    return {"live_apriltag_rows_available": live_rows, "comparison_frame": "S @ T_cam_tag for offline and live values"}
+            for row in csv.DictReader(stream):
+                if row.get("camera") not in ("head_camera", "head") or not row.get("tag_id"):
+                    continue
+                tag_id = int(row["tag_id"])
+                time_ns = int(row["capture_monotonic_time_ns"])
+                p_live = S @ np.asarray([row["p_x"], row["p_y"], row["p_z"]], dtype=np.float64)
+                r_live = S @ quat_wxyz_to_matrix(np.asarray([row["q_w"], row["q_x"], row["q_y"], row["q_z"]], dtype=np.float64))
+                live_by_key.setdefault((time_ns, tag_id), []).append((p_live, r_live))
+                live_rows += 1
+    position_errors, rotation_errors = [], []
+    match_count = 0
+    for trial in trials:
+        for item in _read_detections(trial["path"] / UPRIGHT_NAME):
+            key = (int(item["capture_monotonic_time_ns"]), int(item["tag_id"]))
+            for p_live, r_live in live_by_key.get(key, []):
+                p_offline = np.asarray(item["p"], dtype=np.float64)
+                r_offline = quat_wxyz_to_matrix(np.asarray(item["q_wxyz"], dtype=np.float64))
+                position_errors.append(float(np.linalg.norm(p_live - p_offline) * 1000.0))
+                rotation_errors.append(math.degrees(rotation_distance(r_live, r_offline)))
+                match_count += 1
+    return {
+        "live_apriltag_rows_available": live_rows,
+        "offline_live_same_capture_match_count": match_count,
+        "offline_live_position_difference_mm_p50_p90_max": [float(v) for v in np.percentile(position_errors, [50, 90, 100])] if position_errors else [None, None, None],
+        "offline_live_rotation_difference_deg_p50_p90_max": [float(v) for v in np.percentile(rotation_errors, [50, 90, 100])] if rotation_errors else [None, None, None],
+        "comparison_frame": "S @ T_cam_tag applied in memory to live and offline values",
+    }
 
 
 def main() -> int:

@@ -83,7 +83,10 @@ def _stage_records(started: float) -> tuple[list[list[object]], float | None]:
         path = max(matches, key=lambda item: item.stat().st_mtime_ns) if matches else folder / f"{stage}.execution.json"
         if path.exists():
             doc = read_json(path)
-            rows.append([stage, doc.get("wall_time_s"), doc.get("max_pss_bytes"), doc.get("exit_code")])
+            workers = doc.get("worker_count", 1)
+            if doc.get("overlay_worker_count") is not None:
+                workers = f"{workers} + overlays {doc['overlay_worker_count']}"
+            rows.append([stage, doc.get("wall_time_s"), workers, doc.get("max_pss_bytes"), doc.get("max_individual_process_pss_bytes"), doc.get("exit_code")])
             if stage == "report":
                 report_wall = doc.get("wall_time_s")
         else:
@@ -96,9 +99,9 @@ def _stage_records(started: float) -> tuple[list[list[object]], float | None]:
                             break
                 except (OSError, ValueError, IndexError):
                     pass
-                rows.append([stage, time.monotonic() - started, pss_bytes, 0])
+                rows.append([stage, time.monotonic() - started, 1, pss_bytes, pss_bytes, 0])
             else:
-                rows.append([stage, None, None, None])
+                rows.append([stage, None, None, None, None, None])
     return rows, report_wall
 
 
@@ -110,7 +113,7 @@ def _build_report(started: float) -> str:
         read_json(OUTPUT_ROOT / rel / "P0.done.json").get("signature", {}).get("code_commit", "")
         for rel in p0
     })
-    p2 = {rel: _read_stage("P2", rel) for rel in trials if (OUTPUT_ROOT / rel / "P2.done.json").exists()}
+    p2_summary = read_json(OUTPUT_ROOT / "P2_summary.json")["result"]
     p4 = {rel: _read_stage("P4", rel) for rel in trials if (OUTPUT_ROOT / rel / "P4.done.json").exists()}
     p6 = {rel: _read_stage("P6", rel) for rel in trials if (OUTPUT_ROOT / rel / "P6.done.json").exists()}
     delta = read_json(OUTPUT_ROOT / "delta.json")["result"]
@@ -231,10 +234,16 @@ def _build_report(started: float) -> str:
         "## P2 FK validation",
         "",
         *_table(
-            ["trial", "arm", "selected frame", "wrist yaw p50 m", "wrist yaw rot p50 °", "Dex1 base p50 m", "Dex1 base rot p50 °"],
-            [[rel, side, values.get("selected_frame"), values["candidates"].get(f"{side}_wrist_yaw_link", {}).get("position_error_m_p50"), values["candidates"].get(f"{side}_wrist_yaw_link", {}).get("rotation_error_deg_p50"), values["candidates"].get(f"{side}_dex1_base_link", {}).get("position_error_m_p50"), values["candidates"].get(f"{side}_dex1_base_link", {}).get("rotation_error_deg_p50")]
-             for rel, result in p2.items() if not result.get("excluded") for side, values in result.items() if side in ("left", "right")],
+            ["link", "rows", "position error p50/p90/max mm", "rotation error p50/p90/max °", "local position offset mean mm", "position vector scatter / norm std mm", "local rotation offset mean °", "rotation vector scatter / norm std °", "median gate", "constant offset gate"],
+            [[name, value["rows"], "/".join(_fmt(x) for x in value["position_error_mm_p50_p90_max"]),
+              "/".join(_fmt(x) for x in value["rotation_error_deg_p50_p90_max"]),
+              ",".join(_fmt(x) for x in value["position_offset_local_mean_mm"]),
+              f"{_fmt(value['position_offset_local_scatter_mm'])} / {_fmt(value['position_error_norm_std_mm'])}",
+              ",".join(_fmt(x) for x in value["rotation_offset_local_mean_deg"]),
+              f"{_fmt(value['rotation_offset_local_scatter_deg'])} / {_fmt(value['rotation_error_norm_std_deg'])}", value["median_gate_pass"], value["constant_offset_gate_pass"]]
+             for name, value in p2_summary["links"].items()],
         ),
+        f"P5 gate: {p2_summary['continue_to_p5']} ({p2_summary['gate_reason']}, measured frame {p2_summary['measurement_frame']}); recorded wrist pose source: measured-q arm FK with waist locked, not the teleop command.",
         "",
         "## P4 grasp segments",
         "",
@@ -309,7 +318,7 @@ def _build_report(started: float) -> str:
         "",
     ]
     stage_rows, _ = _stage_records(started)
-    lines.extend(_table(["stage", "wall time s", "max process-tree PSS bytes (report row: in-process PSS sample)", "exit code"], stage_rows))
+    lines.extend(_table(["stage", "wall time s", "worker processes", "max process-tree PSS bytes (report row: in-process PSS sample)", "max individual process PSS bytes", "exit code"], stage_rows))
     try:
         commit_rows = subprocess.run(
             ["git", "-C", str(ROOT), "log", "--oneline", "origin/graph-prep..HEAD"],

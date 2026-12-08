@@ -21,6 +21,9 @@ ENTRY="$ROOT/scripts/boost_object_pose_graph.py"
 
 cd "$ROOT"
 mkdir -p "$OUTPUT_ROOT/report"
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
 
 run_stage() {
   local stage="$1"
@@ -34,6 +37,10 @@ run_stage() {
   available_kib="$(awk '$1 == "MemAvailable:" {print $2; exit}' /proc/meminfo)"
   memory_max="$((available_kib * 1024 * 80 / 100))"
   local stem record console attempt
+  local -a monitor_extra=()
+  if [[ "$stage" == "P7" ]]; then
+    monitor_extra+=(--max-process-pss "$((1024 * 1024 * 1024))")
+  fi
   stem="$OUTPUT_ROOT/report/$stage"
   record="$stem.execution.json"
   console="$stem.console.log"
@@ -47,6 +54,7 @@ run_stage() {
     -p "MemoryMax=${memory_max}" \
     -- "$MONITOR_PYTHON" "$MONITOR" \
        --memory-max "$memory_max" \
+       "${monitor_extra[@]}" \
        --record "$record" \
        --console "$console" \
        -- "$PYTHON" "$ENTRY" "$stage"

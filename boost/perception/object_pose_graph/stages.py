@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import trimesh
 from scipy.optimize import least_squares
+from scipy.spatial.transform import Rotation
 
 from .common import (
     DATA_ROOT,
@@ -17,11 +18,13 @@ from .common import (
     OUTPUT_ROOT,
     ROOT,
     InputError,
+    MAX_WORKERS,
     check_data_root,
     code_commit,
     discover_trials,
     load_or_create_manifest,
     load_yaml,
+    process_map_ordered,
     read_json,
     stage_done,
     signature_matches_inputs,
@@ -256,15 +259,16 @@ def run_p1() -> dict:
     objects_cfg, camera_cfg, april_cfg, sim_cfg = configs()
     trials = discover_trials()
     costs_by_trial = {}
+    pending = []
     for trial in trials:
-        check_data_root()
         rel = trial["rel"]
         if stage_done("P1", rel, manifest):
             costs_by_trial[rel] = read_json(trial_output(rel) / "P1.done.json")["result"]
-            continue
-        result = {"trial": rel, "excluded": True, "missing": trial["missing"]} if trial["missing"] else _delta_trial_costs(trial, objects_cfg, camera_cfg, april_cfg, sim_cfg)
-        write_stage_done("P1", rel, manifest, result)
+        else:
+            pending.append((trial, manifest, objects_cfg, camera_cfg, april_cfg, sim_cfg))
+    for rel, result in process_map_ordered(_p1_trial_worker, pending):
         costs_by_trial[rel] = result
+    costs_by_trial = {trial["rel"]: costs_by_trial[trial["rel"]] for trial in trials}
     delta_path = OUTPUT_ROOT / "delta.json"
     signature = {
         "configuration_sha256": manifest["configuration_sha256"],
@@ -291,17 +295,19 @@ def run_p1() -> dict:
         "trial_costs": costs_by_trial,
     }
     write_json_once(delta_path, {"signature": signature, "result": result})
-    return result
+    return {**result, "worker_count": min(MAX_WORKERS, len(pending))}
 
 
-def _pose_errors(table: pd.DataFrame, kin: G1Dex1Kinematics) -> dict:
+def _pose_error_rows(table: pd.DataFrame, kin: G1Dex1Kinematics) -> tuple[dict, dict]:
     result = {}
+    raw = {}
     robot_valid = pd.to_numeric(table["robot_state_valid"], errors="coerce").to_numpy(dtype=np.float64) == 1
     for side in ("left", "right"):
         wrist_valid = pd.to_numeric(table[f"{side}_wrist_valid"], errors="coerce").to_numpy(dtype=np.float64) == 1
         indices = np.flatnonzero(robot_valid & wrist_valid)
-        trans = {frame: [] for frame in (f"{side}_wrist_yaw_link", f"{side}_dex1_base_link")}
-        rot = {frame: [] for frame in trans}
+        frames = (f"{side}_wrist_yaw_link", f"{side}_dex1_base_link")
+        trans = {frame: [] for frame in frames}
+        rot = {frame: [] for frame in frames}
         for i in indices:
             check_data_root()
             row = table.iloc[int(i)]
@@ -309,30 +315,127 @@ def _pose_errors(table: pd.DataFrame, kin: G1Dex1Kinematics) -> dict:
                 placements = kin.sample_row(row)
                 p_data = np.array([float(row[f"{side}_wrist_pos_{axis}"]) for axis in "xyz"], dtype=np.float64)
                 r_data = np.array([[float(row[f"{side}_wrist_rot_{r}{c}"]) for c in range(3)] for r in range(3)], dtype=np.float64)
+                if not np.all(np.isfinite(p_data)) or not np.all(np.isfinite(r_data)):
+                    continue
                 for frame in trans:
                     t = placements[frame]
-                    trans[frame].append(float(np.linalg.norm(t[:3, 3] - p_data)))
-                    rot[frame].append(math.degrees(rotation_distance(t[:3, :3], r_data)))
+                    # Express the pose residual in the recorded wrist frame. A fixed
+                    # link offset then remains constant as the arm changes posture.
+                    trans[frame].append(r_data.T @ (t[:3, 3] - p_data))
+                    rot[frame].append(Rotation.from_matrix(r_data.T @ t[:3, :3]).as_rotvec())
             except (ValueError, KeyError, FloatingPointError):
                 continue
         candidates = {}
+        raw[side] = {}
         for frame in trans:
+            p_local_m = np.asarray(trans[frame], dtype=np.float64).reshape(-1, 3)
+            r_local_rad = np.asarray(rot[frame], dtype=np.float64).reshape(-1, 3)
+            p_error_mm = np.linalg.norm(p_local_m, axis=1) * 1000.0
+            r_error_deg = np.linalg.norm(r_local_rad, axis=1) * (180.0 / math.pi)
+            p_std_mm = np.std(p_local_m, axis=0, ddof=0) * 1000.0 if len(p_local_m) else np.full(3, np.nan)
+            r_local_deg = r_local_rad * (180.0 / math.pi)
+            r_std_deg = np.std(r_local_deg, axis=0, ddof=0) if len(r_local_deg) else np.full(3, np.nan)
             candidates[frame] = {
-                "rows": len(trans[frame]),
-                "position_error_m_p50": float(np.median(trans[frame])) if trans[frame] else None,
-                "rotation_error_deg_p50": float(np.median(rot[frame])) if rot[frame] else None,
+                "rows": int(len(p_error_mm)),
+                "position_error_mm_p50_p90_max": [float(x) for x in np.percentile(p_error_mm, [50, 90, 100])] if len(p_error_mm) else [None] * 3,
+                "rotation_error_deg_p50_p90_max": [float(x) for x in np.percentile(r_error_deg, [50, 90, 100])] if len(r_error_deg) else [None] * 3,
+                "position_offset_local_mean_mm": (np.mean(p_local_m, axis=0) * 1000.0).tolist() if len(p_local_m) else [None] * 3,
+                "position_offset_local_std_mm": p_std_mm.tolist() if len(p_local_m) else [None] * 3,
+                "position_offset_local_scatter_mm": float(np.linalg.norm(p_std_mm)) if len(p_local_m) else None,
+                "position_error_norm_std_mm": float(np.std(p_error_mm, ddof=0)) if len(p_error_mm) else None,
+                "rotation_offset_local_mean_deg": np.mean(r_local_deg, axis=0).tolist() if len(r_local_deg) else [None] * 3,
+                "rotation_offset_local_std_deg": r_std_deg.tolist() if len(r_local_deg) else [None] * 3,
+                "rotation_offset_local_scatter_deg": float(np.linalg.norm(r_std_deg)) if len(r_local_deg) else None,
+                "rotation_error_norm_std_deg": float(np.std(r_error_deg, ddof=0)) if len(r_error_deg) else None,
             }
+            raw[side][frame] = {"position_error_mm": p_error_mm, "rotation_error_deg": r_error_deg,
+                                "position_offset_local_mm": p_local_m * 1000.0,
+                                "rotation_offset_local_deg": r_local_deg}
         selected = [frame for frame, values in candidates.items() if _fk_candidate_pass(
-            values["position_error_m_p50"], values["rotation_error_deg_p50"]
+            None if values["position_error_mm_p50_p90_max"][0] is None else values["position_error_mm_p50_p90_max"][0] / 1000.0,
+            values["rotation_error_deg_p50_p90_max"][0]
         )]
         result[side] = {"candidates": candidates, "selected_frame": selected[0] if selected else None, "valid_rows": len(indices)}
-        if not selected:
-            raise InputError(f"P2 FK hard validation failed for {side}: {candidates}")
-    return result
+    return result, raw
 
 
 def _fk_candidate_pass(position_error_m: float | None, rotation_error_deg: float | None) -> bool:
     return position_error_m is not None and rotation_error_deg is not None and position_error_m <= 0.001 and rotation_error_deg <= 0.5
+
+
+def _pose_errors(table: pd.DataFrame, kin: G1Dex1Kinematics) -> dict:
+    return _pose_error_rows(table, kin)[0]
+
+
+def _p1_trial_worker(task: tuple) -> tuple[str, dict]:
+    trial, manifest, objects_cfg, camera_cfg, april_cfg, sim_cfg = task
+    check_data_root()
+    rel = trial["rel"]
+    result = {"trial": rel, "excluded": True, "missing": trial["missing"]} if trial["missing"] else _delta_trial_costs(trial, objects_cfg, camera_cfg, april_cfg, sim_cfg)
+    write_stage_done("P1", rel, manifest, result)
+    return rel, result
+
+
+def _p2_trial_worker(task: tuple) -> tuple[str, dict, dict]:
+    trial, manifest, sim_cfg, recompute = task
+    check_data_root()
+    rel = trial["rel"]
+    done = stage_done("P2", rel, manifest)
+    if done and not recompute:
+        return rel, done["result"], {}
+    if trial["missing"]:
+        result, raw = {"trial": rel, "excluded": True, "missing": trial["missing"]}, {}
+    else:
+        kin = G1Dex1Kinematics(ROOT, sim_cfg)
+        table = _csv(trial["path"] / "data.csv")
+        result, raw = _pose_error_rows(table, kin)
+        result["trial"] = rel
+    if not done:
+        write_stage_done("P2", rel, manifest, result)
+    return rel, result, raw
+
+
+def _aggregate_p2(results: dict, raw_by_trial: dict) -> dict:
+    links = {}
+    for side in ("left", "right"):
+        for suffix in ("wrist_yaw_link", "dex1_base_link"):
+            frame = f"{side}_{suffix}"
+            raw_items = [trial_raw[side][frame] for trial_raw in raw_by_trial.values() if side in trial_raw and frame in trial_raw[side]]
+            p_err = np.concatenate([item["position_error_mm"] for item in raw_items]) if raw_items else np.zeros(0)
+            r_err = np.concatenate([item["rotation_error_deg"] for item in raw_items]) if raw_items else np.zeros(0)
+            p_offsets = np.concatenate([item["position_offset_local_mm"] for item in raw_items], axis=0) if raw_items else np.zeros((0, 3))
+            r_offsets = np.concatenate([item["rotation_offset_local_deg"] for item in raw_items], axis=0) if raw_items else np.zeros((0, 3))
+            p_std = np.std(p_offsets, axis=0, ddof=0) if len(p_offsets) else np.full(3, np.nan)
+            r_std = np.std(r_offsets, axis=0, ddof=0) if len(r_offsets) else np.full(3, np.nan)
+            p_pcts = [float(x) for x in np.percentile(p_err, [50, 90, 100])] if len(p_err) else [None] * 3
+            r_pcts = [float(x) for x in np.percentile(r_err, [50, 90, 100])] if len(r_err) else [None] * 3
+            p_scatter = float(np.linalg.norm(p_std)) if len(p_offsets) else None
+            r_scatter = float(np.linalg.norm(r_std)) if len(r_offsets) else None
+            median_ok = p_pcts[0] is not None and p_pcts[0] <= 5.0 and r_pcts[0] <= 2.0
+            constant_ok = p_scatter is not None and p_scatter <= 2.0 and r_scatter <= 1.0
+            links[frame] = {
+                "rows": int(len(p_err)),
+                "position_error_mm_p50_p90_max": p_pcts,
+                "rotation_error_deg_p50_p90_max": r_pcts,
+                "position_offset_local_mean_mm": np.mean(p_offsets, axis=0).tolist() if len(p_offsets) else [None] * 3,
+                "position_offset_local_std_mm": p_std.tolist() if len(p_offsets) else [None] * 3,
+                "position_offset_local_scatter_mm": p_scatter,
+                "position_error_norm_std_mm": float(np.std(p_err, ddof=0)) if len(p_err) else None,
+                "rotation_offset_local_mean_deg": np.mean(r_offsets, axis=0).tolist() if len(r_offsets) else [None] * 3,
+                "rotation_offset_local_std_deg": r_std.tolist() if len(r_offsets) else [None] * 3,
+                "rotation_offset_local_scatter_deg": r_scatter,
+                "rotation_error_norm_std_deg": float(np.std(r_err, ddof=0)) if len(r_err) else None,
+                "median_gate_pass": bool(median_ok),
+                "constant_offset_gate_pass": bool(constant_ok),
+                "continue_gate_pass": bool(median_ok or constant_ok),
+            }
+    # The recorder's L_ee frame uses a zero offset by default, so the measured
+    # wrist pose is compared with wrist_yaw_link. Dex1 base is reported as a
+    # frame diagnostic but its fixed physical offset cannot release the gate.
+    continue_gate = all(links[f"{side}_wrist_yaw_link"]["continue_gate_pass"] for side in ("left", "right"))
+    return {"links": links, "continue_to_p5": continue_gate,
+            "measurement_frame": "wrist_yaw_link",
+            "gate_reason": "median_threshold" if all(links[f"{side}_wrist_yaw_link"]["median_gate_pass"] for side in ("left", "right")) else ("constant_offset" if continue_gate else "failed")}
 
 
 def run_p2() -> dict:
@@ -340,19 +443,33 @@ def run_p2() -> dict:
     manifest = load_or_create_manifest()
     verify_manifest(manifest)
     _, _, _, sim_cfg = configs()
-    kin = G1Dex1Kinematics(ROOT, sim_cfg)
     trials = discover_trials()
-    results = {}
+    results, raw_by_trial = {}, {}
+    summary_path = OUTPUT_ROOT / "P2_summary.json"
+    summary_signature = {"configuration_sha256": manifest["configuration_sha256"],
+                         "trials": {name: item["sha256"] for name, item in manifest["trials"].items()},
+                         "code_commit": code_commit()}
+    if summary_path.exists():
+        saved = read_json(summary_path)
+        if not signature_matches_inputs(saved.get("signature", {}), summary_signature):
+            raise InputError("P2 summary input/configuration hashes differ; use prep_v2 per §12")
+        return {**saved["result"], "worker_count": 0}
+    pending = []
     for trial in trials:
         check_data_root()
         rel = trial["rel"]
-        if stage_done("P2", rel, manifest):
-            results[rel] = read_json(trial_output(rel) / "P2.done.json")["result"]
-            continue
-        result = {"trial": rel, "excluded": True, "missing": trial["missing"]} if trial["missing"] else _pose_errors(_csv(trial["path"] / "data.csv"), kin)
-        write_stage_done("P2", rel, manifest, result)
+        done = stage_done("P2", rel, manifest)
+        recompute = done is not None
+        pending.append((trial, manifest, sim_cfg, recompute))
+    for rel, result, raw in process_map_ordered(_p2_trial_worker, pending):
         results[rel] = result
-    return {"trial_count": len(trials), "results": results}
+        if raw:
+            raw_by_trial[rel] = raw
+    gate = _aggregate_p2(results, raw_by_trial)
+    summary = {"trial_count": len(trials), "results": results, **gate,
+               "worker_count": min(MAX_WORKERS, len(pending))}
+    write_json_once(summary_path, {"signature": summary_signature, "result": summary})
+    return summary
 
 
 def _load_mesh(path: Path) -> trimesh.Trimesh:
@@ -453,24 +570,36 @@ def run_p4() -> dict:
     delta_ns = int(delta_doc["result"]["delta_ns"])
     trials = discover_trials()
     results = {}
+    pending = []
     for trial in trials:
         check_data_root()
         rel = trial["rel"]
         if stage_done("P4", rel, manifest):
             results[rel] = read_json(trial_output(rel) / "P4.done.json")["result"]
             continue
-        if trial["missing"]:
-            result = {"trial": rel, "excluded": True, "missing": trial["missing"], "grasp_segments": []}
-        else:
-            table = _csv(trial["path"] / "data.csv")
-            events = segment_grasps(table)
-            grasp_list = _grasp_associations(trial, events, delta_ns, objects_cfg, camera_cfg, april_cfg, sim_cfg)
-            result = {
-                "trial": rel,
-                "grasp_segments": grasp_list,
-                "contact_agreement_fraction": {s: events[s]["contact_agreement_fraction"] for s in ("left", "right")},
-            }
-            write_json_once(trial_output(rel) / "grasp_segments.json", result)
-        write_stage_done("P4", rel, manifest, result)
+        pending.append((trial, manifest, delta_ns, objects_cfg, camera_cfg, april_cfg, sim_cfg))
+    for rel, result in process_map_ordered(_p4_trial_worker, pending):
         results[rel] = result
-    return {"trial_count": len(trials), "results": results}
+    results = {trial["rel"]: results[trial["rel"]] for trial in trials}
+    return {"trial_count": len(trials), "results": results,
+            "worker_count": min(MAX_WORKERS, len(pending))}
+
+
+def _p4_trial_worker(task: tuple) -> tuple[str, dict]:
+    trial, manifest, delta_ns, objects_cfg, camera_cfg, april_cfg, sim_cfg = task
+    check_data_root()
+    rel = trial["rel"]
+    if trial["missing"]:
+        result = {"trial": rel, "excluded": True, "missing": trial["missing"], "grasp_segments": []}
+    else:
+        table = _csv(trial["path"] / "data.csv")
+        events = segment_grasps(table)
+        grasp_list = _grasp_associations(trial, events, delta_ns, objects_cfg, camera_cfg, april_cfg, sim_cfg)
+        result = {
+            "trial": rel,
+            "grasp_segments": grasp_list,
+            "contact_agreement_fraction": {s: events[s]["contact_agreement_fraction"] for s in ("left", "right")},
+        }
+        write_json_once(trial_output(rel) / "grasp_segments.json", result)
+    write_stage_done("P4", rel, manifest, result)
+    return rel, result

@@ -13,8 +13,8 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from .common import (
-    OUTPUT_ROOT, InputError, check_data_root, code_commit, discover_trials, load_or_create_manifest,
-    percentiles, read_json, signature_matches_inputs, stage_done, trial_output, verify_manifest,
+    MAX_WORKERS, OUTPUT_ROOT, InputError, check_data_root, code_commit, discover_trials, load_or_create_manifest,
+    percentiles, process_map_ordered, read_json, signature_matches_inputs, stage_done, trial_output, verify_manifest,
     write_json_once, write_stage_done,
 )
 from .geometry import inverse, interpolate_transform, perturb_right, rotation_distance, transform_from_quat
@@ -343,7 +343,7 @@ def _project_axes(frame: np.ndarray, t_cam_obj: np.ndarray, k: np.ndarray, dist:
         cv2.line(frame, origin, tuple(end), color, 2)
 
 
-def _generate_overlays(trials: list[dict], objects_cfg: dict, camera_cfg: dict, april_cfg: dict, sim_cfg: dict, delta_ns: int) -> list[str]:
+def _generate_overlays(trials: list[dict], objects_cfg: dict, camera_cfg: dict, april_cfg: dict, sim_cfg: dict, delta_ns: int) -> list[dict]:
     eligible = []
     for trial in trials:
         if trial["missing"]:
@@ -359,89 +359,89 @@ def _generate_overlays(trials: list[dict], objects_cfg: dict, camera_cfg: dict, 
     k, dist = camera_parameters(april_cfg)
     ext = camera_cfg["head_camera"]["T_parent_cam"]
     t_parent_cam = transform_from_quat(np.asarray(ext["xyz_m"], dtype=np.float64), np.asarray(ext["quat_wxyz"], dtype=np.float64))
-    output_paths = []
     report_dir = OUTPUT_ROOT / "report"
     report_dir.mkdir(parents=True, exist_ok=True)
-    for trial in selected:
+    tasks = [(trial, objects_cfg, camera_cfg, april_cfg, sim_cfg, delta_ns, k, dist, t_parent_cam, report_dir) for trial in selected]
+    return process_map_ordered(_generate_overlay_worker, tasks, max_workers=3)
+
+
+def _generate_overlay_worker(task: tuple) -> dict:
+    trial, objects_cfg, camera_cfg, april_cfg, sim_cfg, delta_ns, k, dist, t_parent_cam, report_dir = task
+    check_data_root()
+    path = trial["path"]
+    poses = pd.read_csv(trial_output(trial["rel"]) / "objects_pose.csv")
+    data = _csv(path / "data.csv")
+    row_ns = pd.to_numeric(poses["t_row_ns"], errors="coerce").to_numpy(dtype=np.int64)
+    series = StateSeries.from_table(data)
+    kin = G1Dex1Kinematics(Path(__file__).resolve().parents[3], sim_cfg)
+    offline = offline_observations(path, objects_cfg)
+    by_frame = {}
+    for obs in offline:
+        by_frame.setdefault((obs["frame_seq"], obs["t_img_ns"]), []).append(obs)
+    index = _csv(path / "images_index.csv")
+    head = index[index["camera"].astype(str).isin(("head", "head_camera"))].sort_values("sequence")
+    selected_frames = head.iloc[::3]
+    rel_name = trial["rel"].replace("/", "_")
+    out_path = report_dir / f"overlay_{rel_name}.mp4"
+    if out_path.exists():
+        return {"trial": trial["rel"], "path": str(out_path), "frame_count": int(len(selected_frames)), "image_bytes_read": None, "wall_time_s": None, "read_MB_s": None}
+    meshes = {}
+    for name, spec in objects_cfg["objects"].items():
+        mesh_path = Path(spec["cad_path"])
+        if not mesh_path.is_absolute():
+            mesh_path = Path(__file__).resolve().parents[3] / mesh_path
         check_data_root()
-        path = trial["path"]
-        poses = pd.read_csv(trial_output(trial["rel"]) / "objects_pose.csv")
-        data = _csv(path / "data.csv")
-        row_ns = pd.to_numeric(poses["t_row_ns"], errors="coerce").to_numpy(dtype=np.int64)
-        series = StateSeries.from_table(data)
-        kin = G1Dex1Kinematics(Path(__file__).resolve().parents[3], sim_cfg)
-        offline = offline_observations(path, objects_cfg)
-        by_frame = {}
-        for obs in offline:
-            by_frame.setdefault((obs["frame_seq"], obs["t_img_ns"]), []).append(obs)
-        index = _csv(path / "images_index.csv")
-        head = index[index["camera"].astype(str).isin(("head", "head_camera"))].sort_values("sequence")
-        selected_frames = head.iloc[::3]
-        rel_name = trial["rel"].replace("/", "_")
-        out_path = report_dir / f"overlay_{rel_name}.mp4"
-        if out_path.exists():
-            output_paths.append({"trial": trial["rel"], "path": str(out_path), "frame_count": int(len(selected_frames)), "image_bytes_read": None, "wall_time_s": None, "read_MB_s": None})
-            continue
-        meshes = {}
-        for name, spec in objects_cfg["objects"].items():
-            mesh_path = Path(spec["cad_path"])
-            if not mesh_path.is_absolute():
-                mesh_path = Path(__file__).resolve().parents[3] / mesh_path
-            check_data_root()
-            meshes[name] = trimesh.load(mesh_path, force="mesh", process=False)
-        writer = None
-        overlay_started = time.monotonic()
-        image_bytes = 0
-        written_frames = 0
-        for frame_row in selected_frames.itertuples(index=False):
-            check_data_root()
-            image_path = path / str(frame_row.file)
-            image_bytes += image_path.stat().st_size
-            frame = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
-            if frame is None:
-                raise InputError(f"overlay image read failed: {image_path}")
-            frame = frame[:480, :640].copy()
-            t_img = int(frame_row.capture_monotonic_time_ns)
-            t_state = int(t_img - delta_ns)
-            row_id = int(np.argmin(np.abs(row_ns - t_state)))
-            placements = kin.at(series, t_state)
-            if placements is not None:
-                t_f_cam = placements["torso_link"] @ t_parent_cam
-                t_cam_f = inverse(t_f_cam)
-                for name, spec in objects_cfg["objects"].items():
-                    if int(poses.iloc[row_id][f"{name}_valid"]) != 1:
-                        continue
-                    t_f_obj = _pose_from_columns(poses.iloc[row_id], name)
-                    mesh = meshes[name]
-                    vertices = np.asarray(mesh.vertices, dtype=np.float64)
-                    t_cam_obj = t_cam_f @ t_f_obj
-                    rvec, _ = cv2.Rodrigues(t_cam_obj[:3, :3])
-                    pixels, _ = cv2.projectPoints(vertices, rvec, t_cam_obj[:3, 3], k, dist)
-                    points = np.rint(pixels.reshape(-1, 2)).astype(int)
-                    color = (50, 150, 255) if name == "box" else (0, 200, 255)
-                    good = (points[:, 0] >= 0) & (points[:, 0] < 640) & (points[:, 1] >= 0) & (points[:, 1] < 480)
-                    for x, y in points[good]:
-                        frame[y, x] = color
-                    _project_axes(frame, t_cam_obj, k, dist)
-                    cv2.putText(frame, str(poses.iloc[row_id][f"{name}_source"]), (10, 25 + 24 * (0 if name == "box" else 1)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-                for obs in by_frame.get((int(frame_row.sequence), t_img), []):
-                    corners = np.rint(obs["corners_px"]).astype(int)
-                    cv2.polylines(frame, [corners.reshape(-1, 1, 2)], True, (0, 255, 255), 2)
-            if writer is None:
-                writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (640, 480))
-                if not writer.isOpened():
-                    raise InputError("OpenCV mp4v VideoWriter could not be opened")
-            writer.write(frame)
-            written_frames += 1
-        if writer is not None:
-            writer.release()
-        elapsed = time.monotonic() - overlay_started
-        output_paths.append({
-            "trial": trial["rel"], "path": str(out_path), "frame_count": written_frames,
+        meshes[name] = trimesh.load(mesh_path, force="mesh", process=False)
+    writer = None
+    overlay_started = time.monotonic()
+    image_bytes = 0
+    written_frames = 0
+    for frame_row in selected_frames.itertuples(index=False):
+        check_data_root()
+        image_path = path / str(frame_row.file)
+        image_bytes += image_path.stat().st_size
+        frame = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+        if frame is None:
+            raise InputError(f"overlay image read failed: {image_path}")
+        frame = frame[:480, :640].copy()
+        t_img = int(frame_row.capture_monotonic_time_ns)
+        t_state = int(t_img - delta_ns)
+        row_id = int(np.argmin(np.abs(row_ns - t_state)))
+        placements = kin.at(series, t_state)
+        if placements is not None:
+            t_f_cam = placements["torso_link"] @ t_parent_cam
+            t_cam_f = inverse(t_f_cam)
+            for name, spec in objects_cfg["objects"].items():
+                if int(poses.iloc[row_id][f"{name}_valid"]) != 1:
+                    continue
+                t_f_obj = _pose_from_columns(poses.iloc[row_id], name)
+                mesh = meshes[name]
+                vertices = np.asarray(mesh.vertices, dtype=np.float64)
+                t_cam_obj = t_cam_f @ t_f_obj
+                rvec, _ = cv2.Rodrigues(t_cam_obj[:3, :3])
+                pixels, _ = cv2.projectPoints(vertices, rvec, t_cam_obj[:3, 3], k, dist)
+                points = np.rint(pixels.reshape(-1, 2)).astype(int)
+                color = (50, 150, 255) if name == "box" else (0, 200, 255)
+                good = (points[:, 0] >= 0) & (points[:, 0] < 640) & (points[:, 1] >= 0) & (points[:, 1] < 480)
+                for x, y in points[good]:
+                    frame[y, x] = color
+                _project_axes(frame, t_cam_obj, k, dist)
+                cv2.putText(frame, str(poses.iloc[row_id][f"{name}_source"]), (10, 25 + 24 * (0 if name == "box" else 1)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+            for obs in by_frame.get((int(frame_row.sequence), t_img), []):
+                corners = np.rint(obs["corners_px"]).astype(int)
+                cv2.polylines(frame, [corners.reshape(-1, 1, 2)], True, (0, 255, 255), 2)
+        if writer is None:
+            writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (640, 480))
+            if not writer.isOpened():
+                raise InputError("OpenCV mp4v VideoWriter could not be opened")
+        writer.write(frame)
+        written_frames += 1
+    if writer is not None:
+        writer.release()
+    elapsed = time.monotonic() - overlay_started
+    return {"trial": trial["rel"], "path": str(out_path), "frame_count": written_frames,
             "image_bytes_read": image_bytes, "wall_time_s": elapsed,
-            "read_MB_s": (image_bytes / 1e6 / elapsed) if elapsed > 0 else None,
-        })
-    return output_paths
+            "read_MB_s": (image_bytes / 1e6 / elapsed) if elapsed > 0 else None}
 
 
 def run_p6() -> dict:
@@ -469,23 +469,36 @@ def run_p6() -> dict:
     delta_ns = int(read_json(OUTPUT_ROOT / "delta.json")["result"]["delta_ns"])
     trials = discover_trials()
     results = {}
+    pending = []
     for trial in trials:
         check_data_root()
         rel = trial["rel"]
         if stage_done("P6", rel, manifest):
             results[rel] = read_json(trial_output(rel) / "P6.done.json")["result"]
             continue
-        if trial["missing"]:
-            result = {"trial": rel, "excluded": True, "missing": trial["missing"]}
-        else:
-            fit_doc = read_json(trial_output(rel) / "object_fit.json")
-            holdout = _trial_holdout(trial, fit_doc, objects_cfg, camera_cfg, april_cfg, sim_cfg, delta_ns)
-            p0 = read_json(trial_output(rel) / "P0.done.json")["result"]
-            result = _source_summary(trial, fit_doc, holdout, p0)
-        write_stage_done("P6", rel, manifest, result)
+        pending.append((trial, manifest, objects_cfg, camera_cfg, april_cfg, sim_cfg, delta_ns))
+    for rel, result in process_map_ordered(_p6_trial_worker, pending):
         results[rel] = result
+    results = {trial["rel"]: results[trial["rel"]] for trial in trials}
     diagnostics = _cad_diagnostics(trials, objects_cfg, sim_cfg)
     overlays = _generate_overlays(trials, objects_cfg, camera_cfg, april_cfg, sim_cfg)
-    summary = {"trial_count": len(trials), "results": results, "cad_diagnostics": diagnostics, "overlay_paths": overlays}
+    summary = {"trial_count": len(trials), "results": results, "cad_diagnostics": diagnostics,
+               "overlay_paths": overlays, "worker_count": min(MAX_WORKERS, len(pending)),
+               "overlay_worker_count": min(3, len(overlays))}
     write_json_once(summary_path, {"signature": summary_signature, "result": summary})
     return summary
+
+
+def _p6_trial_worker(task: tuple) -> tuple[str, dict]:
+    trial, manifest, objects_cfg, camera_cfg, april_cfg, sim_cfg, delta_ns = task
+    check_data_root()
+    rel = trial["rel"]
+    if trial["missing"]:
+        result = {"trial": rel, "excluded": True, "missing": trial["missing"]}
+    else:
+        fit_doc = read_json(trial_output(rel) / "object_fit.json")
+        holdout = _trial_holdout(trial, fit_doc, objects_cfg, camera_cfg, april_cfg, sim_cfg, delta_ns)
+        p0 = read_json(trial_output(rel) / "P0.done.json")["result"]
+        result = _source_summary(trial, fit_doc, holdout, p0)
+    write_stage_done("P6", rel, manifest, result)
+    return rel, result

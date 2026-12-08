@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import math
+import multiprocessing
 from pathlib import Path
+from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 import pandas as pd
@@ -12,7 +14,7 @@ from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from .common import (
-    OUTPUT_ROOT, InputError, check_data_root, code_commit, discover_trials, load_or_create_manifest,
+    MAX_WORKERS, OUTPUT_ROOT, InputError, check_data_root, code_commit, configure_worker_threads, discover_trials, load_or_create_manifest,
     load_yaml, percentiles, read_json, signature_matches_inputs, stage_done, trial_output, verify_manifest,
     write_json_once, write_stage_done,
 )
@@ -30,6 +32,8 @@ EPSILON_A = np.asarray(
      0.003, math.radians(3), 0.003, math.radians(3), 0.003, math.radians(3)],
     dtype=np.float64,
 )
+
+_BRIDGE_WORKER_CONTEXT = None
 
 
 def component_features(
@@ -279,12 +283,73 @@ def _compute_radii(nodes: dict, feature: np.ndarray, include_absolute: bool) -> 
     return radius, neighbors
 
 
-def _bridges(nodes: dict, radius: np.ndarray, include_absolute: bool, *, sample_check: bool) -> tuple[np.ndarray, dict]:
+def _bridge_worker_init(nodes: dict, radius: np.ndarray, include_absolute: bool, exclude: set) -> None:
+    global _BRIDGE_WORKER_CONTEXT
+    configure_worker_threads()
+    _BRIDGE_WORKER_CONTEXT = (nodes, radius, include_absolute, exclude)
+
+
+def _bridge_block_worker(bounds: tuple[int, int]) -> dict:
+    nodes, radius, include_absolute, exclude = _BRIDGE_WORKER_CONTEXT
+    lo, hi = bounds
     n = len(nodes["row"])
     total_components = radius.shape[1]
     rejected = np.zeros(total_components, dtype=np.int64)
     limiting = np.zeros(total_components, dtype=np.int64)
-    accepted_i, accepted_j, rho_values = [], [], []
+    rho_values = []
+    cross_trial_obj_diffs = {name: [] for name in nodes["object_names"]}
+    phase_diff = held_diff = same_trial = cross_trial = 0
+    order = COMPONENT_ORDER
+    if include_absolute:
+        order += (12, 14, 16, 18, 13, 15, 17, 19)
+    bridges = []
+    js_all = np.arange(n, dtype=np.int64)
+    for i in range(lo, hi):
+        js = np.asarray([j for j in js_all[js_all > i] if (i, int(j)) not in exclude], dtype=np.int64)
+        if not len(js):
+            continue
+        valid = np.ones(len(js), dtype=bool)
+        first_reject = np.full(len(js), -1, dtype=np.int16)
+        ratios = np.full((len(js), total_components), np.inf, dtype=np.float64)
+        for component in order:
+            values = _pair_components(nodes, i, js, nodes["object_names"], nodes["symmetry"], include_absolute)[:, component]
+            denom = np.minimum(radius[i, component], radius[js, component])
+            ratios[:, component] = values / denom
+            rejected_now = valid & (values > denom)
+            first_reject[rejected_now] = component
+            valid[rejected_now] = False
+        for component in range(total_components):
+            rejected[component] += int(np.sum(first_reject == component))
+        chosen = np.flatnonzero(valid)
+        for j in chosen:
+            pair = (i, int(js[j]))
+            ratio = ratios[j] if np.all(np.isfinite(ratios[j])) else np.asarray([
+                _pair_components(nodes, i, np.asarray([js[j]]), nodes["object_names"], nodes["symmetry"], include_absolute)[0, c]
+                / min(radius[i, c], radius[js[j], c]) for c in range(total_components)
+            ])
+            max_c = int(np.argmax(ratio))
+            limiting[max_c] += 1
+            rho_values.append(float(np.max(ratio)))
+            bridges.append(pair)
+            if nodes["trial_id"][i] == nodes["trial_id"][js[j]]:
+                same_trial += 1
+            else:
+                cross_trial += 1
+                for oi, name in enumerate(nodes["object_names"]):
+                    cross_trial_obj_diffs[name].append(float(np.linalg.norm(nodes["object"][i, oi, :3, 3] - nodes["object"][js[j], oi, :3, 3]) * 1000.0))
+            phase_diff += int(not np.array_equal(nodes["phase"][i], nodes["phase"][js[j]]))
+            held_diff += int(nodes["held"][i] != nodes["held"][js[j]])
+    return {"bridges": bridges, "rejected": rejected, "limiting": limiting, "rho_values": rho_values,
+            "cross_trial_obj_diffs": cross_trial_obj_diffs, "phase_diff": phase_diff,
+            "held_diff": held_diff, "same_trial": same_trial, "cross_trial": cross_trial}
+
+
+def _bridges(nodes: dict, radius: np.ndarray, include_absolute: bool, *, sample_check: bool, max_workers: int = MAX_WORKERS) -> tuple[np.ndarray, dict]:
+    n = len(nodes["row"])
+    total_components = radius.shape[1]
+    rejected = np.zeros(total_components, dtype=np.int64)
+    limiting = np.zeros(total_components, dtype=np.int64)
+    rho_values = []
     cross_trial_obj_diffs = {name: [] for name in nodes["object_names"]}
     phase_diff = held_diff = same_trial = cross_trial = 0
     exclude = set()
@@ -292,49 +357,31 @@ def _bridges(nodes: dict, radius: np.ndarray, include_absolute: bool, *, sample_
         ids = np.flatnonzero(nodes["trial_id"] == trial_id)
         ids = ids[np.argsort(nodes["row"][ids])]
         exclude.update((int(a), int(b)) for a, b in zip(ids[:-1], ids[1:]))
-    order = COMPONENT_ORDER
-    if include_absolute:
-        # Absolute terms follow the same position-before-rotation rejection rule.
-        order += (12, 14, 16, 18, 13, 15, 17, 19)
+    bounds = [(lo, min(n, lo + 512)) for lo in range(0, n, 512)]
+    estimated_temp_bytes = n * (4 * total_components + 16) * np.dtype(np.float64).itemsize
+    if estimated_temp_bytes > 1024**3:
+        raise InputError(f"P7 block temporary estimate exceeds 1 GiB: {estimated_temp_bytes}")
+    worker_count = min(max(1, int(max_workers)), len(bounds))
+    context = multiprocessing.get_context("fork")
+    with ProcessPoolExecutor(
+        max_workers=worker_count, mp_context=context,
+        initializer=_bridge_worker_init,
+        initargs=(nodes, radius, include_absolute, exclude),
+    ) as pool:
+        block_results = list(pool.map(_bridge_block_worker, bounds, chunksize=1))
     bridges = []
-    for lo in range(0, n, 512):
-        hi = min(n, lo + 512)
-        js_all = np.arange(n, dtype=np.int64)
-        for i in range(lo, hi):
-            js = np.asarray([j for j in js_all[js_all > i] if (i, int(j)) not in exclude], dtype=np.int64)
-            if not len(js):
-                continue
-            valid = np.ones(len(js), dtype=bool)
-            first_reject = np.full(len(js), -1, dtype=np.int16)
-            ratios = np.full((len(js), total_components), np.inf, dtype=np.float64)
-            for component in order:
-                values = _pair_components(nodes, i, js, nodes["object_names"], nodes["symmetry"], include_absolute)[:, component]
-                denom = np.minimum(radius[i, component], radius[js, component])
-                ratios[:, component] = values / denom
-                rejected_now = valid & (values > denom)
-                first_reject[rejected_now] = component
-                valid[rejected_now] = False
-            for component in range(total_components):
-                rejected[component] += int(np.sum(first_reject == component))
-            chosen = np.flatnonzero(valid)
-            for j in chosen:
-                pair = (i, int(js[j]))
-                ratio = ratios[j] if np.all(np.isfinite(ratios[j])) else np.asarray([
-                    _pair_components(nodes, i, np.asarray([js[j]]), nodes["object_names"], nodes["symmetry"], include_absolute)[0, c]
-                    / min(radius[i, c], radius[js[j], c]) for c in range(total_components)
-                ])
-                max_c = int(np.argmax(ratio))
-                limiting[max_c] += 1
-                rho_values.append(float(np.max(ratio)))
-                bridges.append(pair)
-                if nodes["trial_id"][i] == nodes["trial_id"][js[j]]:
-                    same_trial += 1
-                else:
-                    cross_trial += 1
-                    for oi, name in enumerate(nodes["object_names"]):
-                        cross_trial_obj_diffs[name].append(float(np.linalg.norm(nodes["object"][i, oi, :3, 3] - nodes["object"][js[j], oi, :3, 3]) * 1000.0))
-                phase_diff += int(not np.array_equal(nodes["phase"][i], nodes["phase"][js[j]]))
-                held_diff += int(nodes["held"][i] != nodes["held"][js[j]])
+    for block in block_results:
+        bridges.extend(block["bridges"])
+        rejected += block["rejected"]
+        limiting += block["limiting"]
+        rho_values.extend(block["rho_values"])
+        for name in nodes["object_names"]:
+            cross_trial_obj_diffs[name].extend(block["cross_trial_obj_diffs"][name])
+        phase_diff += block["phase_diff"]
+        held_diff += block["held_diff"]
+        same_trial += block["same_trial"]
+        cross_trial += block["cross_trial"]
+    bridges.sort(key=lambda pair: (pair[0], pair[1]))
     if bridges:
         bridge_array = np.asarray(bridges, dtype=np.int64)
     else:
@@ -352,7 +399,8 @@ def _bridges(nodes: dict, radius: np.ndarray, include_absolute: bool, *, sample_
                 values = _pair_components(nodes, int(i), np.asarray([j]), nodes["object_names"], nodes["symmetry"], include_absolute)[0]
                 if np.all(values <= np.minimum(radius[i], radius[j]) + 1e-12):
                     reference.add(pair)
-        computed = {tuple(pair) for pair in bridge_array if pair[0] in set(sample.tolist()) and pair[1] in set(sample.tolist())}
+        sample_set = set(sample.tolist())
+        computed = {tuple(pair) for pair in bridge_array if pair[0] in sample_set and pair[1] in sample_set}
         check = {"sample_exact_match": computed == reference, "sample_pairs": len(sample) * (len(sample) - 1) // 2, "reference_bridges": len(reference), "computed_bridges": len(computed), "max_bridge_rho": max(rho_values, default=0.0)}
         if computed != reference:
             raise InputError(f"graph exactness sample mismatch: {check}")
@@ -366,6 +414,7 @@ def _bridges(nodes: dict, radius: np.ndarray, include_absolute: bool, *, sample_
         "sample_validation": check,
         "phase_different_bridge_count": phase_diff, "held_object_different_bridge_count": held_diff,
         "cross_trial_object_position_difference_mm": {name: percentiles(values, (50, 90)) for name, values in cross_trial_obj_diffs.items()},
+        "worker_count": worker_count, "node_block_size": 512,
     }
     return bridge_array, stats
 

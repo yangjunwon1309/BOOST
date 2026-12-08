@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import multiprocessing
 import os
 import subprocess
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -17,10 +19,40 @@ OUTPUT_ROOT = Path("/home/yjw/data/boost/derived/prep_v1")
 OFFLINE_TAG_FILE = "apriltag_head_offline.csv"
 LIVE_TAG_FILE = "apriltag.csv"
 REQUIRED_FILES = ("data.csv", "summary.json", OFFLINE_TAG_FILE, LIVE_TAG_FILE, "images_index.csv", "images")
+MAX_WORKERS = 4
 
 
 class InputError(RuntimeError):
     pass
+
+
+def configure_worker_threads() -> None:
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[name] = "1"
+    try:
+        import cv2
+        cv2.setNumThreads(1)
+    except ImportError:
+        pass
+    try:
+        from threadpoolctl import threadpool_limits
+        threadpool_limits(limits=1)
+    except ImportError:
+        pass
+
+
+def process_map_ordered(worker, tasks, max_workers: int = MAX_WORKERS):
+    items = list(tasks)
+    if not items:
+        return []
+    workers = min(int(max_workers), len(items))
+    context = multiprocessing.get_context("fork")
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=context,
+        initializer=configure_worker_threads,
+    ) as pool:
+        return list(pool.map(worker, items, chunksize=1))
 
 
 def check_data_root() -> None:

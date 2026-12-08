@@ -14,11 +14,15 @@ from boost.perception.object_pose_graph.geometry import (
     axial_normalize, inverse, perturb_right, rotation_distance, transform,
 )
 from boost.perception.object_pose_graph.graph import _bridges, _compute_radii, _feature_vector, _pair_components
-from boost.perception.object_pose_graph.common import signature_matches_inputs
+from boost.perception.object_pose_graph.common import process_map_ordered, signature_matches_inputs
 from boost.perception.object_pose_graph.preprocess import _tag_counts
-from boost.perception.object_pose_graph.stages import _fk_candidate_pass, camera_parameters, project_tag
+from boost.perception.object_pose_graph.stages import _aggregate_p2, _fk_candidate_pass, _pose_error_rows, camera_parameters, project_tag
 from boost.perception.object_pose_graph.stages import _delta_trial_costs
 from boost.perception.object_pose_graph.trajectory import _fit_pose
+
+
+def _square(value):
+    return value * value
 
 
 class ObjectPoseGraphTests(unittest.TestCase):
@@ -42,6 +46,39 @@ class ObjectPoseGraphTests(unittest.TestCase):
         self.assertFalse(_fk_candidate_pass(0.00101, 0.5))
         self.assertFalse(_fk_candidate_pass(0.001, 0.5001))
         self.assertFalse(_fk_candidate_pass(None, 0.0))
+
+    def test_p2_reports_link_error_distribution_and_constant_local_offset(self):
+        class FakeKin:
+            def sample_row(self, row):
+                left = np.eye(4)
+                left[:3, 3] = [0.010, 0.0, 0.0]
+                left[:3, :3] = Rotation.from_euler("z", 2.0, degrees=True).as_matrix()
+                base = left.copy()
+                base[:3, 3] += left[:3, :3] @ np.asarray([0.0415, 0.0, 0.0])
+                right = left.copy()
+                right[:3, 3] *= -1
+                return {
+                    "left_wrist_yaw_link": left, "left_dex1_base_link": base,
+                    "right_wrist_yaw_link": right, "right_dex1_base_link": right,
+                }
+
+        table = pd.DataFrame({
+            "robot_state_valid": [1, 1, 1], "left_wrist_valid": [1, 1, 1],
+            "right_wrist_valid": [1, 1, 1],
+            **{f"{side}_wrist_pos_{axis}": [0.0] * 3 for side in ("left", "right") for axis in "xyz"},
+            **{f"{side}_wrist_rot_{r}{c}": [float(r == c)] * 3 for side in ("left", "right") for r in range(3) for c in range(3)},
+        })
+        result, raw = _pose_error_rows(table, FakeKin())
+        wrist = result["left"]["candidates"]["left_wrist_yaw_link"]
+        self.assertEqual(wrist["position_error_mm_p50_p90_max"], [10.0, 10.0, 10.0])
+        self.assertAlmostEqual(wrist["rotation_error_deg_p50_p90_max"][0], 2.0)
+        self.assertLess(wrist["position_offset_local_scatter_mm"], 1e-12)
+        gate = _aggregate_p2(result, {"a": raw})
+        self.assertTrue(gate["continue_to_p5"])
+        self.assertTrue(gate["links"]["left_wrist_yaw_link"]["constant_offset_gate_pass"])
+
+    def test_process_map_preserves_task_order(self):
+        self.assertEqual(process_map_ordered(_square, [5, 1, 3], max_workers=3), [25, 1, 9])
 
     def test_axial_normalization_is_invariant_to_axis_rotation(self):
         axis = np.asarray([0.0, 0.0, 1.0])
@@ -116,6 +153,44 @@ class ObjectPoseGraphTests(unittest.TestCase):
         _, stats = _bridges(nodes, radius, False, sample_check=True)
         self.assertTrue(stats["sample_validation"]["sample_exact_match"])
         self.assertLessEqual(stats["max_bridge_rho"], 1.0 + 1e-12)
+
+    def test_graph_512_node_blocks_match_sequential(self):
+        count = 513
+        hands = np.tile(np.eye(4), (count, 2, 1, 1))
+        objects = np.tile(np.eye(4), (count, 2, 1, 1))
+        grips = np.zeros((count, 2), dtype=np.float64)
+        phases = np.zeros((count, 2), dtype=np.uint8)
+        held = np.full(count, "", dtype="U32")
+        trial = np.repeat(np.arange(2, dtype=np.int32), [257, 256])
+        rows = np.r_[np.arange(257), np.arange(256)].astype(np.int64)
+        for i in range(count):
+            hands[i, 0, 0, 3] = (i % 97) * 0.0003 + (i // 97) * 0.001
+            hands[i, 1, 1, 3] = (i % 53) * 0.0002
+            objects[i, 0, 2, 3] = (i % 71) * 0.0001
+            objects[i, 1, 0, 3] = 0.15 + (i % 89) * 0.0001
+            grips[i] = [(i % 31) * 0.002, (i % 29) * 0.001]
+            phases[i] = [i % 2, (i // 2) % 2]
+            held[i] = "box" if i % 3 == 0 else ""
+        nodes = {
+            "hand": hands, "object": objects, "grip": grips, "phase": phases,
+            "held": held, "trial_id": trial, "row": rows,
+            "trial_names": np.asarray(["trial-a", "trial-b"], dtype="U16"),
+            "object_names": ("box", "parcel_orange"),
+            "symmetry": {"box": {"type": "none"}, "parcel_orange": {"type": "none"}},
+        }
+        feature = np.asarray([
+            _feature_vector(hands[i], objects[i], grips[i], nodes["object_names"], nodes["symmetry"], False)
+            for i in range(count)
+        ])
+        mean, std = feature.mean(0), feature.std(0)
+        std[std < 1e-6] = 1.0
+        radius, _ = _compute_radii(nodes, (feature - mean) / std, False)
+        sequential, serial_stats = _bridges(nodes, radius, False, sample_check=False, max_workers=1)
+        parallel, parallel_stats = _bridges(nodes, radius, False, sample_check=False, max_workers=4)
+        np.testing.assert_array_equal(parallel, sequential)
+        serial_stats.pop("worker_count")
+        parallel_stats.pop("worker_count")
+        self.assertEqual(parallel_stats, serial_stats)
 
     def test_live_rows_without_tag_id_are_not_counted(self):
         offline = pd.DataFrame([{

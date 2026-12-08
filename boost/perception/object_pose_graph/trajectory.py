@@ -11,8 +11,8 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from .common import (
-    OUTPUT_ROOT, InputError, check_data_root, code_commit, discover_trials,
-    load_or_create_manifest, read_json, stage_done, trial_output, verify_manifest,
+    MAX_WORKERS, OUTPUT_ROOT, InputError, check_data_root, code_commit, discover_trials,
+    load_or_create_manifest, process_map_ordered, read_json, stage_done, trial_output, verify_manifest,
     write_json_once, write_stage_done,
 )
 from .geometry import (
@@ -610,16 +610,28 @@ def run_p5() -> dict:
     delta = read_json(OUTPUT_ROOT / "delta.json")["result"]
     trials = discover_trials()
     results = {}
+    pending = []
     for trial in trials:
         check_data_root()
         rel = trial["rel"]
         if stage_done("P5", rel, manifest):
             results[rel] = read_json(trial_output(rel) / "P5.done.json")["result"]
             continue
-        if trial["missing"]:
-            result = {"trial": rel, "excluded": True, "missing": trial["missing"]}
-        else:
-            result = _trial_p5(trial, objects_cfg, camera_cfg, april_cfg, sim_cfg, int(delta["delta_ns"]))
-        write_stage_done("P5", rel, manifest, result)
+        pending.append((trial, manifest, objects_cfg, camera_cfg, april_cfg, sim_cfg, int(delta["delta_ns"])))
+    for rel, result in process_map_ordered(_p5_trial_worker, pending):
         results[rel] = result
-    return {"trial_count": len(trials), "results": results}
+    results = {trial["rel"]: results[trial["rel"]] for trial in trials}
+    return {"trial_count": len(trials), "results": results,
+            "worker_count": min(MAX_WORKERS, len(pending))}
+
+
+def _p5_trial_worker(task: tuple) -> tuple[str, dict]:
+    trial, manifest, objects_cfg, camera_cfg, april_cfg, sim_cfg, delta_ns = task
+    check_data_root()
+    rel = trial["rel"]
+    if trial["missing"]:
+        result = {"trial": rel, "excluded": True, "missing": trial["missing"]}
+    else:
+        result = _trial_p5(trial, objects_cfg, camera_cfg, april_cfg, sim_cfg, delta_ns)
+    write_stage_done("P5", rel, manifest, result)
+    return rel, result

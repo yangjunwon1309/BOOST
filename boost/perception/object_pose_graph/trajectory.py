@@ -307,7 +307,7 @@ def _fit_object(
             if not valid_static:
                 invalid_static_ranges.append({
                     "source_segment": int(source_segment), "start_ns": int(a), "end_ns": int(b),
-                    "reasons": reasons,
+                    "observations": len(selected), "inliers": len(inliers), "reasons": reasons,
                 })
                 continue
             idx = len(variables)
@@ -541,6 +541,8 @@ def _model_at(model: dict, time_ns: int, side: str, kin: G1Dex1Kinematics, serie
             return {"pose": pose, "source": "motion", "segment_id": f"motion_{motion['observations'][0]['motion_id']}", "covariance": covariance, "gap_s": gap}
     for invalid in model.get("invalid_static_ranges", []):
         if int(invalid["start_ns"]) <= time_ns < int(invalid["end_ns"]):
+            if int(invalid.get("observations", 0)) == 0:
+                return None
             before = [
                 v for v in model["variables"]
                 if v["kind"] == "static" and int(v["end_ns"]) <= int(invalid["start_ns"])
@@ -613,7 +615,8 @@ def _trial_p5(
     grasps = _raw_grasps(table)
     p4 = read_json(trial_output(rel) / "grasp_segments.json")
     events = p4["grasp_segments"]
-    observations = offline_observations(path, objects_cfg)
+    observation_gate_counts: dict[str, dict[str, int]] = {}
+    observations = offline_observations(path, objects_cfg, april_cfg, observation_gate_counts)
     k, dist = camera_parameters(april_cfg)
     ext = camera_cfg["head_camera"]["T_parent_cam"]
     t_parent_cam = transform_from_quat(_vec3(ext["xyz_m"]), np.asarray(ext["quat_wxyz"], dtype=np.float64))
@@ -634,11 +637,30 @@ def _trial_p5(
     object_models = {}
     for name, spec in objects_cfg["objects"].items():
         object_obs = [o for o in prepared if o["object"] == name]
+        object_gate_counts = observation_gate_counts.setdefault(name, {})
+        object_gate_counts["fk_available_observations"] = len(object_obs)
+        object_gate_counts["fk_unavailable_observations"] = (
+            object_gate_counts.get("accepted_detections", 0) - len(object_obs)
+        )
         object_to_tag = transform_from_quat(_vec3(spec["T_obj_tag"]["xyz_m"]), np.asarray(spec["T_obj_tag"]["quat_wxyz"], dtype=np.float64))
         object_models[name] = _fit_object(
             name, object_obs, events, row_ns, series, kin, object_to_tag, k, dist,
             support_z_median, spec["cad_path"],
         )
+        static_validation = object_models[name].get("static_validation", [])
+        object_gate_counts.update({
+            "static_segments": len(static_validation),
+            "zero_observation_static_segments": sum(int(item["observations"]) == 0 for item in static_validation),
+            "static_segments_inliers_lt_3": sum(int(item["inliers"]) < 3 for item in static_validation),
+            "static_segments_support_z_outside_0.10m": sum(
+                "support_z_outside_global_median_0.10m" in item["reasons"] for item in static_validation
+            ),
+            "static_segments_depth_outside_0.2_1.5m": sum(
+                "depth_outside_0.2_1.5m" in item["reasons"] for item in static_validation
+            ),
+            "motion_segments": len(object_models[name].get("motions", [])),
+            "motion_observations": sum(len(item["observations"]) for item in object_models[name].get("motions", [])),
+        })
 
     rows = []
     valid_rows = _row_valid(table)
@@ -700,6 +722,7 @@ def _trial_p5(
         "row_valid_count": int(valid_rows.sum()),
         "contact_agreement_fraction": {side: grasps[side]["contact_agreement_fraction"] for side in ("left", "right")},
         "objects": {name: _serialize_model(model) for name, model in object_models.items()},
+        "observation_gate_counts": observation_gate_counts,
         "imu_rotation_range_deg": _imu_rotation_range(table),
     }
     write_json_once(trial_output(rel) / "object_fit.json", fit_doc)

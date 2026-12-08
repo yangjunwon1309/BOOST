@@ -1,0 +1,17 @@
+object_pairs:                          # 물체–물체 상대 component (§10.1 11–12). [기준 물체, 대상 물체]
+  - [box, parcel_orange]               # [기준 물체, 대상 물체]
+objects:
+  box:
+    tag_id: 0
+    tag_size_m: 0.050
+    cad_path: boost/sim/mujoco/assets/box_parcel_room/photo_texture/box_cardboard.obj
+    T_obj_tag:
+      xyz_m: [-0.006740448, 0.003598938, 0.023850000]
+      quat_wxyz: [0.0, 1.0, 0.0, 0.0]
+    symmetry: {type: none}
+  parcel_orange:
+    tag_id: 1
+    tag_size_m: 0.050
+    cad_path: assets/objects/parcel_orange/parcel_orange.obj
+    T_obj_tag: {xyz_m: [0.0003, 0.0054, 0.0536], quat_wxyz: [0.0046, 0.7073, 0.7069, -0.0076]}
+    symmetry: {type: none}

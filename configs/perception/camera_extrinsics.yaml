@@ -1,0 +1,6 @@
+head_camera:
+  parent_link: torso_link
+  T_parent_cam:              # torso_link에서 본 카메라 광학 좌표계(OpenCV: x 오른쪽, y 아래, z 앞)
+    xyz_m: [0.092978839059, 0.017530000000, 0.465225339059]
+    quat_wxyz: [0.255707185749, -0.659252482101, 0.659252482101, -0.255707185749]
+  image_crop: [0, 0, 640, 480]

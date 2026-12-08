@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from boost.perception.object_pose_graph.common import OUTPUT_ROOT, check_data_root, discover_trials
-from boost.perception.object_pose_graph.geometry import inverse, quat_wxyz_to_matrix, transform, transform_from_quat
+from boost.perception.object_pose_graph.geometry import inverse, transform, transform_from_quat
 from boost.perception.object_pose_graph.kinematics import G1Dex1Kinematics, StateSeries
 from boost.perception.object_pose_graph.stages import tag_corners
 
@@ -159,59 +159,6 @@ def _second_ippe_check(u3: dict, trials_by_rel: dict, objects: dict, camera: dic
     }
 
 
-def _parcel_object_frame_up(u3: dict, trials_by_rel: dict, objects: dict, camera: dict, sim: dict) -> dict:
-    per_trial_vectors = {}
-    all_vectors = []
-    for trial_data in u3["results"]:
-        rel = trial_data["trial"]
-        trial = trials_by_rel[rel]
-        kin, series, t_parent_cam, obj_tag, observations = _row_and_pose_data(trial, objects, camera, sim)
-        delta_ns = int(json.loads((OUTPUT_ROOT / rel / "object_fit.json").read_text(encoding="utf-8"))["delta_ns"])
-        vectors = []
-        for value in trial_data["observations"]["after"]["parcel_orange"]:
-            item = observations.get((int(value["time_ns"]), int(objects["objects"]["parcel_orange"]["tag_id"])))
-            if item is None:
-                continue
-            pose = pose_from_item(item, int(value["time_ns"]) - delta_ns, kin, series, t_parent_cam, obj_tag["parcel_orange"])
-            if pose is None:
-                continue
-            up_object = pose[:3, :3].T @ np.array([0.0, 0.0, 1.0])
-            up_object /= np.linalg.norm(up_object)
-            vectors.append(up_object)
-            all_vectors.append(up_object)
-        if vectors:
-            mean_trial = np.mean(vectors, axis=0)
-            mean_trial /= np.linalg.norm(mean_trial)
-            per_trial_vectors[rel] = mean_trial
-    global_mean = np.mean(all_vectors, axis=0)
-    global_mean /= np.linalg.norm(global_mean)
-    trial_angles = [math.degrees(math.acos(float(np.clip(v @ global_mean, -1.0, 1.0)))) for v in per_trial_vectors.values()]
-
-    spec = objects["objects"]["parcel_orange"]
-    cad_path = Path(spec["cad_path"])
-    if not cad_path.is_absolute():
-        cad_path = ROOT / cad_path
-    mesh = trimesh.load(cad_path, force="mesh", process=False)
-    tag_center = np.asarray(spec["T_obj_tag"]["xyz_m"], dtype=np.float64).reshape(1, 3)
-    surface_point, _, face_id = trimesh.proximity.closest_point_naive(mesh, tag_center)
-    surface_normal = np.asarray(mesh.face_normals[int(face_id[0])], dtype=np.float64)
-    surface_normal /= np.linalg.norm(surface_normal)
-    angle = math.degrees(math.acos(float(np.clip(global_mean @ surface_normal, -1.0, 1.0))))
-    tag_normal = quat_wxyz_to_matrix(np.asarray(spec["T_obj_tag"]["quat_wxyz"], dtype=np.float64))[:, 2]
-    return {
-        "static_observation_count": len(all_vectors),
-        "trial_count": len(per_trial_vectors),
-        "mean_pelvis_up_in_object_frame": global_mean.tolist(),
-        "trial_to_global_mean_angle_deg_p50_p90_max": pstats(trial_angles),
-        "cad_tag_center_surface_point_object_m": surface_point[0].tolist(),
-        "cad_surface_normal_object": surface_normal.tolist(),
-        "tag_front_normal_object": tag_normal.tolist(),
-        "mean_up_to_cad_surface_normal_angle_deg": angle,
-        "mean_up_to_tag_front_normal_angle_deg": math.degrees(math.acos(float(np.clip(global_mean @ tag_normal, -1.0, 1.0)))),
-        "candidate_note": "T_obj_tag surface-normal alignment candidate only; no config change",
-    }
-
-
 def main() -> int:
     start = time.monotonic()
     check_data_root()
@@ -225,7 +172,7 @@ def main() -> int:
     result = {
         "yaw_delta_after_minus_before_mod_360": _yaw_supplement(u3),
         "box_second_ippe": _second_ippe_check(u3, trials_by_rel, objects, camera, april, sim),
-        "parcel_static_up_in_object_frame": _parcel_object_frame_up(u3, trials_by_rel, objects, camera, sim),
+        "parcel_tilt_interpretation": "physical tilt while setting the parcel down; descriptive only, no classification or correction",
         "worker_count": 1,
         "wall_time_s": time.monotonic() - start,
     }

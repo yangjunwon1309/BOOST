@@ -25,7 +25,7 @@ from boost.perception.object_pose_graph.kinematics import G1Dex1Kinematics, Stat
 
 RAW_NAME = "apriltag_head_offline.csv"
 UPRIGHT_NAME = "apriltag_head_offline_upright.csv"
-OUTPUT_PATH = OUTPUT_ROOT / "report/U3_orientation_gate.json"
+OUTPUT_PATH = OUTPUT_ROOT / "report/U3_orientation_gate.r1.json"
 
 
 def percentile(values, quantiles=(50, 90, 100)):
@@ -112,12 +112,18 @@ def collect_trial(trial: dict, objects: dict, camera: dict, sim: dict) -> dict:
                     "position_pelvis_m": pose[:3, 3].tolist(),
                     "yaw_deg": math.degrees(math.atan2(float(pose[1, 0]), float(pose[0, 0]))),
                 }
-    box = result["after"]["box"]["poses"]
-    box_positions = np.asarray([pose[:3, 3] for pose in box], dtype=np.float64) if box else np.empty((0, 3))
-    box_yaw = np.asarray([math.atan2(float(pose[1, 0]), float(pose[0, 0])) for pose in box], dtype=np.float64)
-    box_median = np.median(box_positions, axis=0).tolist() if len(box_positions) else None
-    yaw_center = math.atan2(float(np.mean(np.sin(box_yaw))), float(np.mean(np.cos(box_yaw)))) if len(box_yaw) else None
-    box_yaw_median = float(math.degrees(yaw_center)) if yaw_center is not None else None
+    box_summary = {}
+    for mode in ("before", "after"):
+        box = result[mode]["box"]["poses"]
+        box_positions = np.asarray([pose[:3, 3] for pose in box], dtype=np.float64) if box else np.empty((0, 3))
+        box_yaw = np.asarray([math.atan2(float(pose[1, 0]), float(pose[0, 0])) for pose in box], dtype=np.float64)
+        box_median = np.median(box_positions, axis=0).tolist() if len(box_positions) else None
+        yaw_center = math.atan2(float(np.mean(np.sin(box_yaw))), float(np.mean(np.cos(box_yaw)))) if len(box_yaw) else None
+        box_summary[mode] = {
+            "observation_count": len(box),
+            "median_position_pelvis_m": box_median,
+            "median_yaw_deg": float(math.degrees(yaw_center)) if yaw_center is not None else None,
+        }
     return {
         "trial": rel,
         "observation_pose_count": {mode: {name: len(values["poses"]) for name, values in per_object.items()}
@@ -125,8 +131,7 @@ def collect_trial(trial: dict, objects: dict, camera: dict, sim: dict) -> dict:
         "up_cos": {mode: {name: values["up_cos"] for name, values in per_object.items()}
                    for mode, per_object in result.items()},
         "parcel_initial": parcel_initial,
-        "box_median_position_pelvis_m": box_median,
-        "box_median_yaw_deg": box_yaw_median,
+        "box_median_by_mode": box_summary,
     }
 
 
@@ -172,23 +177,26 @@ def aggregate(trial_results: list[dict]) -> dict:
             "fraction": float(np.mean(y_negative)) if y_negative else None,
         }
 
-    box_positions = np.asarray([trial["box_median_position_pelvis_m"] for trial in trial_results if trial["box_median_position_pelvis_m"] is not None], dtype=np.float64)
-    box_yaws = np.asarray([trial["box_median_yaw_deg"] for trial in trial_results if trial["box_median_yaw_deg"] is not None], dtype=np.float64)
-    box_position_distance = np.linalg.norm(box_positions - np.median(box_positions, axis=0), axis=1) if len(box_positions) else []
-    pairwise_box = pdist(box_positions) if len(box_positions) > 1 else []
-    pairwise_yaw = []
-    for i in range(len(box_yaws)):
-        for j in range(i + 1, len(box_yaws)):
-            delta = abs(float(box_yaws[i] - box_yaws[j])) % 360.0
-            pairwise_yaw.append(min(delta, 360.0 - delta))
-    box_summary = {
-        "trial_count": len(box_positions),
-        "trial_median_position_m": np.median(box_positions, axis=0).tolist() if len(box_positions) else None,
-        "distance_from_overall_median_m_p50_p90_max": percentile(box_position_distance),
-        "pairwise_trial_distance_m_p50_p90_max": percentile(pairwise_box),
-        "pairwise_yaw_difference_deg_p50_p90_max": percentile(pairwise_yaw),
-        "expected_median_distance_m_max": 0.020,
-    }
+    box_summary = {}
+    for mode in ("before", "after"):
+        box_rows = [trial["box_median_by_mode"][mode] for trial in trial_results if trial["box_median_by_mode"][mode]["median_position_pelvis_m"] is not None]
+        box_positions = np.asarray([row["median_position_pelvis_m"] for row in box_rows], dtype=np.float64)
+        box_yaws = np.asarray([row["median_yaw_deg"] for row in box_rows], dtype=np.float64)
+        box_position_distance = np.linalg.norm(box_positions - np.median(box_positions, axis=0), axis=1) if len(box_positions) else []
+        pairwise_box = pdist(box_positions) if len(box_positions) > 1 else []
+        pairwise_yaw = []
+        for i in range(len(box_yaws)):
+            for j in range(i + 1, len(box_yaws)):
+                delta = abs(float(box_yaws[i] - box_yaws[j])) % 360.0
+                pairwise_yaw.append(min(delta, 360.0 - delta))
+        box_summary[mode] = {
+            "trial_count": len(box_positions),
+            "trial_median_position_m": np.median(box_positions, axis=0).tolist() if len(box_positions) else None,
+            "distance_from_overall_median_m_p50_p90_max": percentile(box_position_distance),
+            "pairwise_trial_distance_m_p50_p90_max": percentile(pairwise_box),
+            "pairwise_yaw_difference_deg_p50_p90_max": percentile(pairwise_yaw),
+            "expected_median_distance_m_max": 0.020,
+        }
     up_gate_passed = all(modes["after"][name]["up_fraction"] is not None and modes["after"][name]["up_fraction"] >= 0.90 for name in ("box", "parcel_orange"))
     parcel_y_gate_passed = parcel_y["after"]["fraction"] is not None and parcel_y["after"]["fraction"] >= 0.90
     return {

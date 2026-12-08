@@ -121,6 +121,29 @@ def _p2_pose_rows(by_side: dict, key: str) -> list[list[object]]:
     return rows
 
 
+def _p4_side_summary(result: dict, side: str) -> tuple[int, int, int, list[float | None]]:
+    events = [event for event in result.get("grasp_segments", []) if event.get("arm") == side]
+    held = sum(event.get("t_e_ns") is not None and bool(event.get("held_object")) for event in events)
+    empty = sum(bool(event.get("empty_grasp")) for event in events)
+    distances = [
+        float(event["nearest_surface_distance_m"]) * 1000.0
+        for event in events if event.get("nearest_surface_distance_m") is not None
+    ]
+    return len(events), int(held), int(empty), percentiles(distances, (50, 90, 100))
+
+
+def _p4_report_row(rel: str, side: str, current: dict, previous: dict | None) -> list[object]:
+    summary = _p4_side_summary(current, side)
+    previous_summary = _p4_side_summary(previous, side) if previous is not None else None
+    return [
+        rel, side, *summary[:3], "/".join(_fmt(x) for x in summary[3]),
+        current.get("contact_agreement_fraction", {}).get(side),
+        previous_summary[1] if previous_summary else None,
+        previous_summary[2] if previous_summary else None,
+        "/".join(_fmt(x) for x in previous_summary[3]) if previous_summary else "—",
+    ]
+
+
 def _build_report(started: float) -> str:
     manifest = read_json(OUTPUT_ROOT / "inputs_manifest.json")
     trials = sorted(manifest["trials"])
@@ -131,8 +154,13 @@ def _build_report(started: float) -> str:
     })
     p2_summary = read_json(OUTPUT_ROOT / "P2_summary.json")["result"]
     p4 = {rel: _read_stage("P4", rel) for rel in trials if (OUTPUT_ROOT / rel / "P4.done.json").exists()}
+    p4_r1 = {
+        rel: read_json(OUTPUT_ROOT / rel / "P4.r1/P4.done.json")["result"]
+        for rel in trials if (OUTPUT_ROOT / rel / "P4.r1/P4.done.json").is_file()
+    }
     p6 = {rel: _read_stage("P6", rel) for rel in trials if (OUTPUT_ROOT / rel / "P6.done.json").exists()}
     delta = read_json(OUTPUT_ROOT / "delta.json")["result"]
+    p1_r1 = read_json(OUTPUT_ROOT / "P1.r1/delta.json")["result"] if (OUTPUT_ROOT / "P1.r1/delta.json").is_file() else {}
     p6_summary = read_json(OUTPUT_ROOT / "P6_summary.json")["result"]
     graph = read_json(OUTPUT_ROOT / "graph/tau_kappa.json")["result"]
     graph_b = read_json(OUTPUT_ROOT / "graph/graph_B_stats.json")
@@ -163,8 +191,37 @@ def _build_report(started: float) -> str:
         name: {key: count / max(1, sum(counts.values())) for key, count in counts.items()}
         for name, counts in pass_counts.items()
     }
+    diagnostic_d_path = OUTPUT_ROOT / "report/diagnostic_D.md"
+    diagnostic_d = diagnostic_d_path.read_text(encoding="utf-8").splitlines() if diagnostic_d_path.is_file() else []
+    diagnostic_d2d4_path = OUTPUT_ROOT / "report/diagnostic_D2D4_post_P4P1.md"
+    diagnostic_d2d4 = diagnostic_d2d4_path.read_text(encoding="utf-8").splitlines() if diagnostic_d2d4_path.is_file() else []
+    p4_distances = [
+        float(event["nearest_surface_distance_m"]) * 1000.0
+        for result in p4.values() for event in result.get("grasp_segments", [])
+        if event.get("nearest_surface_distance_m") is not None
+    ]
+    p4_r1_distances = [
+        float(event["nearest_surface_distance_m"]) * 1000.0
+        for result in p4_r1.values() for event in result.get("grasp_segments", [])
+        if event.get("nearest_surface_distance_m") is not None
+    ]
+    p4_overview = []
+    for label, values, distances in (("current", p4, p4_distances), ("P4.r1", p4_r1, p4_r1_distances)):
+        events = [event for result in values.values() for event in result.get("grasp_segments", [])]
+        held = sum(event.get("t_e_ns") is not None and bool(event.get("held_object")) for event in events)
+        empty = sum(bool(event.get("empty_grasp")) for event in events)
+        missing_distance = sum(event.get("nearest_surface_distance_m") is None for event in events)
+        p4_overview.append([
+            label, len(events), int(held), int(empty), int(missing_distance),
+            "/".join(_fmt(x) for x in percentiles(distances, (10, 50, 90, 100))),
+        ])
+    p1_r1_costs = dict(zip(p1_r1.get("offsets_ms", []), p1_r1.get("costs", [])))
     lines = [
         "# BOOST object pose graph v1 report",
+        "",
+        *diagnostic_d,
+        "",
+        *diagnostic_d2d4,
         "",
         "## §2 recorded CAD values and requested changes",
         "",
@@ -237,9 +294,13 @@ def _build_report(started: float) -> str:
         "",
         "## P1 δ search",
         "",
-        f"δ ns: {delta['delta_ns']}; δ ms: {delta['delta_ms']}",
+        (f"δ ns: {delta['delta_ns']}; δ ms: {delta['delta_ms']}" if delta.get("delta_ns") is not None
+         else f"δ: not estimated; eligible held observations: {delta.get('eligible_observation_count', 0)}; P1.r1 δ ms: {p1_r1.get('delta_ms')}"),
         "",
-        *_table(["δ ms", "Cauchy fit cost"], [[x, y] for x, y in zip(delta["offsets_ms"], delta["costs"])]),
+        *_table(
+            ["δ ms", "current Cauchy fit cost", "P1.r1 Cauchy fit cost"],
+            [[x, y, p1_r1_costs.get(x)] for x, y in zip(delta["offsets_ms"], delta["costs"])],
+        ),
         "",
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"720\" height=\"280\" viewBox=\"0 0 720 280\">",
         "<polyline fill=\"none\" stroke=\"#174ea6\" stroke-width=\"2\" points=\"" + " ".join(
@@ -297,13 +358,17 @@ def _build_report(started: float) -> str:
         "## P4 grasp segments",
         "",
         *_table(
-            ["trial", "arm", "segments", "held segments", "empty grasps", "hand_json contact agreement"],
-            [[rel, side, len([e for e in result.get("grasp_segments", []) if e.get("arm") == side]),
-              sum(e.get("arm") == side and e.get("t_e_ns") is not None and bool(e.get("held_object")) for e in result.get("grasp_segments", [])),
-              sum(e.get("arm") == side and bool(e.get("empty_grasp")) for e in result.get("grasp_segments", [])),
-              result.get("contact_agreement_fraction", {}).get(side)]
+            ["result", "segments", "held", "empty", "missing distance", "nearest surface distance p10/p50/p90/max mm"],
+            p4_overview,
+        ),
+        "",
+        *_table(
+            ["trial", "arm", "segments", "held", "empty", "nearest distance p50/p90/max mm", "hand_json contact agreement", "P4.r1 held", "P4.r1 empty", "P4.r1 nearest p50/p90/max mm"],
+            [_p4_report_row(rel, side, result, p4_r1.get(rel))
              for rel, result in p4.items() if not result.get("excluded") for side in ("left", "right")],
         ),
+        "",
+        "P5–P7 execution status: not recalculated after the P4 zero-held gate; existing stage outputs remain in place.",
         "",
         "## P5 / P6 trajectory and hold-out metrics",
         "",

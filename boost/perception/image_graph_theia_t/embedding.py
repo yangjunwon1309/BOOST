@@ -324,7 +324,7 @@ def run_i1() -> dict:
             OUTPUT_ROOT / "emb" / stem.with_suffix(".done.json"),
         ])
     done_path = OUTPUT_ROOT / "I1.done.json"
-    if validate_done(done_path, signature, expected_outputs):
+    if done_path.is_file() and validate_done(done_path, signature, expected_outputs):
         return {"stage": "I1", "skipped": True}
 
     torch.cuda.reset_peak_memory_stats()

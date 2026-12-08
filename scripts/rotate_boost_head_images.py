@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Rotate all schema-v4 head JPEGs losslessly, with hash-based resume."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import multiprocessing
+import os
+import random
+import shutil
+import subprocess
+import tempfile
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from datetime import datetime, timezone
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+
+ROOT = Path("/home/yjw/BOOST")
+DATA_ROOT = Path("/media/yjw/Extreme SSD/box_parcel_orange")
+OUTPUT_ROOT = Path("/home/yjw/data/boost/derived/prep_v1")
+U0_PATH = OUTPUT_ROOT / "report/U0_preflight.json"
+CHECK_DIR = OUTPUT_ROOT / "report/head_rot_check"
+SUMMARY_PATH = OUTPUT_ROOT / "report/U1_rotation.json"
+MAX_WORKERS = 4
+JPEGTRAN = shutil.which("jpegtran")
+
+_STOP_EVENT = None
+
+
+class RotationError(RuntimeError):
+    pass
+
+
+def _hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _mount_check() -> None:
+    result = subprocess.run(
+        ["findmnt", "-T", str(DATA_ROOT), "-n", "-o", "TARGET"],
+        check=True, capture_output=True, text=True,
+    )
+    if result.stdout.strip() != "/media/yjw/Extreme SSD" or not DATA_ROOT.is_dir():
+        raise RotationError(f"DATA_ROOT mount unavailable: {DATA_ROOT}")
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _write_json_atomic(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent,
+        prefix=f".{path.name}.", suffix=".tmp", delete=False,
+    ) as stream:
+        temporary = Path(stream.name)
+        json.dump(value, stream, separators=(",", ":"), ensure_ascii=False)
+        stream.write("\n")
+        stream.flush()
+    os.replace(temporary, path)
+
+
+def _head_files(trial: Path) -> list[Path]:
+    with (trial / "images_index.csv").open(newline="", encoding="utf-8") as stream:
+        indexed = [trial / row["file"] for row in csv.DictReader(stream) if row.get("camera") == "head"]
+    actual = sorted(
+        path for path in (trial / "images/head").rglob("*")
+        if path.is_file() and path.suffix.lower() in (".jpg", ".jpeg")
+    )
+    if len(indexed) != len(set(indexed)) or set(indexed) != set(actual):
+        raise RotationError(f"head image index/file mismatch: {trial.name}")
+    return sorted(actual, key=lambda path: str(path.relative_to(trial)))
+
+
+def _save_manifest(manifest_path: Path, manifest: dict) -> None:
+    _write_json_atomic(manifest_path, manifest)
+
+
+def _prepare_trial(trial_name: str) -> dict:
+    _mount_check()
+    trial = DATA_ROOT / trial_name
+    manifest_path = trial / "head_orientation_manifest.json"
+    orientation_path = trial / "head_orientation.json"
+    files = _head_files(trial)
+    if not files:
+        raise RotationError(f"no head JPEGs in {trial_name}")
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        recorded = manifest.get("images", [])
+        names = [str(path.relative_to(trial)) for path in files]
+        if manifest.get("trial") != trial_name or [entry.get("file") for entry in recorded] != names:
+            raise RotationError(f"orientation manifest file list differs: {manifest_path}")
+        for path, entry in zip(files, recorded):
+            current = _hash_file(path)
+            if current != entry.get("sha256_before") and current != entry.get("sha256_after"):
+                raise RotationError(f"current SHA-256 matches neither manifest hash: {path}")
+        return {"trial": trial_name, "image_count": len(files), "manifest_created": False}
+    if orientation_path.exists():
+        raise RotationError(f"orientation metadata exists without manifest: {orientation_path}")
+    manifest = {
+        "trial": trial_name,
+        "images": [
+            {
+                "file": str(path.relative_to(trial)),
+                "sha256_before": _hash_file(path),
+                "sha256_after": None,
+            }
+            for path in files
+        ],
+        "pixel_check": None,
+        "completed": False,
+    }
+    _save_manifest(manifest_path, manifest)
+    return {"trial": trial_name, "image_count": len(files), "manifest_created": True}
+
+
+def _configure_worker(stop_event) -> None:
+    global _STOP_EVENT
+    _STOP_EVENT = stop_event
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[name] = "1"
+    cv2.setNumThreads(1)
+
+
+def _stop_requested() -> bool:
+    return _STOP_EVENT is not None and _STOP_EVENT.is_set()
+
+
+def _jpegtran_to_file(source: Path, destination: Path) -> None:
+    result = subprocess.run(
+        [JPEGTRAN, "-rotate", "180", "-perfect", "-copy", "all", "-outfile", str(destination), str(source)],
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RotationError(f"jpegtran -perfect failed at {source}: {stderr}")
+
+
+def _jpegtran_to_memory(source: Path) -> bytes:
+    result = subprocess.run(
+        [JPEGTRAN, "-rotate", "180", "-perfect", "-copy", "all", str(source)],
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RotationError(f"pixel validation jpegtran failed at {source}: {stderr}")
+    return result.stdout
+
+
+def _decode_jpeg(data: bytes) -> np.ndarray:
+    image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise RotationError("OpenCV failed to decode JPEG bytes")
+    return image
+
+
+def _pixel_check(trial: Path, files: list[Path]) -> dict:
+    selected = sorted(random.SystemRandom().sample(files, 5), key=lambda path: str(path))
+    rows = []
+    max_difference = 0
+    for path in selected:
+        _mount_check()
+        after_bytes = path.read_bytes()
+        recovered_before_bytes = _jpegtran_to_memory(path)
+        after = _decode_jpeg(after_bytes)
+        recovered_before = _decode_jpeg(recovered_before_bytes)
+        expected_after = cv2.rotate(recovered_before, cv2.ROTATE_180)
+        if after.shape != expected_after.shape:
+            raise RotationError(f"pixel dimensions differ after recovery: {path}")
+        difference = int(np.max(np.abs(after.astype(np.int16) - expected_after.astype(np.int16))))
+        max_difference = max(max_difference, difference)
+        rows.append({"file": str(path.relative_to(trial)), "max_abs_pixel_difference": difference})
+        if difference > 2:
+            raise RotationError(f"pixel round-trip difference {difference} > 2 at {path}")
+    return {"files": rows, "max_abs_pixel_difference": max_difference}
+
+
+def _write_orientation(trial: Path, applied_at: str) -> None:
+    orientation = {
+        "images": "upright (rot180 applied)",
+        "applied_at": applied_at,
+        "apriltag_head_offline.csv": "raw stream coords, crop [0,0,640,480]",
+        "apriltag_head_offline_upright.csv": "upright coords, crop [640,0,1280,480]",
+    }
+    _write_json_atomic(trial / "head_orientation.json", orientation)
+
+
+def _rotate_trial(trial_name: str) -> dict:
+    if _stop_requested():
+        raise RotationError("stopped after another trial failed")
+    _mount_check()
+    trial = DATA_ROOT / trial_name
+    manifest_path = trial / "head_orientation_manifest.json"
+    if not manifest_path.is_file():
+        raise RotationError(f"refusing to rotate without manifest: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    files = _head_files(trial)
+    entries = manifest.get("images", [])
+    if [entry.get("file") for entry in entries] != [str(path.relative_to(trial)) for path in files]:
+        raise RotationError(f"orientation manifest file list differs: {manifest_path}")
+    started = time.monotonic()
+    rotated = 0
+    skipped_after = 0
+    for index, (path, entry) in enumerate(zip(files, entries), 1):
+        if _stop_requested():
+            raise RotationError(f"stopped after another trial failed: {path}")
+        if index % 25 == 1:
+            _mount_check()
+        current_hash = _hash_file(path)
+        before_hash = entry.get("sha256_before")
+        after_hash = entry.get("sha256_after")
+        if after_hash and current_hash == after_hash:
+            skipped_after += 1
+            continue
+        if current_hash != before_hash:
+            raise RotationError(f"current SHA-256 matches neither before nor after at {path}")
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f".{path.name}.", suffix=".rot180.tmp", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+        try:
+            _jpegtran_to_file(path, temporary)
+            output_hash = _hash_file(temporary)
+            if after_hash and output_hash != after_hash:
+                raise RotationError(f"rotated SHA-256 differs from saved after hash at {path}")
+            if not after_hash:
+                entry["sha256_after"] = output_hash
+                _save_manifest(manifest_path, manifest)
+            _mount_check()
+            if _hash_file(path) != before_hash:
+                raise RotationError(f"source SHA-256 changed before atomic replacement: {path}")
+            os.replace(temporary, path)
+            if _hash_file(path) != entry["sha256_after"]:
+                raise RotationError(f"post-replacement SHA-256 mismatch: {path}")
+            rotated += 1
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+        if index % 100 == 0:
+            print(f"{trial_name}: processed {index}/{len(files)}", flush=True)
+
+    if any(not entry.get("sha256_after") for entry in entries):
+        raise RotationError(f"after hashes remain unset in {manifest_path}")
+    if not manifest.get("pixel_check"):
+        manifest["pixel_check"] = _pixel_check(trial, files)
+    applied_at = manifest.get("applied_at") or _utc_now()
+    manifest["applied_at"] = applied_at
+    manifest["completed"] = True
+    manifest["completed_at"] = _utc_now()
+    _save_manifest(manifest_path, manifest)
+    orientation_path = trial / "head_orientation.json"
+    if orientation_path.exists():
+        saved = json.loads(orientation_path.read_text(encoding="utf-8"))
+        expected = {
+            "images": "upright (rot180 applied)",
+            "applied_at": applied_at,
+            "apriltag_head_offline.csv": "raw stream coords, crop [0,0,640,480]",
+            "apriltag_head_offline_upright.csv": "upright coords, crop [640,0,1280,480]",
+        }
+        if saved != expected:
+            raise RotationError(f"orientation metadata differs: {orientation_path}")
+    else:
+        _write_orientation(trial, applied_at)
+    return {
+        "trial": trial_name,
+        "image_count": len(files),
+        "rotated_count": rotated,
+        "skipped_after_count": skipped_after,
+        "pixel_check": manifest["pixel_check"],
+        "wall_time_s": time.monotonic() - started,
+    }
+
+
+def _parallel(worker, trial_names: list[str], *, stop_on_error: bool) -> list[dict]:
+    context = multiprocessing.get_context("fork")
+    stop_event = context.Event()
+    results = []
+    with ProcessPoolExecutor(
+        max_workers=min(MAX_WORKERS, len(trial_names)),
+        mp_context=context,
+        initializer=_configure_worker,
+        initargs=(stop_event,),
+    ) as pool:
+        futures = {pool.submit(worker, name): name for name in trial_names}
+        for future in as_completed(futures):
+            try:
+                results.append(future.result())
+            except Exception:
+                if stop_on_error:
+                    stop_event.set()
+                    for pending in futures:
+                        pending.cancel()
+                    raise
+                raise
+    return sorted(results, key=lambda item: item["trial"])
+
+
+def _save_after_samples() -> list[dict]:
+    import csv
+
+    trials = sorted(
+        (path for path in DATA_ROOT.glob("path_wrist_experiment_*") if path.is_dir()),
+        key=lambda path: int(path.name.rsplit("_", 1)[1]),
+    )
+    selected = (trials[0], trials[len(trials) // 2], trials[-1])
+    results = []
+    for trial in selected:
+        with (trial / "images_index.csv").open(newline="", encoding="utf-8") as stream:
+            rows = [row for row in csv.DictReader(stream) if row.get("camera") == "head"]
+        rows.sort(key=lambda row: int(row["sequence"]))
+        source = trial / rows[0]["file"]
+        target = CHECK_DIR / f"{trial.name}_after.png"
+        if target.exists():
+            image = cv2.imread(str(target), cv2.IMREAD_COLOR)
+            if image is None or image.shape[:2] != (480, 1280):
+                raise RotationError(f"invalid saved after sample: {target}")
+        else:
+            image = cv2.imread(str(source), cv2.IMREAD_COLOR)
+            if image is None or image.shape[:2] != (480, 1280):
+                raise RotationError(f"failed to decode rotated sample: {source}")
+            if not cv2.imwrite(str(target), image):
+                raise RotationError(f"failed to save after sample: {target}")
+        results.append({"trial": trial.name, "file": str(source.relative_to(trial)), "path": str(target)})
+    return results
+
+
+def main() -> None:
+    if not JPEGTRAN:
+        raise RotationError("jpegtran is required")
+    _mount_check()
+    preflight = json.loads(U0_PATH.read_text(encoding="utf-8"))
+    if preflight.get("trial_count") != 101 or preflight.get("dimension_mismatch_count") != 0 or preflight.get("read_error_count") != 0:
+        raise RotationError(f"U0 preflight did not pass: {U0_PATH}")
+    if SUMMARY_PATH.exists():
+        raise RotationError(f"refusing to overwrite completed U1 output: {SUMMARY_PATH}")
+    trial_names = [item["trial"] for item in preflight["trials"]]
+    if len(trial_names) != 101:
+        raise RotationError(f"U0 trial list length differs: {len(trial_names)}")
+
+    prepared = _parallel(_prepare_trial, trial_names, stop_on_error=False)
+    for name in trial_names:
+        if not (DATA_ROOT / name / "head_orientation_manifest.json").is_file():
+            raise RotationError(f"manifest preparation incomplete before rotation: {name}")
+    rotation_started = time.monotonic()
+    rotated_results = _parallel(_rotate_trial, trial_names, stop_on_error=True)
+    after_samples = _save_after_samples()
+    summary = {
+        "trial_count": len(trial_names),
+        "worker_count": min(MAX_WORKERS, len(trial_names)),
+        "image_count": sum(item["image_count"] for item in rotated_results),
+        "rotated_count": sum(item["rotated_count"] for item in rotated_results),
+        "skipped_after_count": sum(item["skipped_after_count"] for item in rotated_results),
+        "rotation_wall_time_s": time.monotonic() - rotation_started,
+        "pixel_check_sample_count": sum(len(item["pixel_check"]["files"]) for item in rotated_results),
+        "pixel_check_max_abs_difference": max(item["pixel_check"]["max_abs_pixel_difference"] for item in rotated_results),
+        "before_after_samples": after_samples,
+        "trials": rotated_results,
+    }
+    _write_json_atomic(SUMMARY_PATH, summary)
+    print(json.dumps(summary, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()

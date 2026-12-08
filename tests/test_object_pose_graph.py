@@ -4,7 +4,7 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
@@ -14,8 +14,10 @@ from boost.perception.object_pose_graph.geometry import (
     axial_normalize, inverse, perturb_right, rotation_distance, transform,
 )
 from boost.perception.object_pose_graph.graph import _bridges, _compute_radii, _feature_vector, _pair_components
+from boost.perception.object_pose_graph.common import signature_matches_inputs
 from boost.perception.object_pose_graph.preprocess import _tag_counts
 from boost.perception.object_pose_graph.stages import _fk_candidate_pass, camera_parameters, project_tag
+from boost.perception.object_pose_graph.stages import _delta_trial_costs
 from boost.perception.object_pose_graph.trajectory import _fit_pose
 
 
@@ -137,6 +139,58 @@ class ObjectPoseGraphTests(unittest.TestCase):
                 result = _tag_counts(offline_path, objects, april_cfg, live_path)
         self.assertEqual(result["live_detection_counts"], {"head_camera:0": 1})
         self.assertEqual(result["offline_live_same_capture_match_count"], 1)
+
+    def test_p1_uses_trial_row_times_for_speed_alignment(self):
+        import boost.perception.object_pose_graph.stages as stages
+
+        table = pd.DataFrame({
+            "recorded_monotonic_ns": [1_000_000_000, 2_000_000_000, 3_000_000_000],
+            "robot_state_age_ms": [0.0, 0.0, 0.0],
+        })
+        event = {"t_e_ns": 1_500_000_000, "t_r_ns": 2_500_000_000}
+        observations = [
+            {"object": "box", "t_img_ns": 2_000_000_000},
+            {"object": "box", "t_img_ns": 2_100_000_000},
+        ]
+        kin = MagicMock()
+        kin.at.return_value = None
+        with (
+            patch.object(stages, "check_data_root"),
+            patch.object(stages, "_csv", return_value=table),
+            patch.object(stages.StateSeries, "from_table", return_value=object()),
+            patch.object(stages, "segment_grasps", return_value={
+                "left": {"events": [event]}, "right": {"events": []},
+            }),
+            patch.object(stages, "offline_observations", return_value=observations),
+            patch.object(stages, "_row_hand_speed", return_value={
+                "left": np.full(3, 0.08), "right": np.full(3, 0.08),
+            }),
+            patch.object(stages, "G1Dex1Kinematics", return_value=kin),
+            patch.object(stages, "camera_parameters", return_value=(np.eye(3), np.zeros(5))),
+            patch.object(stages, "_speed_at", wraps=stages._speed_at) as speed_at,
+        ):
+            result = _delta_trial_costs(
+                {"rel": "tiny_trial", "path": Path("/unused"), "missing": []},
+                {"objects": {"box": {"tag_size_m": 0.05}}},
+                {"head_camera": {"T_parent_cam": {"xyz_m": [0, 0, 0], "quat_wxyz": [1, 0, 0, 0]}}},
+                {}, {},
+            )
+        expected_row_times = np.asarray([1_000_000_000, 2_000_000_000, 3_000_000_000], dtype=np.int64)
+        self.assertEqual(result["held_event_count"], 1)
+        self.assertEqual(len(result["costs"]), 33)
+        self.assertGreater(speed_at.call_count, 0)
+        for call in speed_at.call_args_list:
+            np.testing.assert_array_equal(call.args[0], expected_row_times)
+
+    def test_resume_signature_ignores_code_commit_only(self):
+        expected = {
+            "trial": "trial-a", "input_hashes": {"data.csv": "a"},
+            "configuration_sha256": "cfg", "code_commit": "new",
+        }
+        saved = {**expected, "code_commit": "old"}
+        self.assertTrue(signature_matches_inputs(saved, expected))
+        saved["input_hashes"] = {"data.csv": "changed"}
+        self.assertFalse(signature_matches_inputs(saved, expected))
 
 
 if __name__ == "__main__":

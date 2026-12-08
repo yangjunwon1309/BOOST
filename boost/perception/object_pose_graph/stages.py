@@ -24,6 +24,7 @@ from .common import (
     load_yaml,
     read_json,
     stage_done,
+    signature_matches_inputs,
     trial_output,
     verify_manifest,
     write_json_once,
@@ -193,6 +194,7 @@ def _delta_trial_costs(trial: dict, objects_cfg: dict, camera_cfg: dict, april_c
     rel, path = trial["rel"], trial["path"]
     check_data_root()
     table = _csv(path / "data.csv")
+    row_ns = row_times(table).astype(np.int64)
     series = StateSeries.from_table(table)
     grasps = segment_grasps(table)
     events = [(side, event) for side in ("left", "right") for event in grasps[side]["events"] if event.get("t_e_ns") is not None]
@@ -271,8 +273,8 @@ def run_p1() -> dict:
     }
     if delta_path.exists():
         saved = read_json(delta_path)
-        if saved.get("signature") != signature:
-            raise InputError("delta.json signature differs; use prep_v2 per §12")
+        if not signature_matches_inputs(saved.get("signature", {}), signature):
+            raise InputError("delta.json input/configuration hashes differ; use prep_v2 per §12")
         return saved["result"]
     offsets = list(range(-80, 81, 5))
     total = np.zeros(len(offsets), dtype=np.float64)

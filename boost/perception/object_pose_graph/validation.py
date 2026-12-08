@@ -14,7 +14,7 @@ from scipy.spatial.transform import Rotation
 
 from .common import (
     OUTPUT_ROOT, InputError, check_data_root, code_commit, discover_trials, load_or_create_manifest,
-    percentiles, read_json, stage_done, trial_output, verify_manifest,
+    percentiles, read_json, signature_matches_inputs, stage_done, trial_output, verify_manifest,
     write_json_once, write_stage_done,
 )
 from .geometry import inverse, interpolate_transform, perturb_right, rotation_distance, transform_from_quat
@@ -456,8 +456,14 @@ def run_p6() -> dict:
     }
     if summary_path.exists():
         saved = read_json(summary_path)
-        if saved.get("signature") != summary_signature:
-            raise InputError("P6 summary signature differs; use prep_v2 per §12")
+        if not signature_matches_inputs(saved.get("signature", {}), summary_signature):
+            raise InputError("P6 summary input/configuration hashes differ; use prep_v2 per §12")
+        missing_overlays = [
+            item.get("path") for item in saved.get("result", {}).get("overlay_paths", [])
+            if not Path(item.get("path", "")).is_file()
+        ]
+        if missing_overlays:
+            raise InputError(f"P6 overlay artifacts are missing: {missing_overlays}")
         return saved["result"]
     objects_cfg, camera_cfg, april_cfg, sim_cfg = configs()
     delta_ns = int(read_json(OUTPUT_ROOT / "delta.json")["result"]["delta_ns"])

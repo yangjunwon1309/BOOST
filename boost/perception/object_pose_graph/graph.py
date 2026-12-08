@@ -13,7 +13,7 @@ from scipy.spatial.transform import Rotation
 
 from .common import (
     OUTPUT_ROOT, InputError, check_data_root, code_commit, discover_trials, load_or_create_manifest,
-    load_yaml, percentiles, read_json, stage_done, trial_output, verify_manifest,
+    load_yaml, percentiles, read_json, signature_matches_inputs, stage_done, trial_output, verify_manifest,
     write_json_once, write_stage_done,
 )
 from .geometry import (
@@ -572,8 +572,8 @@ def run_p7() -> dict:
     existing = [str(path) for path in expected_outputs if path.exists()]
     if len(existing) == len(expected_outputs):
         saved = json.loads((graph_dir / "tau_kappa.json").read_text(encoding="utf-8"))
-        if saved.get("signature") != signature:
-            raise InputError("graph signature differs; use prep_v2 per §12")
+        if not signature_matches_inputs(saved.get("signature", {}), signature):
+            raise InputError("graph input/configuration hashes differ; use prep_v2 per §12")
         return saved["result"]
     if existing:
         raise InputError(f"refusing to overwrite graph artifacts: {existing}")

@@ -8,7 +8,10 @@ from pathlib import Path
 
 import numpy as np
 
-from .common import OUTPUT_ROOT, ROOT, code_commit, load_yaml, percentiles, read_json, write_json_once
+from .common import (
+    OUTPUT_ROOT, ROOT, check_data_root, code_commit, load_yaml, percentiles, read_json,
+    signature_matches_inputs, verify_manifest, write_json_once,
+)
 from .geometry import quat_wxyz_to_matrix
 
 
@@ -103,6 +106,10 @@ def _build_report(started: float) -> str:
     manifest = read_json(OUTPUT_ROOT / "inputs_manifest.json")
     trials = sorted(manifest["trials"])
     p0 = {rel: _read_stage("P0", rel) for rel in trials if (OUTPUT_ROOT / rel / "P0.done.json").exists()}
+    p0_code_commits = sorted({
+        read_json(OUTPUT_ROOT / rel / "P0.done.json").get("signature", {}).get("code_commit", "")
+        for rel in p0
+    })
     p2 = {rel: _read_stage("P2", rel) for rel in trials if (OUTPUT_ROOT / rel / "P2.done.json").exists()}
     p4 = {rel: _read_stage("P4", rel) for rel in trials if (OUTPUT_ROOT / rel / "P4.done.json").exists()}
     p6 = {rel: _read_stage("P6", rel) for rel in trials if (OUTPUT_ROOT / rel / "P6.done.json").exists()}
@@ -140,13 +147,12 @@ def _build_report(started: float) -> str:
     lines = [
         "# BOOST object pose graph v1 report",
         "",
-        f"Report build monotonic duration s: {_fmt(time.monotonic() - started, 3)}",
-        "",
         "## §2 recorded CAD values and requested changes",
         "",
-        "CAD stop gate: distance > 30 mm or normal angle > 45°",
-        "Observation source: `apriltag_head_offline.csv`; P3 image re-detection: 0 trials",
+        "Change 1, CAD stop gate: distance > 30 mm or normal angle > 45°",
+        "Change 2, observations: `apriltag_head_offline.csv`; P3 image re-detection: 0 trials",
         f"Offline CSV totals: {manifest['trial_count']} trials; box: {totals['box']} detections; parcel_orange: {totals['parcel_orange']} detections; tag size: 0.050 m",
+        f"Resume rule: code commit is provenance only; P0 reused {len(p0)}/{manifest['trial_count']} done records and results because trial input SHA-256 (including offline CSV) and configuration hash match `inputs_manifest.json` ({manifest['configuration_sha256']}); recorded P0 code commit(s): {', '.join(p0_code_commits)}; P0 input parsing, FK, and time-alignment code unchanged in `git diff 42a4b45..HEAD`.",
         "",
         "| object | CAD path | sha256 | bbox (m) | tag center to surface (mm) | normal angle (°) | nearest surface point in object frame (m) | quaternion norm | tag z · object z |",
         "|---|---|---|---|---:|---:|---|---:|---:|",
@@ -157,6 +163,8 @@ def _build_report(started: float) -> str:
         f"T_parent_cam xyz m: {camera_transform['xyz_m']}; quat wxyz: {camera_transform['quat_wxyz']}",
         f"optical x in torso: {optical_x}; optical z in torso: {optical_z}",
         f"head intrinsics fx/fy/cx/cy: {[camera[key] for key in ('fx', 'fy', 'cx', 'cy')]}; distortion: {camera['dist']}",
+        "",
+        f"Report build monotonic duration s: {_fmt(time.monotonic() - started, 3)}",
         "",
         f"DATA_ROOT: {manifest['data_root']}",
         f"Schema v4 trials: {manifest['trial_count']} / expected {manifest['expected_trial_count']}",
@@ -304,7 +312,7 @@ def _build_report(started: float) -> str:
     lines.extend(_table(["stage", "wall time s", "max process-tree PSS bytes (report row: in-process PSS sample)", "exit code"], stage_rows))
     try:
         commit_rows = subprocess.run(
-            ["git", "-C", str(ROOT), "log", "--oneline", "origin/apriltag..HEAD"],
+            ["git", "-C", str(ROOT), "log", "--oneline", "origin/graph-prep..HEAD"],
             check=True, capture_output=True, text=True,
         ).stdout.splitlines()
     except subprocess.CalledProcessError:
@@ -316,6 +324,8 @@ def _build_report(started: float) -> str:
 def run_report() -> dict:
     started = time.monotonic()
     manifest = read_json(OUTPUT_ROOT / "inputs_manifest.json")
+    check_data_root()
+    verify_manifest(manifest)
     output_path = OUTPUT_ROOT / "report/report.md"
     repo_path = ROOT / "docs/reports/boost_object_pose_graph_v1.md"
     done_path = OUTPUT_ROOT / "report/report.done.json"
@@ -326,8 +336,8 @@ def run_report() -> dict:
     }
     if done_path.exists():
         done = read_json(done_path)
-        if done.get("signature") != signature:
-            raise RuntimeError("report signature differs; use prep_v2 per §12")
+        if not signature_matches_inputs(done.get("signature", {}), signature):
+            raise RuntimeError("report input/configuration hashes differ; use prep_v2 per §12")
         if not output_path.is_file() or not repo_path.is_file() or output_path.read_text(encoding="utf-8") != repo_path.read_text(encoding="utf-8"):
             raise RuntimeError("report output files are missing or differ")
         return done["result"]

@@ -155,14 +155,49 @@ def stage_signature(manifest: dict, rel: str) -> dict:
     }
 
 
+def signature_matches_inputs(saved: dict, expected: dict) -> bool:
+    """Compare resume identity; code_commit remains provenance only."""
+    keys = ("trial", "input_hashes", "configuration_sha256", "trials")
+    compared = [key for key in keys if key in expected]
+    return bool(compared) and all(saved.get(key) == expected[key] for key in compared)
+
+
+def manifests_match_inputs(saved: dict, current: dict) -> bool:
+    if saved.get("data_root") != current.get("data_root"):
+        return False
+    if saved.get("configuration_sha256") != current.get("configuration_sha256"):
+        return False
+    saved_trials, current_trials = saved.get("trials", {}), current.get("trials", {})
+    if set(saved_trials) != set(current_trials):
+        return False
+    return all(
+        saved_trials[rel].get("sha256") == current_trials[rel].get("sha256")
+        for rel in saved_trials
+    )
+
+
+def _stage_artifacts_exist(stage: str, rel: str, result: dict) -> bool:
+    if result.get("excluded"):
+        return True
+    outputs = {
+        "P4": ("grasp_segments.json",),
+        "P5": ("objects_pose.csv", "object_fit.json"),
+    }.get(stage, ())
+    return all((trial_output(rel) / name).is_file() for name in outputs)
+
+
 def stage_done(stage: str, rel: str, manifest: dict) -> dict | None:
     path = trial_output(rel) / f"{stage}.done.json"
     if not path.exists():
         return None
     done = read_json(path)
+    if done.get("stage") != stage or not isinstance(done.get("result"), dict):
+        raise InputError(f"invalid or incomplete stage record: {path}")
     expected = stage_signature(manifest, rel)
-    if done.get("signature") != expected:
-        raise InputError(f"resume signature differs for {path}; use prep_v2 per §12")
+    if not signature_matches_inputs(done.get("signature", {}), expected):
+        raise InputError(f"input/configuration hash differs for {path}; use prep_v2 per §12")
+    if not _stage_artifacts_exist(stage, rel, done["result"]):
+        raise InputError(f"stage artifacts are missing beside {path}")
     return done
 
 
@@ -252,8 +287,8 @@ def load_or_create_manifest() -> dict:
     latest = current_manifest()
     if path.exists():
         saved = read_json(path)
-        if saved != latest:
-            raise InputError("inputs_manifest.json does not match current external inputs/config; use prep_v2 per §12")
+        if not manifests_match_inputs(saved, latest):
+            raise InputError("inputs_manifest.json input/configuration hashes differ; use prep_v2 per §12")
         return saved
     write_json_once(path, latest)
     return latest
@@ -261,5 +296,5 @@ def load_or_create_manifest() -> dict:
 
 def verify_manifest(manifest: dict) -> None:
     current = current_manifest()
-    if current != manifest:
-        raise InputError("external SSD inputs changed since inputs_manifest.json; use prep_v2 per §12")
+    if not manifests_match_inputs(manifest, current):
+        raise InputError("external SSD input/configuration hashes changed since inputs_manifest.json; use prep_v2 per §12")

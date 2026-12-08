@@ -93,7 +93,7 @@ def _tag_transform(spec: dict, quaternion: list[float]) -> np.ndarray:
     return transform_from_quat(np.asarray(spec["T_obj_tag"]["xyz_m"], dtype=np.float64), np.asarray(quaternion, dtype=np.float64))
 
 
-def collect_trial(trial: dict, objects: dict, camera: dict, sim: dict, delta_ns: int) -> dict:
+def collect_trial(trial: dict, objects: dict, camera: dict, sim: dict) -> dict:
     check_data_root()
     rel, path = trial["rel"], trial["path"]
     table = pd.read_csv(path / "data.csv")
@@ -110,6 +110,7 @@ def collect_trial(trial: dict, objects: dict, camera: dict, sim: dict, delta_ns:
     t_parent_cam = transform_from_quat(np.asarray(ext["xyz_m"], dtype=np.float64), np.asarray(ext["quat_wxyz"], dtype=np.float64))
     p4 = json.loads((OUTPUT_ROOT / rel / "grasp_segments.json").read_text(encoding="utf-8"))
     events = p4["grasp_segments"]
+    delta_ns = int(json.loads((OUTPUT_ROOT / rel / "object_fit.json").read_text(encoding="utf-8"))["delta_ns"])
     tags = {
         "before": {name: _tag_transform(spec, OLD_QUAT[name]) for name, spec in objects["objects"].items()},
         "after": {name: _tag_transform(spec, spec["T_obj_tag"]["quat_wxyz"]) for name, spec in objects["objects"].items()},
@@ -143,7 +144,7 @@ def collect_trial(trial: dict, objects: dict, camera: dict, sim: dict, delta_ns:
                 "up_z": float(pose[2, 2]),
                 "yaw_deg": math.degrees(math.atan2(float(pose[1, 0]), float(pose[0, 0]))),
             })
-    return {"trial": rel, "counts": counts, "observations": per_mode}
+    return {"trial": rel, "delta_ns": delta_ns, "counts": counts, "observations": per_mode}
 
 
 def _summarize(trials: list[dict]) -> dict:
@@ -228,15 +229,13 @@ def main() -> int:
     objects = yaml.safe_load((ROOT / "configs/perception/objects.yaml").read_text(encoding="utf-8"))
     camera = yaml.safe_load((ROOT / "configs/perception/camera_extrinsics.yaml").read_text(encoding="utf-8"))
     sim = yaml.safe_load((ROOT / "configs/sim/mujoco_dex1.yaml").read_text(encoding="utf-8"))
-    delta = json.loads((OUTPUT_ROOT / "delta.json").read_text(encoding="utf-8"))["result"]["delta_ns"]
-    if delta is None:
-        raise RuntimeError("existing continue5 delta.json does not contain delta_ns")
-    per_trial = [collect_trial(trial, objects, camera, sim, int(delta)) for trial in trials]
+    per_trial = [collect_trial(trial, objects, camera, sim) for trial in trials]
+    delta_values = sorted({int(item["delta_ns"]) for item in per_trial})
     result = {
         "stage": "U3 continue6",
         "trial_count": len(trials),
         "worker_count": 1,
-        "delta_ns_used_for_static_assignment": int(delta),
+        "delta_ns_used_for_static_assignment": delta_values,
         "static_rule": "existing objects_pose.csv source=static, then exclude [t_c-0.5s, t_e+0.5s]; t_r used when t_e is missing",
         "grip_margin_ns": GRIP_MARGIN_NS,
         "results": per_trial,

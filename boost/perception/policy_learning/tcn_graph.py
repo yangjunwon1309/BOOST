@@ -161,6 +161,10 @@ def _existing_summary(trial_start: np.ndarray, trial_end: np.ndarray) -> dict:
     saved_summary = read_json(old_dir / "tau_kappa.json")["result"]
     expected = int(saved_summary["bridge_stats"]["bridge_count"])
     pairs = _bridge_pairs_from_graph(old_dir / "edges_csr.npz", nodes, expected)
+    cross = pairs[nodes["trial"][pairs[:, 0]] != nodes["trial"][pairs[:, 1]]] if len(pairs) else pairs
+    cross_stats = _bridge_stats(
+        pairs, np.zeros(len(pairs), dtype=np.float32), nodes["trial"], {}, 1, 1.0,
+    )
     quality_nodes = _quality_nodes(nodes, trial_start, trial_end)
     independent = _independent_measurements(
         quality_nodes, pairs, trial_start, trial_end, random_count=10_000,
@@ -168,17 +172,13 @@ def _existing_summary(trial_start: np.ndarray, trial_end: np.ndarray) -> dict:
     return {
         "bridge_stats": {
             **saved_summary["bridge_stats"],
-            "cross_trial_bridge_node_fraction": _bridge_stats(
-                pairs, np.zeros(len(pairs), dtype=np.float32), nodes["trial"], {}, 1, 1.0,
-            )["cross_trial_bridge_node_fraction"],
-            "trial_pair_count": _bridge_stats(
-                pairs, np.zeros(len(pairs), dtype=np.float32), nodes["trial"], {}, 1, 1.0,
-            )["trial_pair_count"],
+            "cross_trial_bridge_node_fraction": cross_stats["cross_trial_bridge_node_fraction"],
+            "trial_pair_count": cross_stats["trial_pair_count"],
             "before_to_after_cross_trial_bridge_count": int(np.count_nonzero(
-                ((nodes["phase"][pairs[:, 0]] == 0) & (nodes["phase"][pairs[:, 1]] == 2))
-                | ((nodes["phase"][pairs[:, 0]] == 2) & (nodes["phase"][pairs[:, 1]] == 0)))) if len(pairs) else 0,
+                ((nodes["phase"][cross[:, 0]] == 0) & (nodes["phase"][cross[:, 1]] == 2))
+                | ((nodes["phase"][cross[:, 0]] == 2) & (nodes["phase"][cross[:, 1]] == 0)))) if len(cross) else 0,
             "phase_cross_trial_bridge_count": int(np.count_nonzero(
-                nodes["phase"][pairs[:, 0]] != nodes["phase"][pairs[:, 1]])) if len(pairs) else 0,
+                nodes["phase"][cross[:, 0]] != nodes["phase"][cross[:, 1]])) if len(cross) else 0,
         },
         "row_cost": saved_summary["row_cost"],
         "independent_validation": independent,

@@ -428,7 +428,7 @@ def run_v2_labels() -> dict:
         V1_ROOT / "graph_train/nodes.npz", V1_ROOT / "graph_train/features.npy",
         V1_ROOT / "graph_train/node_cost.npy", V1_ROOT / "graph_train/tau_kappa.json",
         V1_ROOT / "dual_nolw/align/features_rows.npy",
-        V1_ROOT / "dual_nolw/align/graph/nodes.npz",
+        V1_ROOT / "graph_train/nodes.npz",
         V1_ROOT / "dual_nolw/align/graph/features.npy",
         V1_ROOT / "dual_nolw/align/graph/D_raw.npy", V1_ROOT / "dual_nolw/align/graph/D.npy",
         V1_ROOT / "dual_nolw/align/graph/tau_kappa.json",
@@ -463,7 +463,7 @@ def run_v2_labels() -> dict:
         )}
     with np.load(V2_NORM, allow_pickle=False) as saved:
         norm = {name: saved[name].copy() for name in saved.files}
-    with np.load(V1_ROOT / "dual_nolw/align/graph/nodes.npz", allow_pickle=False) as saved:
+    with np.load(V1_ROOT / "graph_train/nodes.npz", allow_pickle=False) as saved:
         nodes = {name: saved[name].copy() for name in saved.files}
     a_nodes = np.load(V1_ROOT / "dual_nolw/align/graph/features.npy", allow_pickle=False).astype(np.float32, copy=False)
     a_rows = np.load(V1_ROOT / "dual_nolw/align/features_rows.npy", mmap_mode="r", allow_pickle=False)

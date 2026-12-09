@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="/home/yjw/BOOST"
+DATA_ROOT="/media/yjw/Extreme SSD/box_parcel_orange"
+OUTPUT_ROOT="/home/yjw/data/boost/derived/prep_v1/policy_v1"
+EMB_PYTHON="$ROOT/boost/perception/object_pose_graph/.pixi/envs/emb/bin/python"
+MONITOR_PYTHON="$ROOT/.pixi/envs/sim/bin/python"
+MONITOR="$ROOT/scripts/boost_prep_monitor.py"
+ENTRY="$ROOT/scripts/boost_bc_gc_v1.py"
+
+if [[ "${BOOST_BC_GC_INHIBITED:-0}" != "1" ]]; then
+  export BOOST_BC_GC_INHIBITED=1
+  exec systemd-inhibit --what=sleep:idle --why=boost-bc-gc-v1 "$0" "$@"
+fi
+
+if [[ "$#" -ne 1 || ( "$1" != "split" && "$1" != "tests" ) ]]; then
+  echo "usage: run_boost_bc_gc_v1.sh {tests|split}" >&2
+  exit 2
+fi
+
+cd "$ROOT"
+mkdir -p "$OUTPUT_ROOT/logs"
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1
+
+mounted="$(findmnt -T "$DATA_ROOT" -n -o TARGET)"
+if [[ "$mounted" != "/media/yjw/Extreme SSD" || ! -r "$DATA_ROOT" ]]; then
+  echo "DATA_ROOT unavailable: $DATA_ROOT" >&2
+  exit 2
+fi
+available_kib="$(awk '$1 == "MemAvailable:" {print $2; exit}' /proc/meminfo)"
+memory_max="$((available_kib * 1024 * 80 / 100))"
+stage="$1"
+stem="$OUTPUT_ROOT/logs/$stage"
+record="$stem.execution.json"
+console="$stem.console.log"
+attempt=1
+while [[ -e "$record" || -e "$console" ]]; do
+  attempt=$((attempt + 1))
+  record="$stem-attempt${attempt}.execution.json"
+  console="$stem-attempt${attempt}.console.log"
+done
+systemd-run --user --scope --quiet \
+  -p "MemoryMax=${memory_max}" \
+  -- "$MONITOR_PYTHON" "$MONITOR" \
+     --memory-max "$memory_max" \
+     --record "$record" \
+     --console "$console" \
+     -- "$EMB_PYTHON" "$ENTRY" "$stage"

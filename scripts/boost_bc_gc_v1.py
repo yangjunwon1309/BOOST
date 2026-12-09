@@ -17,7 +17,10 @@ def main() -> int:
                                            "tcn_head", "tcn_graph", "tcn_diag_z",
                                            "tcn_same_head", "tcn_same_graph", "tcn_same_diag",
                                            "tcn_align_head", "tcn_align_graph", "tcn_align_diag",
-                                           "tcn_compare_report"))
+                                           "tcn_compare_report",
+                                           "dual_graph_a1_5", "dual_graph_a2", "dual_graph_a3",
+                                           "dual_diag_a1_5", "dual_diag_a2", "dual_diag_a3",
+                                           "dual_report"))
     args = parser.parse_args()
     if args.stage == "tests":
         import unittest
@@ -90,6 +93,17 @@ def main() -> int:
     elif args.stage == "tcn_compare_report":
         from boost.perception.policy_learning.tcn_variant_report import run_tcn_variant_report
         result = run_tcn_variant_report()
+    elif args.stage.startswith("dual_graph_"):
+        from boost.perception.policy_learning.dual import run_dual_graph
+        alpha = {"a1_5": 1.5, "a2": 2.0, "a3": 3.0}[args.stage.removeprefix("dual_graph_")]
+        result = run_dual_graph(alpha)
+    elif args.stage.startswith("dual_diag_"):
+        from boost.perception.policy_learning.dual import run_dual_diag
+        alpha = {"a1_5": 1.5, "a2": 2.0, "a3": 3.0}[args.stage.removeprefix("dual_diag_")]
+        result = run_dual_diag(alpha)
+    elif args.stage == "dual_report":
+        from boost.perception.policy_learning.dual_report import run_dual_report
+        result = run_dual_report()
     else:
         from boost.perception.policy_learning.report import run_report
         result = run_report()

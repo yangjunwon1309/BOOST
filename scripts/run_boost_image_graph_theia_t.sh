@@ -16,7 +16,7 @@ if [[ "${BOOST_IMAGE_GRAPH_INHIBITED:-0}" != "1" ]]; then
 fi
 
 if [[ "$#" -ne 1 ]]; then
-  echo "usage: run_boost_image_graph_theia_t.sh {tests|I1|I2|I3|report|all}" >&2
+  echo "usage: run_boost_image_graph_theia_t.sh {tests|I1|I2|I3|I3-right|report|all}" >&2
   exit 2
 fi
 
@@ -63,6 +63,7 @@ case "$1" in
   I1) run_stage I1 "$EMB_PYTHON" "$ENTRY" I1 ;;
   I2) run_stage I2 "$PREP_PYTHON" "$ENTRY" I2 ;;
   I3) run_stage I3 "$EMB_PYTHON" "$ENTRY" I3 ;;
+  I3-right) run_stage I3-right "$EMB_PYTHON" "$ENTRY" I3-right ;;
   report) run_stage report "$EMB_PYTHON" "$ENTRY" report ;;
   all)
     run_stage I1 "$EMB_PYTHON" "$ENTRY" I1

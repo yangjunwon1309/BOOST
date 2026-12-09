@@ -14,7 +14,7 @@ from boost.perception.image_graph_theia_t.common import ImageGraphError
 
 def main() -> int:
     if len(sys.argv) != 2:
-        raise SystemExit("usage: boost_image_graph_theia_t.py {I1|I2|I3|report}")
+        raise SystemExit("usage: boost_image_graph_theia_t.py {I1|I2|I3|I3-right|report}")
     stage=sys.argv[1]
     if stage == "I1":
         from boost.perception.image_graph_theia_t.embedding import run_i1
@@ -25,6 +25,9 @@ def main() -> int:
     elif stage == "I3":
         from boost.perception.image_graph_theia_t.graph import run_i3
         function=run_i3
+    elif stage == "I3-right":
+        from boost.perception.image_graph_theia_t.graph_right import run_i3_right
+        function=run_i3_right
     elif stage == "report":
         from boost.perception.image_graph_theia_t.report import run_report
         function=run_report

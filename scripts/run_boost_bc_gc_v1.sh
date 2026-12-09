@@ -19,8 +19,10 @@ if [[ "$#" -ne 1 || ( "$1" != "split" && "$1" != "tests" && "$1" != "ik" && \
       "$1" != "bc" && "$1" != "gc" && "$1" != "eval" && "$1" != "report" && \
       "$1" != "diag_candidates" && "$1" != "tcn_head" && "$1" != "tcn_graph" && \
       "$1" != "tcn_diag_z" && "$1" != "tcn_same_head" && \
-      "$1" != "tcn_same_graph" && "$1" != "tcn_same_diag" ) ]]; then
-  echo "usage: run_boost_bc_gc_v1.sh {tests|split|ik|data|graph_train|labels|bc|gc|eval|report|diag_candidates|tcn_head|tcn_graph|tcn_diag_z|tcn_same_head|tcn_same_graph|tcn_same_diag}" >&2
+      "$1" != "tcn_same_graph" && "$1" != "tcn_same_diag" && \
+      "$1" != "tcn_align_head" && "$1" != "tcn_align_graph" && \
+      "$1" != "tcn_align_diag" ) ]]; then
+  echo "usage: run_boost_bc_gc_v1.sh {tests|split|ik|data|graph_train|labels|bc|gc|eval|report|diag_candidates|tcn_head|tcn_graph|tcn_diag_z|tcn_same_head|tcn_same_graph|tcn_same_diag|tcn_align_head|tcn_align_graph|tcn_align_diag}" >&2
   exit 2
 fi
 
@@ -35,7 +37,8 @@ export NUMEXPR_NUM_THREADS=1
 if [[ "$stage" != "diag_candidates" && "$stage" != "tcn_head" && \
       "$stage" != "tcn_graph" && "$stage" != "tcn_diag_z" && \
       "$stage" != "tcn_same_head" && "$stage" != "tcn_same_graph" && \
-      "$stage" != "tcn_same_diag" ]]; then
+      "$stage" != "tcn_same_diag" && "$stage" != "tcn_align_head" && \
+      "$stage" != "tcn_align_graph" && "$stage" != "tcn_align_diag" ]]; then
   mounted="$(findmnt -T "$DATA_ROOT" -n -o TARGET)"
   if [[ "$mounted" != "/media/yjw/Extreme SSD" || ! -r "$DATA_ROOT" ]]; then
     echo "DATA_ROOT unavailable: $DATA_ROOT" >&2

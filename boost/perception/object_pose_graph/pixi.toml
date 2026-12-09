@@ -27,6 +27,7 @@ python = "3.11.*"
 
 [feature.emb.pypi-dependencies]
 numpy = "==1.26.4"
+pin = "*"
 pandas = "*"
 pyyaml = "*"
 opencv-python-headless = "==4.11.0.86"

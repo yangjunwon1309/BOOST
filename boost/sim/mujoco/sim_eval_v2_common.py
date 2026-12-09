@@ -442,8 +442,6 @@ def compile_model(profile: str) -> tuple[mj.MjModel, dict, list[str]]:
     finally:
         scene_temp.unlink(missing_ok=True)
         robot_temp.unlink(missing_ok=True)
-    if not hasattr(model, "eq_active"):
-        raise RuntimeError("compiled MuJoCo model lacks equality activation data")
     contact = configure_contact_model(model, profile)
     required = [*CAMERA_NAMES, "table_overview"]
     camera_ids = {name: int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_CAMERA, name)) for name in required}
@@ -478,7 +476,8 @@ def _actuator_id(model: mj.MjModel, name: str) -> int:
     return actuator_id
 
 
-def _configure_equalities(model: mj.MjModel, state: InitialState, locked_joints: list[str]) -> dict:
+def _configure_equalities(model: mj.MjModel, data: mj.MjData,
+                          state: InitialState, locked_joints: list[str]) -> dict:
     free_id = int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, "floating_base_joint"))
     if free_id < 0:
         raise RuntimeError("MuJoCo model is missing floating_base_joint")
@@ -517,7 +516,7 @@ def _configure_equalities(model: mj.MjModel, state: InitialState, locked_joints:
             raise RuntimeError(f"MuJoCo model lacks equality constraint for {joint_name}")
         model.eq_data[equality_id, 0] = float(locked_values[joint_name])
         model.eq_data[equality_id, 1:5] = 0.0
-    model.eq_active[:] = 1
+    data.eq_active[:] = 1
     return {"root_qpos_address": root_address, "weld_equality_id": weld_id,
             "joint_lock_count": len(locked_joints)}
 
@@ -526,7 +525,7 @@ def initialize_data(model: mj.MjModel, data: mj.MjData, state: InitialState,
                     locked_joints: list[str]) -> dict:
     mj.mj_resetData(model, data)
     data.qpos[:] = model.qpos0
-    lock_info = _configure_equalities(model, state, locked_joints)
+    lock_info = _configure_equalities(model, data, state, locked_joints)
     root = lock_info["root_qpos_address"]
     data.qpos[root:root + 3] = state.T_world_base[:3, 3]
     data.qpos[root + 3:root + 7] = Rotation.from_matrix(

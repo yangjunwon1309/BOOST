@@ -414,6 +414,14 @@ def _node_timing(nodes: dict) -> tuple[np.ndarray, np.ndarray]:
     return np.asarray(starts, dtype=np.int64), np.asarray(ends, dtype=np.int64)
 
 
+def _quality_phase_2d(phase: np.ndarray) -> np.ndarray:
+    values = np.asarray(phase, dtype=np.uint8)
+    result = np.zeros((len(values), 2), dtype=np.uint8)
+    result[values == 1, 0] = 1
+    result[values == 2, 1] = 1
+    return result
+
+
 def _graph_result(arrays: dict, alpha: float, pairs: np.ndarray, rho: np.ndarray,
                   first_rejections: np.ndarray, limiting: np.ndarray, workers: int,
                   eligible_pair_count: int, brute: dict, inequalities: bool,
@@ -430,8 +438,10 @@ def _graph_result(arrays: dict, alpha: float, pairs: np.ndarray, rho: np.ndarray
         | ((phase[cross[:, 0]] == 2) & (phase[cross[:, 1]] == 0)))) if len(cross) else 0
     stats = _bridge_stats(pairs, rho, trial, brute, workers, alpha)
     start_ns, end_ns = _node_timing(nodes)
+    quality_nodes = dict(nodes)
+    quality_nodes["phase"] = _quality_phase_2d(phase)
     independent = _independent_measurements(
-        nodes, pairs, start_ns, end_ns, random_count=10_000,
+        quality_nodes, pairs, start_ns, end_ns, random_count=10_000,
     )
     du = np.abs(arrays["node_u"][cross[:, 0]] - arrays["node_u"][cross[:, 1]]) if len(cross) else np.zeros(0)
     hard = {

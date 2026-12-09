@@ -1,5 +1,98 @@
 # BOOST 이미지 임베딩 그래프 — Theia-T
 
+## graph_right
+
+| 항목 | 값 |
+|---|---|
+| nodes | 7137 |
+| included trials | 101 |
+| excluded trials | 0 |
+| ō dimensions | 202 |
+| node set reused | True |
+| shared PCA refit | False |
+| PCA explained variance sum | {"head": 0.8210394382476807, "left_wrist": 0.8730955123901367, "right_wrist": 0.8052033185958862} |
+| bridge worker count | 4 |
+| bridge block memory estimate bytes | 222298112 |
+| 500-node exact check | True |
+| all bridge ρ ≤ 1 | True |
+| row costs finite | True |
+| C ≤ C_own | True |
+| bridge ρ p50/p90/max | [0.9296630345037207, 0.9886337581610029, 0.9982696420311862] |
+| τ | 2.210723352432251 |
+| κ | 3.865457187588819 |
+
+### 이전 graph와 graph_right
+
+| 항목 | graph (양손) | graph_right |
+|---|---|---|
+| same-trial bridges | 16 | 21 |
+| cross-trial bridges | 2 | 12 |
+| nodes with cross-trial bridge fraction | 0.0005604595768530195 | 0.003082527672691607 |
+| connected trial pairs | 2 | 10 |
+| C < C_own fraction | 0.07992702810558121 | 0.11655549854626304 |
+| shortening p50/p90 rows | [0.0, 0.0] | [0.0, 1.0] |
+| C_start / trial length median | 0.9967845659163987 | 0.9966666666666667 |
+
+### component별 첫 기각과 ρ 결정
+
+| graph | component | first rejection count | ρ limiting count |
+|---|---|---|---|
+| graph | grip_left | 0 | 0 |
+| graph | grip_right | 16 | 0 |
+| graph | head | 305 | 8 |
+| graph | left_wrist | 84 | 7 |
+| graph | right_wrist | 2782 | 2 |
+| graph | left_hand_pos | 25418432 | 0 |
+| graph | left_hand_rot | 8 | 0 |
+| graph | right_hand_pos | 36121 | 0 |
+| graph | right_hand_rot | 14 | 1 |
+| graph_right | right_gripper | 14 | 0 |
+| graph_right | head | 2558 | 13 |
+| graph_right | left_wrist | 150 | 13 |
+| graph_right | right_wrist | 83220 | 3 |
+| graph_right | right_hand_pos | 25371781 | 1 |
+| graph_right | right_hand_rot | 24 | 3 |
+
+### graph_right component 반경
+
+| component | δ p10/p50/p90 | ε | r ε-floor fraction |
+|---|---|---|---|
+| right_gripper | [0.0, 1.525878906338818e-05, 0.9069997787475587] | 0.24 | 0.7519966372425388 |
+| head | [7.71249942779541, 13.160133361816406, 22.49529991149903] | 7.71249942779541 | 0.001961608518985568 |
+| left_wrist | [5.45680570602417, 10.62149429321289, 18.636643981933595] | 5.45680570602417 | 0.00518425108589043 |
+| right_wrist | [7.7268016815185545, 12.843966484069824, 22.444759750366213] | 7.7268016815185545 | 0.006865629816449489 |
+| right_hand_pos | [0.005262355773651887, 0.015363900388280692, 0.04823753841756531] | 0.003 | 0.0 |
+| right_hand_rot | [0.03915082671854481, 0.10242703979419515, 0.2615198823644316] | 0.05235987755982989 | 0.025500910746812388 |
+
+### 다른 trial bridge와 같은 수의 random pairs
+
+| pairs | count | phase match fraction | progress abs diff p50/p90 | right gripper q abs diff rad p50/p90 | right hand distance mm p50/p90 |
+|---|---|---|---|---|---|
+| bridges | 12 | 1.0 | [0.011225176373157175, 0.018571422274714998] | [0.0005867481231689453, 0.07149963378906232] | [16.10540136947078, 27.895234370858024] |
+| random | 12 | 0.25 | [0.2933286656385925, 0.5978383439481542] | [3.3958613872528076, 4.955617862939834] | [149.66574183308992, 249.6547445230188] |
+
+### phase별 다른 trial bridges
+
+| phase A | phase B | cross-trial bridge count |
+|---|---|---|
+| 잡기 전 | 잡기 전 | 7 |
+| 잡기 전 | 잡는 중 | 0 |
+| 잡기 전 | 놓은 뒤 | 0 |
+| 잡는 중 | 잡는 중 | 2 |
+| 잡는 중 | 놓은 뒤 | 0 |
+| 놓은 뒤 | 놓은 뒤 | 3 |
+
+### 기존 6개 질의의 graph_right 최근접 노드
+
+| phase | query trial | row | existing montage | 5 nearest other-trial nodes: trial:row, d, ΔpR |
+|---|---|---|---|---|
+| 0 | path_wrist_experiment_074 | 96 | [montage_0.jpg](/home/yjw/data/boost/derived/prep_v1/img_graph_theia_t/report/montage_0.jpg) | path_wrist_experiment_063:111 d=1.803744 ΔpR=34.6 mm; path_wrist_experiment_018:116 d=1.845678 ΔpR=24.9 mm; path_wrist_experiment_018:121 d=1.868440 ΔpR=26.4 mm; path_wrist_experiment_064:126 d=1.888270 ΔpR=42.6 mm; path_wrist_experiment_063:116 d=1.906704 ΔpR=30.5 mm |
+| 0 | path_wrist_experiment_020 | 46 | [montage_1.jpg](/home/yjw/data/boost/derived/prep_v1/img_graph_theia_t/report/montage_1.jpg) | path_wrist_experiment_027:36 d=1.884085 ΔpR=79.6 mm; path_wrist_experiment_022:41 d=2.007241 ΔpR=62.6 mm; path_wrist_experiment_024:46 d=2.057175 ΔpR=80.4 mm; path_wrist_experiment_032:41 d=2.073961 ΔpR=71.7 mm; path_wrist_experiment_028:46 d=2.087648 ΔpR=72.0 mm |
+| 1 | path_wrist_experiment_010 | 291 | [montage_2.jpg](/home/yjw/data/boost/derived/prep_v1/img_graph_theia_t/report/montage_2.jpg) | path_wrist_experiment_009:171 d=2.173129 ΔpR=67.9 mm; path_wrist_experiment_009:176 d=2.410066 ΔpR=84.2 mm; path_wrist_experiment_009:161 d=2.411517 ΔpR=75.1 mm; path_wrist_experiment_009:156 d=2.427461 ΔpR=75.1 mm; path_wrist_experiment_009:151 d=2.431571 ΔpR=72.9 mm |
+| 1 | path_wrist_experiment_075 | 166 | [montage_3.jpg](/home/yjw/data/boost/derived/prep_v1/img_graph_theia_t/report/montage_3.jpg) | path_wrist_experiment_014:111 d=1.496609 ΔpR=43.9 mm; path_wrist_experiment_014:106 d=1.577552 ΔpR=50.0 mm; path_wrist_experiment_017:191 d=1.619680 ΔpR=31.6 mm; path_wrist_experiment_078:155 d=1.624603 ΔpR=17.5 mm; path_wrist_experiment_014:116 d=1.651491 ΔpR=35.7 mm |
+| 2 | path_wrist_experiment_004 | 457 | [montage_4.jpg](/home/yjw/data/boost/derived/prep_v1/img_graph_theia_t/report/montage_4.jpg) | path_wrist_experiment_006:339 d=1.818369 ΔpR=19.5 mm; path_wrist_experiment_006:336 d=1.931769 ΔpR=23.1 mm; path_wrist_experiment_007:416 d=1.951696 ΔpR=36.0 mm; path_wrist_experiment_001:269 d=1.997532 ΔpR=26.3 mm; path_wrist_experiment_002:21 d=2.018040 ΔpR=6.1 mm |
+| 2 | path_wrist_experiment_030 | 276 | [montage_5.jpg](/home/yjw/data/boost/derived/prep_v1/img_graph_theia_t/report/montage_5.jpg) | path_wrist_experiment_032:281 d=1.497442 ΔpR=46.1 mm; path_wrist_experiment_035:260 d=1.577106 ΔpR=19.6 mm; path_wrist_experiment_032:286 d=1.681690 ΔpR=30.2 mm; path_wrist_experiment_032:287 d=1.700732 ΔpR=28.0 mm; path_wrist_experiment_033:246 d=1.775738 ΔpR=23.4 mm |
+
 ## 실행 조건
 
 | 항목 | 값 |
@@ -331,23 +424,14 @@ Head uses capture_monotonic_time_ns. Each wrist trial uses capture_monotonic_tim
 | I1 | 425.71 | 1492727808 | 18925292748 | 1 | 0 |
 | I2 | 30.71 | 350915584 | 19360661504 | 4 | 0 |
 | I3 | 37.37 | 1792680960 | 19312295936 | 4 | 0 |
+| I3-right | 32.99 | 1646100480 | 19267413606 | 4 | 0 |
 
 I1 GPU peak allocated bytes: 204826112.
 
 ## 산출물
 
-`emb/<trial>.npz`, `hand_pose/<trial>.npz`, `graph/nodes.npz`, `graph/time_align.json`, `graph/pca_<camera>.npz`, `graph/radii.npy`, `graph/edges_csr.npz`, `graph/cost_rows.npy`, `graph/candidates.npz`, `graph/tau_kappa.json`, `graph/features_mu_sigma.npz`.
+`emb/<trial>.npz`, `hand_pose/<trial>.npz`, `graph/nodes.npz`, `graph/time_align.json`, `graph/pca_<camera>.npz`, `graph/radii.npy`, `graph/edges_csr.npz`, `graph/cost_rows.npy`, `graph/candidates.npz`, `graph/tau_kappa.json`, `graph/features_mu_sigma.npz`, `graph_right/nodes.npz`, `graph_right/time_align.json`, `graph_right/pca_<camera>.npz`, `graph_right/radii.npy`, `graph_right/edges_csr.npz`, `graph_right/cost_rows.npy`, `graph_right/candidates.npz`, `graph_right/tau_kappa.json`, `graph_right/features_mu_sigma.npz`.
 
 ## Commit
 
-- 7ed5b7b Align wrist camera clocks for image graph I3
-- 542364e Compare first-row FK checks against P2 maxima
-- a356d83 Allow I1 to resume per-trial outputs
-- b132b1a Recover completed I1 output after interrupted marker write
-- 4281057 Fix I1 feature dimension aggregation
-- cd1e219 Add monitored image graph run and report
-- c3fb365 Build Theia hand state bridge graph
-- 9d80fe1 Add measured hand poses and causal frame links
-- 79e2add Add Theia spatial image embeddings
-- ad0a048 Pin Theia runtime dependencies
-- 7761531 Add Theia CUDA embedding environment
+- 73e495c Build right-hand-only Theia graph

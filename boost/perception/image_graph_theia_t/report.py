@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -39,24 +40,113 @@ def _table(headers, rows):
     return lines
 
 
+def _replace_bytes(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with temporary.open("wb") as stream:
+            stream.write(payload)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _graph_right_lines(old_result: dict, right: dict) -> list[str]:
+    old_bridges, right_bridges = old_result["bridge_stats"], right["bridge_stats"]
+    old_cost, right_cost = old_result["row_cost"], right["row_cost"]
+    lines = ["## graph_right", ""]
+    lines += _table(["항목", "값"], [
+        ["nodes", right["node_count"]], ["included trials", right["trial_count"]],
+        ["excluded trials", right["excluded_trial_count"]], ["ō dimensions", right["o_dimension"]],
+        ["node set reused", right["node_set_reused"]], ["shared PCA refit", right["pca_refit"]],
+        ["PCA explained variance sum", json.dumps(right["pca_explained_variance_ratio_sum"], sort_keys=True)],
+        ["bridge worker count", right["worker_count"]],
+        ["bridge block memory estimate bytes", right["bridge_block_memory_estimate_bytes"]],
+        ["500-node exact check", right_bridges["sample_validation"]["exact_match"]],
+        ["all bridge ρ ≤ 1", right_bridges["rho_p50_p90_max"][2] <= 1.0 if right_bridges["rho_p50_p90_max"] else True],
+        ["row costs finite", right_cost["all_costs_finite"]], ["C ≤ C_own", right_cost["all_costs_le_own"]],
+        ["bridge ρ p50/p90/max", right_bridges["rho_p50_p90_max"]],
+        ["τ", right["tau_kappa"]["tau_cross_trial_16th_neighbor_p90"]],
+        ["κ", right["tau_kappa"]["kappa_median_5_over_o_delta_5"]],
+    ])
+    lines += ["", "### 이전 graph와 graph_right", ""]
+    lines += _table(["항목", "graph (양손)", "graph_right"], [
+        ["same-trial bridges", old_bridges["same_trial_bridge_count"], right_bridges["same_trial_bridge_count"]],
+        ["cross-trial bridges", old_bridges["cross_trial_bridge_count"], right_bridges["cross_trial_bridge_count"]],
+        ["nodes with cross-trial bridge fraction", old_bridges["cross_trial_bridge_node_fraction"], right_bridges["cross_trial_bridge_node_fraction"]],
+        ["connected trial pairs", old_bridges["trial_pair_count"], right_bridges["trial_pair_count"]],
+        ["C < C_own fraction", old_cost["C_lt_C_own_fraction"], right_cost["C_lt_C_own_fraction"]],
+        ["shortening p50/p90 rows", old_cost["shortening_p50_p90"], right_cost["shortening_p50_p90"]],
+        ["C_start / trial length median", old_cost["C_start_over_trial_length_median"], right_cost["C_start_over_trial_length_median"]],
+    ])
+    lines += ["", "### component별 첫 기각과 ρ 결정", ""]
+    component_rows = []
+    for graph_name, stats in (("graph", old_bridges), ("graph_right", right_bridges)):
+        for index, name in enumerate(stats["component_names"]):
+            component_rows.append([graph_name, name, stats["first_rejection_component_counts"][index],
+                                   stats["limiting_component_counts"][index]])
+    lines += _table(["graph", "component", "first rejection count", "ρ limiting count"], component_rows)
+    lines += ["", "### graph_right component 반경", ""]
+    radius = right["component_delta_and_radii"]
+    lines += _table(["component", "δ p10/p50/p90", "ε", "r ε-floor fraction"], [
+        [name, radius[name]["delta_p10_p50_p90"], radius[name]["epsilon"], radius[name]["epsilon_floor_fraction"]]
+        for name in right["component_names"]
+    ])
+    quality = right["quality"]
+    lines += ["", "### 다른 trial bridge와 같은 수의 random pairs", ""]
+    quality_rows = []
+    for label, key in (("bridges", "cross_trial_bridges"), ("random", "random_other_trial_pairs")):
+        value = quality[key]
+        quality_rows.append([
+            label, value["count"], value["phase_match_fraction"], value["progress_difference_p50_p90"],
+            value["grip_q_difference_rad_p50_p90"], value["right_hand_position_difference_mm_p50_p90"],
+        ])
+    lines += _table(["pairs", "count", "phase match fraction", "progress abs diff p50/p90",
+                     "right gripper q abs diff rad p50/p90", "right hand distance mm p50/p90"], quality_rows)
+    lines += ["", "### phase별 다른 trial bridges", ""]
+    phase_labels = {"before": "잡기 전", "grip": "잡는 중", "after": "놓은 뒤"}
+    lines += _table(["phase A", "phase B", "cross-trial bridge count"], [
+        [phase_labels[item["phase_a"]], phase_labels[item["phase_b"]], item["cross_trial_bridge_count"]]
+        for item in quality["phase_pair_cross_trial_bridge_counts"]
+    ])
+    lines += ["", "### 기존 6개 질의의 graph_right 최근접 노드", ""]
+    neighbors = []
+    for index, item in enumerate(quality["same_query_neighbors"]):
+        montage_ref = next((entry for entry in old_result["montages"] if entry["query"] == item["query"]), None)
+        montage_link = f"[{montage_ref['file']}]({OUTPUT_ROOT / 'report' / montage_ref['file']})" if montage_ref else "—"
+        detail = "; ".join(
+            f"{entry['trial']}:{entry['row']} d={entry['o_distance']:.6f} ΔpR={entry['right_hand_position_difference_mm']:.1f} mm"
+            for entry in item["neighbors"]
+        )
+        neighbors.append([item["phase"], item["query"]["trial"], item["query"]["row"], montage_link, detail])
+    lines += _table(["phase", "query trial", "row", "existing montage", "5 nearest other-trial nodes: trial:row, d, ΔpR"], neighbors)
+    return lines
+
+
 def run_report() -> dict:
     started=time.monotonic()
     manifest,manifest_sha=load_inputs_manifest()
     i1=OUTPUT_ROOT/"I1.done.json"; i2=OUTPUT_ROOT/"I2.done.json"; i3=OUTPUT_ROOT/"I3.done.json"
     for p in (i1,i2,i3):
         if not p.is_file(): raise ImageGraphError(f"report input stage missing: {p.name}")
+    right_path=OUTPUT_ROOT/"graph_right/tau_kappa.json"
+    if not right_path.is_file(): raise ImageGraphError("graph_right result is missing")
     signatures={p.name:sha256_file(p) for p in (i1,i2,i3)}
+    signatures["graph_right/tau_kappa.json"]=sha256_file(right_path)
     report_sig=stage_signature(manifest_sha,sha256_json({"configuration_sha256":manifest["configuration_sha256"]}),{"source_done_sha256":signatures})
     report_out=OUTPUT_ROOT/"report.md"
     repo_out=ROOT/"docs/reports/boost_image_graph_theia_t_v1.md"
     done=OUTPUT_ROOT/"report.done.json"
     if done.is_file():
         saved=load_json(done)
-        if saved.get("signature")!=report_sig or not report_out.is_file() or not repo_out.is_file(): raise ImageGraphError("report done marker invalid or output missing")
-        return {**saved["result"],"skipped":True}
+        if saved.get("signature")==report_sig and report_out.is_file() and repo_out.is_file():
+            return {**saved["result"],"skipped":True}
 
     i1r=load_json(i1)["result"]; i2r=load_json(i2)["result"]; i3r=load_json(i3)["result"]
-    lines=["# BOOST 이미지 임베딩 그래프 — Theia-T", "", "## 실행 조건", ""]
+    right_result=load_json(right_path)["stage_result"]
+    lines=["# BOOST 이미지 임베딩 그래프 — Theia-T", ""]
+    lines+=_graph_right_lines(i3r,right_result)
+    lines += ["", "## 실행 조건", ""]
     lines += _table(["항목","값"],[["브랜치","graph-prep"],["P0 manifest SHA-256",manifest_sha],
                      ["trial 수",manifest["trial_count"]],["데이터 원본 읽기 전용",str(manifest["data_root"])],
                      ["산출물","/home/yjw/data/boost/derived/prep_v1/img_graph_theia_t/"],
@@ -163,13 +253,13 @@ def run_report() -> dict:
 
     lines += ["", "## 단계별 자원", ""]
     resource_rows=[]
-    for stage in ("tests","I1","I2","I3"):
+    for stage in ("tests","I1","I2","I3","I3-right"):
         rec=_read_exec(stage)
         if rec:
             resource_rows.append([stage,_fmt(rec.get("wall_time_s"),2),rec.get("max_pss_bytes"),rec.get("memory_max_bytes"),rec.get("worker_count"),rec.get("exit_code")])
     lines+=_table(["stage","wall time s","max PSS bytes","MemoryMax bytes","workers","exit"],resource_rows)
     lines += ["", f"I1 GPU peak allocated bytes: {i1r['gpu_memory_max_bytes']}.",
-              "", "## 산출물", "", "`emb/<trial>.npz`, `hand_pose/<trial>.npz`, `graph/nodes.npz`, `graph/time_align.json`, `graph/pca_<camera>.npz`, `graph/radii.npy`, `graph/edges_csr.npz`, `graph/cost_rows.npy`, `graph/candidates.npz`, `graph/tau_kappa.json`, `graph/features_mu_sigma.npz`.",
+              "", "## 산출물", "", "`emb/<trial>.npz`, `hand_pose/<trial>.npz`, `graph/nodes.npz`, `graph/time_align.json`, `graph/pca_<camera>.npz`, `graph/radii.npy`, `graph/edges_csr.npz`, `graph/cost_rows.npy`, `graph/candidates.npz`, `graph/tau_kappa.json`, `graph/features_mu_sigma.npz`, `graph_right/nodes.npz`, `graph_right/time_align.json`, `graph_right/pca_<camera>.npz`, `graph_right/radii.npy`, `graph_right/edges_csr.npz`, `graph_right/cost_rows.npy`, `graph_right/candidates.npz`, `graph_right/tau_kappa.json`, `graph_right/features_mu_sigma.npz`.",
               "", "## Commit", ""]
     import subprocess
     commits=subprocess.run(["git","-C",str(ROOT),"log","--oneline","origin/graph-prep..HEAD"],check=True,capture_output=True,text=True).stdout.strip().splitlines()
@@ -177,12 +267,10 @@ def run_report() -> dict:
     content="\n".join(lines)+"\n"
     payload=content.encode("utf-8")
     for path in (report_out,repo_out):
-        if path.exists():
-            if path.read_bytes()!=payload: raise ImageGraphError(f"refusing to overwrite different report: {path}")
-        else:
-            write_once(path,lambda stream,payload=payload: stream.write(payload))
+        _replace_bytes(path,payload)
     result={"stage":"report","output_report":str(report_out),"repo_report":str(repo_out),"wall_time_s":time.monotonic()-started,"source_done_sha256":signatures}
-    write_json_once(done,{"signature":report_sig,"code_commit":git_commit(),"result":result})
+    done_payload=(json.dumps({"signature":report_sig,"code_commit":git_commit(),"result":result},ensure_ascii=False,sort_keys=True,indent=2)+"\n").encode()
+    _replace_bytes(done,done_payload)
     return result
 
 

@@ -14,7 +14,7 @@ from boost.perception.image_graph_theia_t.common import ImageGraphError
 
 def main() -> int:
     if len(sys.argv) != 2:
-        raise SystemExit("usage: boost_image_graph_theia_t.py {I1|I2|I3|I3-right|report}")
+        raise SystemExit("usage: boost_image_graph_theia_t.py {I1|I2|I3|I3-right|GSR-common|GSR-<rule>-a<alpha>|report}")
     stage=sys.argv[1]
     if stage == "I1":
         from boost.perception.image_graph_theia_t.embedding import run_i1
@@ -28,6 +28,21 @@ def main() -> int:
     elif stage == "I3-right":
         from boost.perception.image_graph_theia_t.graph_right import run_i3_right
         function=run_i3_right
+    elif stage == "GSR-common":
+        from boost.perception.image_graph_theia_t.graph_gsr import run_common
+        function=run_common
+    elif stage.startswith("GSR-"):
+        parts=stage.split("-",2)
+        if len(parts)!=3 or not parts[2].startswith("a"):
+            raise ImageGraphError(f"unsupported GSR graph stage: {stage}")
+        from boost.perception.image_graph_theia_t.graph_gsr import run_graph
+        try:
+            alpha=float(parts[2][1:])
+        except ValueError as exc:
+            raise ImageGraphError(f"invalid GSR alpha in stage: {stage}") from exc
+        result=run_graph(parts[1],alpha)
+        print(json.dumps(result,ensure_ascii=False,sort_keys=True,separators=(",",":")))
+        return 0
     elif stage == "report":
         from boost.perception.image_graph_theia_t.report import run_report
         function=run_report

@@ -31,14 +31,15 @@ def main() -> int:
         from boost.perception.policy_learning.v2_evaluate import run_v2_real_evaluation
         result = run_v2_real_evaluation()
     elif args.stage in ("sim_data", "sim_calib", "sim_eval"):
-        from boost.perception.policy_learning.v2_sim import (
-            run_sim_data_validation, run_sim_calibration, run_sim_proxy_evaluation,
-        )
-        result = {
-            "sim_data": run_sim_data_validation,
-            "sim_calib": run_sim_calibration,
-            "sim_eval": run_sim_proxy_evaluation,
-        }[args.stage]()
+        if args.stage == "sim_data":
+            from boost.perception.policy_learning.v2_sim_data import run_sim_data_validation
+            result = run_sim_data_validation()
+        elif args.stage == "sim_calib":
+            from boost.perception.policy_learning.v2_sim import run_sim_calibration
+            result = run_sim_calibration()
+        else:
+            from boost.perception.policy_learning.v2_sim_eval import run_sim_proxy_evaluation
+            result = run_sim_proxy_evaluation()
     else:
         from boost.perception.policy_learning.v2_report import run_v2_report
         result = run_v2_report()

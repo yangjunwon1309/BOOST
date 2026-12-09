@@ -80,6 +80,7 @@ def _read_image_index(path: Path) -> dict[str, list[dict]]:
             grouped[camera].append({
                 "frame_sequence": int(row["sequence"]),
                 "capture_monotonic_time_ns": int(row["capture_monotonic_time_ns"]),
+                "receive_monotonic_time_ns": int(row["receive_monotonic_ns"]),
                 "image_file": row["file"],
             })
     for camera in CAMERAS:

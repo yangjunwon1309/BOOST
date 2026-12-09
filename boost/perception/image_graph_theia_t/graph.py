@@ -84,6 +84,83 @@ def _components_distance(a: list[np.ndarray], b: list[np.ndarray]) -> list[np.nd
     return d
 
 
+def _slope_ppm(capture_ns: np.ndarray, gap_ns: np.ndarray) -> float | None:
+    if len(capture_ns) < 2:
+        return None
+    x = capture_ns.astype(np.float64)
+    y = gap_ns.astype(np.float64)
+    x -= np.mean(x)
+    y -= np.mean(y)
+    denom = float(x @ x)
+    if denom <= 0:
+        return None
+    return float((x @ y) / denom * 1_000_000.0)
+
+
+def _link_trial_cameras(source: Path, row_ns: np.ndarray, embeddings) -> dict:
+    frame_index = _read_image_index(source / "images_index.csv")
+    links, detail = {}, {"cameras": {}, "row_count": int(len(row_ns))}
+    camera_valid = []
+    for camera in CAMERAS:
+        frames = frame_index[camera]
+        if not frames:
+            raise ImageGraphError(f"no image-index frames for {source.name}/{camera}")
+        seq = np.asarray([item["frame_sequence"] for item in frames], dtype=np.int64)
+        capture = np.asarray([item["capture_monotonic_time_ns"] for item in frames], dtype=np.int64)
+        receive = np.asarray([item["receive_monotonic_time_ns"] for item in frames], dtype=np.int64)
+        gap = receive - capture
+        offset = 0 if camera == "head" else int(np.min(gap))
+        host_capture = capture + offset
+        jitter = gap - offset
+        slope = _slope_ppm(capture, gap)
+
+        stored_seq = embeddings[f"{camera}_frame_sequence"]
+        lookup = {int(value): idx for idx, value in enumerate(stored_seq)}
+        try:
+            feature_indices = np.asarray([lookup[int(value)] for value in seq], dtype=np.int64)
+        except KeyError as exc:
+            raise ImageGraphError(f"images_index sequence missing from I1 embeddings: {source.name}/{camera}: {exc}") from exc
+        pooled = embeddings[f"{camera}_pooled"]
+        frame_feature_valid = np.all(np.isfinite(pooled[feature_indices]), axis=1)
+
+        order = np.lexsort((seq, host_capture))
+        host_sorted, seq_sorted, feature_valid_sorted = host_capture[order], seq[order], frame_feature_valid[order]
+        selected = np.searchsorted(host_sorted, row_ns, side="right") - 1
+        timed = selected >= 0
+        selected_idx = np.maximum(selected, 0)
+        age = row_ns - host_sorted[selected_idx]
+        timed &= (age >= 0) & (age <= 100_000_000)
+        has_features = np.zeros(len(row_ns), dtype=bool)
+        has_features[timed] = feature_valid_sorted[selected_idx[timed]]
+        valid = timed & has_features
+        frame_sequence = np.full(len(row_ns), -1, dtype=np.int64)
+        age_ns = np.full(len(row_ns), -1, dtype=np.int64)
+        frame_sequence[valid] = seq_sorted[selected_idx[valid]]
+        age_ns[valid] = age[valid]
+        links[camera] = {
+            "valid": valid,
+            "frame_sequence": frame_sequence,
+            "age_ns": age_ns,
+            "feature_indices": feature_indices,
+            "pooled": pooled,
+        }
+        camera_valid.append(valid)
+        linked_ages = age_ns[age_ns >= 0]
+        detail["cameras"][camera] = {
+            "offset_ns": int(offset),
+            "jitter_ns": jitter,
+            "slope_ppm": slope,
+            "linked_count": int(valid.sum()),
+            "missing_count": int(len(row_ns) - valid.sum()),
+            "age_ns": linked_ages,
+            "frame_count": int(len(frames)),
+        }
+    all_linked = np.logical_and.reduce(camera_valid)
+    detail["all_camera_linked_count"] = int(all_linked.sum())
+    detail["all_camera_linked_mask"] = all_linked
+    return {"links": links, "detail": detail}
+
+
 def _load_trial(rel: str) -> dict:
     check_data_root()
     state_path = OUTPUT_ROOT / "hand_pose" / Path(rel).with_suffix(".npz")
@@ -91,24 +168,34 @@ def _load_trial(rel: str) -> dict:
     source = DATA_ROOT / rel
     table = pd.read_csv(source / "data.csv")
     with np.load(state_path) as state, np.load(emb_path) as emb:
-        all_valid = state["row_valid"].astype(bool).copy()
-        for camera in CAMERAS:
-            all_valid &= state[f"{camera}_valid"].astype(bool)
+        row_times = state["recorded_monotonic_ns"].copy()
+        row_valid = state["row_valid"].astype(bool).copy()
+        linked = _link_trial_cameras(source, row_times, emb)
+        link_arrays, time_detail = linked["links"], linked["detail"]
+        all_valid = row_valid & time_detail["all_camera_linked_mask"]
+        time_detail["row_valid_all_camera_linked_count"] = int(all_valid.sum())
         eligible = np.flatnonzero(all_valid)
+        link_stats = {camera: {"offset_ns": time_detail["cameras"][camera]["offset_ns"],
+                               "linked_rows": time_detail["cameras"][camera]["linked_count"],
+                               "missing_rows": time_detail["cameras"][camera]["missing_count"]}
+                      for camera in CAMERAS}
         if not len(eligible):
-            return {"trial": rel, "excluded": True, "reason": "no row has valid state and all three linked cameras", "row_count": len(table)}
-        picked = np.r_[eligible[::5], eligible[-1]]
-        picked = np.unique(picked).astype(np.int64)
-        row_times = state["recorded_monotonic_ns"]
-        seqs, ages, camera_emb = {}, {}, {}
+            return {"trial": rel, "excluded": True,
+                    "reason": "no row has valid state and all three linked cameras",
+                    "row_count": len(table), "row_valid_count": int(row_valid.sum()),
+                    "camera_link": link_stats, "time_alignment_detail": time_detail}
+        picked = np.unique(np.r_[eligible[::5], eligible[-1]]).astype(np.int64)
+        node_lookup = np.searchsorted(eligible, picked).astype(np.int64)
+        seqs = {camera: link_arrays[camera]["frame_sequence"][eligible].copy() for camera in CAMERAS}
+        ages = {camera: link_arrays[camera]["age_ns"][eligible].copy() for camera in CAMERAS}
+        camera_emb = {}
         for camera in CAMERAS:
-            seqs[camera] = state[f"{camera}_frame_sequence"][eligible].copy()
-            ages[camera] = state[f"{camera}_age_ns"][eligible].copy()
-            stored_seq = emb[f"{camera}_frame_sequence"]
-            lookup = {int(v): i for i, v in enumerate(stored_seq)}
-            idx = np.asarray([lookup[int(v)] for v in seqs[camera]], dtype=np.int64)
-            camera_emb[camera] = emb[f"{camera}_pooled"][idx].astype(np.float32)
-            node_lookup = np.asarray([int(np.flatnonzero(eligible == row)[0]) for row in picked], dtype=np.int64)
+            pooled = link_arrays[camera]["pooled"]
+            frame_indices = link_arrays[camera]["feature_indices"]
+            seq_to_feature = {int(value): int(idx) for value, idx in zip(
+                np.asarray(emb[f"{camera}_frame_sequence"]), np.arange(len(frame_indices), dtype=np.int64))}
+            selected_indices = np.asarray([seq_to_feature[int(value)] for value in seqs[camera]], dtype=np.int64)
+            camera_emb[camera] = pooled[selected_indices].astype(np.float32)
         phase = state["phase"][eligible].copy()
         phase_node = state["phase"][picked].copy()
         grips = np.column_stack([
@@ -120,11 +207,13 @@ def _load_trial(rel: str) -> dict:
         hand_r6 = _r6(hand_R)
         return {
             "trial": rel, "excluded": False, "row_count": len(table),
-            "eligible_rows": eligible, "node_rows": picked, "node_lookup": node_lookup,
+            "row_valid_count": int(row_valid.sum()), "eligible_rows": eligible,
+            "node_rows": picked, "node_lookup": node_lookup,
             "trial_start_ns": int(row_times[0]), "trial_end_ns": int(row_times[-1]),
             "camera_emb": camera_emb, "camera_seq": seqs, "camera_age": ages,
             "phase": phase, "phase_node": phase_node, "grips": grips,
             "hand_p": hand_p, "hand_R": hand_R, "hand_r6": hand_r6,
+            "camera_link": link_stats, "time_alignment_detail": time_detail,
         }
 
 
@@ -143,17 +232,79 @@ def _normalize_fit_pca(node_x: np.ndarray, row_x: np.ndarray) -> tuple[np.ndarra
     return node_y, row_y, stats
 
 
-def _collect_trials(manifest: dict) -> tuple[list[dict], list[dict]]:
+def _time_alignment_summary(records: list[dict]) -> dict:
+    per_trial = {}
+    totals = {camera: {"offset_ns": [], "jitter_ns": [], "slope_ppm": [],
+                       "age_ns": [], "linked_rows": 0, "missing_rows": 0, "row_count": 0}
+              for camera in CAMERAS}
+    all_linked = row_valid_linked = row_total = 0
+    for item in records:
+        detail = item["time_alignment_detail"]
+        row_total += int(detail["row_count"])
+        all_linked += int(detail["all_camera_linked_count"])
+        row_valid_linked += int(detail["row_valid_all_camera_linked_count"])
+        trial_camera = {}
+        for camera in CAMERAS:
+            value = detail["cameras"][camera]
+            jitter = np.asarray(value["jitter_ns"], dtype=np.float64)
+            ages = np.asarray(value["age_ns"], dtype=np.int64)
+            slope = value["slope_ppm"]
+            trial_camera[camera] = {
+                "offset_ns": int(value["offset_ns"]),
+                "jitter_ns_p50_p90_max": percentiles(jitter, (50, 90, 100)),
+                "slope_ppm": slope,
+                "linked_rows": int(value["linked_count"]),
+                "missing_rows": int(value["missing_count"]),
+                "age_ms_p50_p90_max": [float(x) for x in np.percentile(ages, [50, 90, 100]) / 1e6] if len(ages) else [None] * 3,
+            }
+            total = totals[camera]
+            total["offset_ns"].append(int(value["offset_ns"]))
+            total["jitter_ns"].append(jitter)
+            if slope is not None:
+                total["slope_ppm"].append(float(slope))
+            total["age_ns"].append(ages)
+            total["linked_rows"] += int(value["linked_count"])
+            total["missing_rows"] += int(value["missing_count"])
+            total["row_count"] += int(detail["row_count"])
+        per_trial[item["trial"]] = trial_camera
+    camera_summary = {}
+    for camera, values in totals.items():
+        offsets = np.asarray(values["offset_ns"], dtype=np.float64)
+        jitter = np.concatenate(values["jitter_ns"]) if values["jitter_ns"] else np.zeros(0)
+        slopes = np.asarray(values["slope_ppm"], dtype=np.float64)
+        ages = np.concatenate(values["age_ns"]) if values["age_ns"] else np.zeros(0, dtype=np.int64)
+        camera_summary[camera] = {
+            "trial_count": len(offsets),
+            "offset_ns_min_p10_p50_p90_max": percentiles(offsets, (0, 10, 50, 90, 100)),
+            "jitter_ns_p50_p90_max": percentiles(jitter, (50, 90, 100)),
+            "slope_ppm_p50_max": [float(np.percentile(slopes, 50)), float(np.max(slopes))] if len(slopes) else [None, None],
+            "linked_rows": int(values["linked_rows"]),
+            "missing_rows": int(values["missing_rows"]),
+            "age_ms_p50_p90_max": [float(x) for x in np.percentile(ages, [50, 90, 100]) / 1e6] if len(ages) else [None] * 3,
+        }
+    return {
+        "rule": "head uses capture_monotonic_time_ns; wrist uses capture_monotonic_time_ns + min(receive_monotonic_ns - capture_monotonic_time_ns) per trial and camera; causal latest prior frame with age <= 100 ms",
+        "row_count": row_total,
+        "all_three_cameras_linked_rows": all_linked,
+        "row_valid_and_all_three_cameras_linked_rows": row_valid_linked,
+        "camera_summary": camera_summary,
+        "per_trial": per_trial,
+    }
+
+
+def _collect_trials(manifest: dict) -> tuple[list[dict], list[dict], dict]:
     records = [_load_trial(rel) for rel in sorted(manifest["trials"])]
     included = [value for value in records if not value["excluded"]]
     trial_records = [{"trial": item["trial"], "excluded": item["excluded"],
                       "reason": item.get("reason"), "row_count": item["row_count"],
+                      "row_valid_count": item.get("row_valid_count", 0),
+                      "camera_link": item.get("camera_link", {}),
                       "eligible_row_count": len(item["eligible_rows"]) if not item["excluded"] else 0,
                       "node_count": len(item["node_rows"]) if not item["excluded"] else 0}
                      for item in records]
     if not included:
         raise ImageGraphError("I3 has no included trials")
-    return included, trial_records
+    return included, trial_records, _time_alignment_summary(records)
 
 
 def _assemble(included: list[dict]) -> tuple[dict, dict]:
@@ -539,7 +690,7 @@ def run_i3() -> dict:
     check_data_root()
     manifest, manifest_sha=load_inputs_manifest()
     graph_dir=OUTPUT_ROOT/"graph"
-    expected=[graph_dir/name for name in ("nodes.npz","radii.npy","edges_csr.npz","cost_rows.npy","candidates.npz","tau_kappa.json","features_mu_sigma.npz")]
+    expected=[graph_dir/name for name in ("nodes.npz","radii.npy","edges_csr.npz","cost_rows.npy","candidates.npz","tau_kappa.json","features_mu_sigma.npz","time_align.json")]
     expected.extend(graph_dir/f"pca_{camera}.npz" for camera in CAMERAS)
     graph_outputs=list(expected)
     done=OUTPUT_ROOT/"I3.done.json"
@@ -547,7 +698,7 @@ def run_i3() -> dict:
     if not i1_done.is_file() or not i2_done.is_file(): raise ImageGraphError("I1 and I2 must be complete before I3")
     stage_sources={"I1.done.json":sha256_file(i1_done),"I2.done.json":sha256_file(i2_done)}
     cfg=sha256_json({"configuration_sha256":manifest["configuration_sha256"],"i3":"Theia-T+grip+measured-dex1"})
-    signature=stage_signature(manifest_sha,cfg,{"node_stride_valid_rows":5,"knn":16,"block":512,"components":list(COMPONENTS),"epsilon_image":"node_delta_p10","source_stage_markers_sha256":stage_sources})
+    signature=stage_signature(manifest_sha,cfg,{"node_stride_valid_rows":5,"knn":16,"block":512,"components":list(COMPONENTS),"epsilon_image":"node_delta_p10","wrist_time_alignment":"capture + min(receive - capture) per trial and wrist camera","head_time_alignment":"capture_monotonic_time_ns unchanged","source_stage_markers_sha256":stage_sources})
     expected.extend(OUTPUT_ROOT/"report"/f"montage_{i}.jpg" for i in range(6))
     if done.is_file():
         with done.open(encoding="utf-8") as stream: saved=json.load(stream)
@@ -560,7 +711,7 @@ def run_i3() -> dict:
         saved=load_json(graph_dir/"tau_kappa.json")
         if saved.get("signature")!=signature or "stage_result" not in saved:
             raise ImageGraphError("existing graph signature/result differs; refusing overwrite")
-        included,_=_collect_trials(manifest)
+        included,_,_=_collect_trials(manifest)
         arrays,_=_assemble(included)
         with np.load(graph_dir/"nodes.npz") as stored:
             o=stored["o"].astype(np.float32)
@@ -572,7 +723,7 @@ def run_i3() -> dict:
         write_json_once(done,{"signature":signature,"code_commit":git_commit(),"result":result})
         return result
     started=time.monotonic()
-    included,trial_records=_collect_trials(manifest)
+    included,trial_records,time_alignment=_collect_trials(manifest)
     arrays,pca_info=_assemble(included)
     node_components=_component_lists(arrays,True); row_components=_component_lists(arrays,False)
     o,row_o,means,stds,dims=_o_standardize(node_components,row_components)
@@ -624,6 +775,7 @@ def run_i3() -> dict:
     quality["trial_inclusion"]=trial_records; quality["node_count"]=n
     base_result={"stage":"I3","node_count":n,"trial_count":len(included),"excluded_trial_count":len(trial_records)-len(included),
                 "bridge_stats":bridge_stats,"row_cost":cost_stats,"tau_kappa":tau_kappa,
+                "time_alignment":time_alignment,
                 "pca_explained_variance_ratio_sum":{c:pca_info[c]["explained_variance_ratio_sum"] for c in CAMERAS},
                 "component_delta_and_radii":delta_stats,"quality":quality,
                 "knn_block_size":BLOCK,"bridge_block_size":BLOCK,"bridge_worker_count":bridge_stats["worker_count"],
@@ -642,6 +794,7 @@ def run_i3() -> dict:
         np.save(temp/"cost_rows.npy",cost_rows,allow_pickle=False)
         np.savez_compressed(temp/"candidates.npz",trial=candidate_trial,row=candidate_row)
         np.savez_compressed(temp/"features_mu_sigma.npz",mu=means,sigma=stds,component_dims=dims)
+        (temp/"time_align.json").write_text(json.dumps({"signature":signature,**time_alignment},ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
         for camera,stats in pca_info.items():
             np.savez_compressed(temp/f"pca_{camera}.npz",mean=stats["mean"],std=stats["std"],components=stats["components"],
                                 explained_variance_ratio=stats["explained_variance_ratio"],explained_variance_ratio_sum=stats["explained_variance_ratio_sum"])

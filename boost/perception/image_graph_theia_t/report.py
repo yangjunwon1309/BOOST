@@ -80,8 +80,8 @@ def run_report() -> dict:
     lines += ["",f"GPU allocated peak bytes: {i1r['gpu_memory_max_bytes']}",
               f"I1 total frames: {i1r['frame_count']}; monitor wall time: {_fmt(i1_exec.get('wall_time_s') if i1_exec else None,2)} s; aggregate img/s: {_fmt(i1r['frame_count']/max(1e-12,i1_exec['wall_time_s']) if i1_exec else None,2)}.",""]
 
-    # Recompute linked-frame distributions from the persisted per-row I2 arrays.
-    age_by_camera={c:[] for c in CAMERAS}; missing_by_camera={c:0 for c in CAMERAS}; row_count=0; all_linked=0
+    # I1/I2 remain unchanged; corrected causal camera links are measured and saved by I3.
+    row_count=row_valid_count=0
     first_checks=[]
     for rel in sorted(manifest["trials"]):
         state_path=OUTPUT_ROOT/"hand_pose"/Path(rel).with_suffix(".npz")
@@ -89,11 +89,7 @@ def run_report() -> dict:
         if not state_path.is_file() or not done_path.is_file(): raise ImageGraphError(f"I2 artifact missing: {rel}")
         with np.load(state_path) as state:
             row_count+=len(state["row"])
-            valid=np.logical_and.reduce([state[f"{c}_valid"].astype(bool) for c in CAMERAS])
-            all_linked+=int(valid.sum())
-            for c in CAMERAS:
-                age=state[f"{c}_age_ns"]; good=age>=0
-                age_by_camera[c].extend((age[good]/1e6).tolist()); missing_by_camera[c]+=int((~good).sum())
+            row_valid_count+=int(state["row_valid"].sum())
         per=load_json(done_path)["result"]["first_valid_row_P2_check"]
         for side in ("left","right"):
             val=per.get("by_side",{}).get(side,{"available":False,"reason":per.get("reason","unavailable")})
@@ -104,13 +100,22 @@ def run_report() -> dict:
                                  _fmt(val.get("position_error_mm")),_fmt(val.get("rotation_error_deg")),
                                  val.get("P2_position_p50_p90_max_mm","—"),val.get("P2_rotation_p50_p90_max_deg","—"),
                                  within_max])
-    lines += ["## I2 행과 프레임 연결", ""]
-    lines += _table(["camera","rows with link","missing rows","age ms p50","age ms p90","age ms max"],[
-        [c,len(age_by_camera[c]),missing_by_camera[c],*_map_fmt(np.percentile(age_by_camera[c],[50,90,100]) if age_by_camera[c] else [None]*3)] for c in CAMERAS])
-    lines += ["",f"data.csv rows: {row_count}; row_valid and all three linked cameras: {all_linked}.",
+    lines += ["## I2 행과 FK", ""]
+    lines += [f"data.csv rows: {row_count}; row_valid rows: {row_valid_count}.",
               "", "### 첫 유효 행 FK와 P2(c)", ""]
     lines += _table(["trial","row","side","position error mm","rotation error °","P2(c) position p50/p90/max mm","P2(c) rotation p50/p90/max °","within P2(c) maxima"],first_checks)
     lines += ["", "손 pose: G1Dex1Kinematics.sample_row, measured q29 with waist; pelvis frame. P2 단계 결과 재사용.", ""]
+
+    alignment=i3r["time_alignment"]
+    lines += ["## I3 카메라 시간 정렬", ""]
+    lines += [f"rows: {alignment['row_count']}; all three cameras linked: {alignment['all_three_cameras_linked_rows']}; row_valid and all three linked: {alignment['row_valid_and_all_three_cameras_linked_rows']}.",
+              "Head uses capture_monotonic_time_ns. Each wrist trial uses capture_monotonic_time_ns + min(receive_monotonic_ns − capture_monotonic_time_ns).", ""]
+    lines += _table(["camera","trial offset ns min/p10/p50/p90/max","jitter ns p50/p90/max","slope ppm p50/max","linked rows","missing rows","age ms p50/p90/max"],[
+        [camera,alignment["camera_summary"][camera]["offset_ns_min_p10_p50_p90_max"],
+         alignment["camera_summary"][camera]["jitter_ns_p50_p90_max"],
+         alignment["camera_summary"][camera]["slope_ppm_p50_max"],
+         alignment["camera_summary"][camera]["linked_rows"],alignment["camera_summary"][camera]["missing_rows"],
+         alignment["camera_summary"][camera]["age_ms_p50_p90_max"]] for camera in CAMERAS])
 
     lines += ["## I3 그래프", ""]
     lines += _table(["항목","값"],[["nodes",i3r["node_count"]],["included trials",i3r["trial_count"]],
@@ -164,7 +169,7 @@ def run_report() -> dict:
             resource_rows.append([stage,_fmt(rec.get("wall_time_s"),2),rec.get("max_pss_bytes"),rec.get("memory_max_bytes"),rec.get("worker_count"),rec.get("exit_code")])
     lines+=_table(["stage","wall time s","max PSS bytes","MemoryMax bytes","workers","exit"],resource_rows)
     lines += ["", f"I1 GPU peak allocated bytes: {i1r['gpu_memory_max_bytes']}.",
-              "", "## 산출물", "", "`emb/<trial>.npz`, `hand_pose/<trial>.npz`, `graph/nodes.npz`, `graph/pca_<camera>.npz`, `graph/radii.npy`, `graph/edges_csr.npz`, `graph/cost_rows.npy`, `graph/candidates.npz`, `graph/tau_kappa.json`, `graph/features_mu_sigma.npz`.",
+              "", "## 산출물", "", "`emb/<trial>.npz`, `hand_pose/<trial>.npz`, `graph/nodes.npz`, `graph/time_align.json`, `graph/pca_<camera>.npz`, `graph/radii.npy`, `graph/edges_csr.npz`, `graph/cost_rows.npy`, `graph/candidates.npz`, `graph/tau_kappa.json`, `graph/features_mu_sigma.npz`.",
               "", "## Commit", ""]
     import subprocess
     commits=subprocess.run(["git","-C",str(ROOT),"log","--oneline","origin/graph-prep..HEAD"],check=True,capture_output=True,text=True).stdout.strip().splitlines()

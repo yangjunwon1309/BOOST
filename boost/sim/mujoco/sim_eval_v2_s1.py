@@ -650,8 +650,16 @@ def run_s1() -> dict:
 def main() -> None:
     hard = run_hard_checks()
     print(json.dumps({
-        "qpos_mapping": hard["qpos_mapping"],
-        "rest_checks": hard["rest_checks"],
+        "qpos_mapping": {
+            "hard_pass": hard["qpos_mapping"]["hard_pass"],
+            "position_error_mm_max": hard["qpos_mapping"]["position_error_mm_max"],
+            "rotation_error_deg_max": hard["qpos_mapping"]["rotation_error_deg_max"],
+            "initial_state_count": len(hard["qpos_mapping"]["per_trial"]),
+        },
+        "rest_checks": [{key: item.get(key) for key in (
+            "profile", "simulated_seconds", "no_nan", "parcel_sinking_depth_mm",
+            "parcel_wobble_displacement_mm_p90", "wall_time_s", "max_pss_kib",
+        )} for item in hard["rest_checks"]],
     }, indent=2), flush=True)
     run_s1()
 

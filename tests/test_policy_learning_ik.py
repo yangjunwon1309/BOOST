@@ -8,11 +8,15 @@ from boost.perception.policy_learning.ik import G1Dex1Model, RIGHT_ARM_JOINT_NAM
 
 
 class PolicyIKTests(unittest.TestCase):
-    def test_ik_returns_current_pose_for_fk_goal(self):
+    def test_ik_recovers_a_local_fk_goal(self):
         model = G1Dex1Model()
-        q = np.zeros(29, dtype=np.float64)
-        target = model.forward(q)
-        result = model.ik_right_arm(q, target)
+        rng = np.random.default_rng(0)
+        q_target = np.zeros(29, dtype=np.float64)
+        q_target[model.arm_positions] = np.asarray([0.2, -0.2, 0.15, 0.6, -0.1, 0.2, 0.1])
+        target = model.forward(q_target)
+        q_now = q_target.copy()
+        q_now[model.arm_positions] += rng.uniform(-0.1, 0.1, size=len(model.arm_positions))
+        result = model.ik_right_arm(q_now, target)
         self.assertFalse(result.failed)
         self.assertEqual(result.q_arm7.shape, (len(RIGHT_ARM_JOINT_NAMES),))
         self.assertLessEqual(result.position_error_m, 1e-3)

@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 from .common import (
-    OUTPUT_ROOT, ROOT, PolicyLearningError, finish_stage, load_manifest,
+    OUTPUT_ROOT, ROOT, PolicyLearningError, finish_stage, load_manifest, read_json,
     sha256_file, sha256_json, validate_done,
 )
 
@@ -378,18 +378,33 @@ def run_report() -> dict:
     })
     config_sha = sha256_json({"report": "boost_bc_gc_v1", "phase_ids": PHASE_NAMES,
                               "base_commit": BASE_COMMIT, "checkpoints": CHECKPOINTS})
-    outputs = [REPORT_PATH, REPORT_OUTPUT]
-    if validate_done("report", input_sha, config_sha, outputs):
-        return {"stage": "report", "skipped": True, "report_path": str(REPORT_PATH)}
-
+    outputs = [REPORT_OUTPUT]
     content = _build_report()
-    for path in outputs:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with path.open("x", encoding="utf-8") as stream:
-                stream.write(content)
-        except FileExistsError as exc:
-            raise PolicyLearningError(f"refusing to overwrite existing report: {path}") from exc
+    done_path = OUTPUT_ROOT / "report.done.json"
+    if done_path.is_file():
+        if validate_done("report", input_sha, config_sha, outputs):
+            done = read_json(done_path)
+            expected_repo_sha = done.get("result", {}).get("repo_report_sha256")
+            if not REPORT_PATH.is_file() or sha256_file(REPORT_PATH) != expected_repo_sha:
+                raise PolicyLearningError(f"repository report differs from report completion record: {REPORT_PATH}")
+            return {"stage": "report", "skipped": True, "report_path": str(REPORT_PATH)}
+        raise PolicyLearningError(f"report completion marker exists but output is incomplete: {done_path}")
+    elif REPORT_PATH.exists() or REPORT_OUTPUT.exists():
+        # A prior attempt can create both report files before writing its done
+        # marker. Reuse only byte-identical outputs; never overwrite them.
+        encoded = content.encode("utf-8")
+        for path in (REPORT_PATH, REPORT_OUTPUT):
+            if not path.is_file() or path.read_bytes() != encoded:
+                raise PolicyLearningError(f"refusing to replace partial or mismatched report: {path}")
+    else:
+        for path in (REPORT_PATH, REPORT_OUTPUT):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with path.open("x", encoding="utf-8") as stream:
+                    stream.write(content)
+            except FileExistsError as exc:
+                raise PolicyLearningError(f"refusing to overwrite existing report: {path}") from exc
     result = {"stage": "report", "skipped": False, "report_path": str(REPORT_PATH),
-              "seconds": time.perf_counter() - started, "input_count": len(input_paths)}
+              "seconds": time.perf_counter() - started, "input_count": len(input_paths),
+              "repo_report_sha256": sha256_file(REPORT_PATH)}
     return finish_stage("report", input_sha, config_sha, outputs, result)

@@ -345,7 +345,7 @@ def run_evaluation() -> dict:
         "gpu_peak_allocated_bytes": int(torch.cuda.max_memory_allocated(device)),
         "gpu_peak_reserved_bytes": int(torch.cuda.max_memory_reserved(device)),
     }
-    EVAL_DIR.mkdir(parents=True, exist_ok=False)
+    EVAL_DIR.mkdir(parents=True, exist_ok=True)
     write_json_once(EVAL_DIR / "ik_lower_bound.json", lower_record)
     write_json_once(EVAL_DIR / "teacher_map.json", teacher_map_record)
     write_json_once(EVAL_DIR / "teacher_highest_weight_node.json", teacher_node_record)

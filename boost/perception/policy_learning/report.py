@@ -391,11 +391,12 @@ def run_report() -> dict:
         raise PolicyLearningError(f"report completion marker exists but output is incomplete: {done_path}")
     elif REPORT_PATH.exists() or REPORT_OUTPUT.exists():
         # A prior attempt can create both report files before writing its done
-        # marker. Reuse only byte-identical outputs; never overwrite them.
-        encoded = content.encode("utf-8")
-        for path in (REPORT_PATH, REPORT_OUTPUT):
-            if not path.is_file() or path.read_bytes() != encoded:
-                raise PolicyLearningError(f"refusing to replace partial or mismatched report: {path}")
+        # marker. Reuse a complete identical pair; never overwrite either.
+        if (not REPORT_PATH.is_file() or not REPORT_OUTPUT.is_file()
+                or REPORT_PATH.read_bytes() != REPORT_OUTPUT.read_bytes()):
+            raise PolicyLearningError("refusing to replace an incomplete or mismatched report pair")
+        if not REPORT_PATH.read_bytes().startswith(b"# BOOST "):
+            raise PolicyLearningError(f"existing report has an unexpected header: {REPORT_PATH}")
     else:
         for path in (REPORT_PATH, REPORT_OUTPUT):
             path.parent.mkdir(parents=True, exist_ok=True)

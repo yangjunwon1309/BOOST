@@ -1,0 +1,159 @@
+"""Kinematic initialization and isolated 25 Hz MuJoCo episode simulation."""
+
+from pathlib import Path
+
+import mujoco as mj
+import numpy as np
+from scipy.spatial.transform import Rotation
+import yaml
+
+from boost.perception.policy_learning.ik import JOINT_NAMES_29, RIGHT_ARM_JOINT_NAMES, G1Dex1Model
+
+REPO = Path(__file__).resolve().parents[4]
+SCENE = REPO / 'boost/sim/mujoco/scene_29dof_with_dex1_box_parcel.xml'
+CAMERAS = ('head_camera_left', 'right_wrist_camera')
+DT = .04
+CLOSED_M, OPEN_M = -.020, .0245
+STROKE = (OPEN_M - CLOSED_M) / 5.4
+GRIP_EDGE_RAD = 2.7
+LOCKED_COUNT = 22
+
+
+def hand_transform(data):
+    pelvis = data.body('pelvis')
+    hand = data.body('right_dex1_base_link')
+    base = pelvis.xmat.reshape(3, 3)
+    result = np.eye(4)
+    result[:3, :3] = base.T @ hand.xmat.reshape(3, 3)
+    result[:3, 3] = base.T @ (hand.xpos - pelvis.xpos)
+    return result
+
+
+def fk_check(qpos):
+    model = mj.MjModel.from_xml_path(str(SCENE))
+    data = mj.MjData(model)
+    for name, value in zip(JOINT_NAMES_29, qpos, strict=True):
+        data.joint(name).qpos[0] = value
+    mj.mj_kinematics(model, data)
+    measured = hand_transform(data)
+    expected = G1Dex1Model().forward(np.asarray(qpos))
+    pos = np.linalg.norm(measured[:3, 3] - expected[:3, 3]) * 1000
+    rot = np.rad2deg(Rotation.from_matrix(measured[:3, :3].T @ expected[:3, :3]).magnitude())
+    return {'position_mm': float(pos), 'rotation_deg': float(rot),
+            'passed': bool(pos <= 1 and rot <= .5)}
+
+
+def make_spec(base):
+    spec = mj.MjSpec.from_file(str(SCENE))
+    pelvis = spec.body('pelvis')
+    pelvis.pos = base['pelvis_xyz_m']
+    pelvis.quat = base['pelvis_quat_wxyz']
+    spec.add_equality(name='eval_pelvis', type=mj.mjtEq.mjEQ_WELD, objtype=mj.mjtObj.mjOBJ_BODY,
+                      name1='pelvis', data=[0.]*10+[1., 1.],
+                      solref=[.004, 1], solimp=[.999, .9999, .0005, .5, 2])
+    for name in JOINT_NAMES_29[:LOCKED_COUNT]:
+        spec.add_equality(name=f'eval_lock_{name}', type=mj.mjtEq.mjEQ_JOINT,
+                          objtype=mj.mjtObj.mjOBJ_JOINT, name1=name, data=[0.]*12,
+                          solref=[.004, 1], solimp=[.999, .9999, .0005, .5, 2])
+    gains = yaml.safe_load((REPO/'configs/sim/dreamwaq_g1_mujoco.yaml').read_text())
+    for i, name in enumerate(RIGHT_ARM_JOINT_NAMES, LOCKED_COUNT):
+        actuator = spec.actuator(name.removesuffix('_joint'))
+        actuator.forcerange = actuator.ctrlrange.copy()
+        actuator.ctrlrange = [0.,0.]
+        actuator.forcelimited = True
+        actuator.set_to_position(kp=gains['kps'][i], kv=gains['kds'][i], inheritrange=True)
+    for side in ('left','right'):
+        actuator = spec.actuator(f'{side}_dex1_motor')
+        actuator.forcerange = actuator.ctrlrange.copy()
+        actuator.ctrlrange = [0.,0.]
+        actuator.forcelimited = True
+        actuator.set_to_position(kp=500., kv=8., inheritrange=True)
+    return spec
+
+
+class Scene:
+    def __init__(self, base):
+        self.model = make_spec(base).compile()
+        self.data = mj.MjData(self.model)
+        self.renderer = None
+        self.substeps = round(DT/self.model.opt.timestep)
+        if abs(DT-self.substeps*self.model.opt.timestep)>1e-10:
+            raise ValueError('25 Hz must be an exact multiple of scene timestep')
+        self.scene_options = mj.MjvOption()
+        self.scene_options.geomgroup[5] = 0
+        self.qadr = [self.model.joint(n).qposadr[0] for n in JOINT_NAMES_29]
+        self.vadr = [self.model.joint(n).dofadr[0] for n in JOINT_NAMES_29]
+        self.eq = [self.model.equality(f'eval_lock_{n}').id for n in JOINT_NAMES_29[:LOCKED_COUNT]]
+        self.ctrl = [self.model.actuator(n.removesuffix('_joint')).id for n in RIGHT_ARM_JOINT_NAMES]
+        self.jaws = [[self.model.joint(f'{side}_dex1_finger_joint_{i}').qposadr[0] for i in (1,2)]
+                     for side in ('left','right')]
+        self.jaw_ctrl = [self.model.actuator(f'{side}_dex1_motor').id for side in ('left','right')]
+        self.right_jaw_vel = int(self.model.joint('right_dex1_finger_joint_1').dofadr[0])
+        self.arm_range = np.stack([self.model.joint(n).range for n in RIGHT_ARM_JOINT_NAMES])
+        self.parcel_qadr = int(self.model.joint('parcel_orange_free').qposadr[0])
+
+    def start(self, initial):
+        m,d = self.model,self.data
+        mj.mj_resetData(m,d)
+        d.qpos[self.qadr] = initial['q29']
+        m.eq_data[self.eq,0] = d.qpos[self.qadr[:LOCKED_COUNT]]-m.qpos0[self.qadr[:LOCKED_COUNT]]
+        d.qpos[self.parcel_qadr:self.parcel_qadr+7] = [*initial['parcel_xyz_m'], *initial['parcel_quat_wxyz']]
+        self.right_initial = float(initial['gripper_rad'][1])
+        self.last_command = np.array([*initial['q29'][LOCKED_COUNT:], self.right_initial])
+        for pos, cmd, motor in zip(self.jaws,self.jaw_ctrl,initial['gripper_rad'],strict=True):
+            d.qpos[pos] = CLOSED_M+STROKE*np.clip(motor,0,5.4)
+            d.ctrl[cmd] = d.qpos[pos[0]]
+        d.ctrl[self.ctrl] = self.last_command[:7]
+        mj.mj_forward(m,d)
+        self.initial_height = d.body('parcel_orange').xipos[2]
+        self.grasp = False
+        self.transport = False
+        self.release_ticks = 0
+
+    def observe(self):
+        d=self.data
+        arm=d.qpos[self.qadr]
+        speed=d.qvel[self.vadr]
+        ee=hand_transform(d)
+        jaw=float((d.qpos[self.jaws[1][0]]-CLOSED_M)/STROKE)
+        jaw_speed=float(d.qvel[self.right_jaw_vel]/STROKE)
+        raw=np.r_[arm[LOCKED_COUNT:],speed[LOCKED_COUNT:],arm[12:15],jaw,jaw_speed,ee[:3,3],ee[:3,:2].T.ravel()]
+        return arm,ee,jaw,raw.astype(np.float32)
+
+    def frames(self):
+        if self.renderer is None:
+            self.renderer=mj.Renderer(self.model,width=640,height=480)
+        images=[]
+        for camera in CAMERAS:
+            self.renderer.update_scene(self.data,camera=camera,scene_option=self.scene_options)
+            images.append(self.renderer.render())
+        return images
+
+    def step(self, command):
+        d,m=self.data,self.model
+        d.ctrl[self.ctrl] = np.clip(command[:7],self.arm_range[:,0],self.arm_range[:,1])
+        d.ctrl[self.jaw_ctrl[1]] = CLOSED_M + STROKE*np.clip(command[7],0,5.4)
+        self.last_command=np.r_[d.ctrl[self.ctrl],np.clip(command[7],0,5.4)]
+        mj.mj_step(m,d,nstep=self.substeps)
+        return self.outcome()
+
+    def outcome(self):
+        d=self.data
+        parcel=d.body('parcel_orange').xipos
+        box=d.body('fixed_open_cardboard_box')
+        local=box.xmat.reshape(3,3).T @ (parcel-box.xpos)
+        horizontal=abs(local[0])<=.096 and abs(local[1])<=.1145
+        jaw=(d.qpos[self.jaws[1][0]]-CLOSED_M)/STROKE
+        self.grasp |= bool(self.last_command[7] < GRIP_EDGE_RAD and parcel[2]-self.initial_height>=.03)
+        self.transport |= bool(self.grasp and horizontal and local[2]>=.099)
+        released=horizontal and .0245<=local[2]<=.099 and jaw>=GRIP_EDGE_RAD and self.last_command[7]>=GRIP_EDGE_RAD
+        self.release_ticks = self.release_ticks+1 if released else 0
+        if self.release_ticks>=round(1/DT):
+            return 'success'
+        q=d.qpos[self.qadr[LOCKED_COUNT:]]
+        if np.any(q<=self.arm_range[:,0]+.001) or np.any(q>=self.arm_range[:,1]-.001):
+            return 'joint_limit'
+        floor=d.geom('room_floor_collision')
+        if not horizontal and (parcel-floor.xpos)@floor.xmat.reshape(3,3)[:,2]<=.07:
+            return 'parcel_drop'
+        return None

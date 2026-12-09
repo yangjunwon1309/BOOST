@@ -1,4 +1,24 @@
+# ChArUco intrinsics in each cropped eye's 640x480 coordinates.
+# Crop bounds are [x0, y0, x1, y1] in the 180-degree-rotated stereo frame.
 head_camera_upright:
+  source_rotation_deg: 180
+  image_crop: [640, 0, 1280, 480]
+  fx: 341.795947078468
+  fy: 340.708398136435
+  cx: 369.203311382555
+  cy: 210.146764792136
+  dist: [0.094049584969, -0.115406529761, 0.000798247666, 0.003372323242, 0.038475465611]
+head_camera_right_upright:
+  source_rotation_deg: 180
+  image_crop: [0, 0, 640, 480]
+  fx: 342.496864062286
+  fy: 341.659194772679
+  cx: 329.026435543134
+  cy: 233.466337359221
+  dist: [0.086657404643, -0.110065002400, 0.004390342968, 0.002694397123, 0.039580080893]
+
+# Intrinsics used in the recorded poses checked by the historical U2 transform.
+head_camera_upright_legacy_u2:
   source_rotation_deg: 180
   image_crop: [640, 0, 1280, 480]
   fx: 481.5342051

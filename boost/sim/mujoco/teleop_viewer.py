@@ -7,13 +7,38 @@ import glfw
 import mujoco
 
 
+PREVIEW_CAMERAS = (
+    ("head_camera_left", "Head L"),
+    ("head_camera_right", "Head R"),
+    ("left_wrist_camera", "Wrist L"),
+    ("right_wrist_camera", "Wrist R"),
+)
+
+
 class TeleopViewer:
     def __init__(
-        self, model: mujoco.MjModel, data: mujoco.MjData, *, key_callback: Callable[[int], None]
+        self, model: mujoco.MjModel, data: mujoco.MjData, *,
+        key_callback: Callable[[int], None], camera_preview: bool = False,
     ):
+        self._previews = []
+        if camera_preview:
+            for name, label in PREVIEW_CAMERAS:
+                camera_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, name)
+                if camera_id < 0:
+                    continue
+                camera = mujoco.MjvCamera()
+                camera.type = mujoco.mjtCamera.mjCAMERA_FIXED
+                camera.fixedcamid = camera_id
+                width, height = model.cam_resolution[camera_id]
+                aspect = width / height if width > 0 and height > 0 else 4 / 3
+                self._previews.append((camera, label, aspect))
+            if not self._previews:
+                raise ValueError("This scene has no head or wrist cameras for --camera-preview.")
+
         if not glfw.init():
             raise RuntimeError("Could not initialize GLFW for the MuJoCo viewer.")
-        self._window = glfw.create_window(1200, 800, "BOOST MuJoCo", None, None)
+        width, height = (1440, 900) if self._previews else (1200, 800)
+        self._window = glfw.create_window(width, height, "BOOST MuJoCo", None, None)
         if not self._window:
             glfw.terminate()
             raise RuntimeError("Could not open the MuJoCo viewer window.")
@@ -63,19 +88,48 @@ class TeleopViewer:
     def is_running(self):
         return not glfw.window_should_close(self._window)
 
+    def _render(self, camera, viewport):
+        mujoco.mjv_updateScene(
+            self._model, self._data, self._options, None, camera,
+            mujoco.mjtCatBit.mjCAT_ALL, self._scene,
+        )
+        mujoco.mjr_render(viewport, self._scene, self._context)
+
+    def _render_previews(self, width, height):
+        gap = 4
+        mujoco.mjr_rectangle(mujoco.MjrRect(0, 0, width, height), .08, .08, .08, 1.)
+        for index, (camera, label, aspect) in enumerate(self._previews):
+            left = width * index // len(self._previews)
+            cell_width = width * (index + 1) // len(self._previews) - left
+            image_width = min(cell_width - 2 * gap, int((height - 2 * gap) * aspect))
+            image_height = int(image_width / aspect)
+            if image_width <= 0 or image_height <= 0:
+                continue
+            viewport = mujoco.MjrRect(
+                left + (cell_width - image_width) // 2, (height - image_height) // 2,
+                image_width, image_height,
+            )
+            self._render(camera, viewport)
+            mujoco.mjr_overlay(
+                mujoco.mjtFont.mjFONT_NORMAL, mujoco.mjtGridPos.mjGRID_TOPLEFT,
+                viewport, label, "", self._context,
+            )
+
     def sync(self):
         now = time.monotonic()
         if now < self._next_frame:
             return
-        self._next_frame = now + 1 / 60
+        self._next_frame = now + 1 / (30 if self._previews else 60)
         glfw.poll_events()
         width, height = glfw.get_framebuffer_size(self._window)
         if width and height:
-            mujoco.mjv_updateScene(
-                self._model, self._data, self._options, None, self._camera,
-                mujoco.mjtCatBit.mjCAT_ALL, self._scene,
-            )
-            mujoco.mjr_render(mujoco.MjrRect(0, 0, width, height), self._scene, self._context)
+            preview_height = 0
+            if self._previews:
+                camera_aspect = min(aspect for _, _, aspect in self._previews)
+                preview_height = min(int(width / len(self._previews) / camera_aspect), height * 2 // 5)
+            if preview_height:
+                self._render_previews(width, preview_height)
+            self._render(self._camera, mujoco.MjrRect(0, preview_height, width, height - preview_height))
             glfw.swap_buffers(self._window)
 
     def close(self):

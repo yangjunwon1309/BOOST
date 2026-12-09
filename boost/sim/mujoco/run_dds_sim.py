@@ -308,6 +308,10 @@ def parse_args() -> argparse.Namespace:
         "--viewer-keyboard", action="store_true",
         help="Enable the full MuJoCo UI and its visual shortcuts.",
     )
+    parser.add_argument(
+        "--camera-preview", action="store_true",
+        help="Show live head and wrist views in the locomotion viewer.",
+    )
     parser.add_argument("--no-realtime", action="store_true")
     parser.add_argument(
         "--hold-start-delay-s",
@@ -315,7 +319,10 @@ def parse_args() -> argparse.Namespace:
         default=0.0,
         help="hold initial physics for a delay, or until external rt/lowcmd is fresh",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.camera_preview and (args.headless or args.viewer_keyboard):
+        parser.error("--camera-preview requires the default viewer")
+    return args
 
 
 def main() -> int:
@@ -538,7 +545,9 @@ def main() -> int:
         if args.viewer_keyboard:
             viewer = mujoco.viewer.launch_passive(model, data, key_callback=on_viewer_key)
         else:
-            viewer = TeleopViewer(model, data, key_callback=on_viewer_key)
+            viewer = TeleopViewer(
+                model, data, key_callback=on_viewer_key, camera_preview=args.camera_preview,
+            )
     sim_period = float(model.opt.timestep)
     next_tick = time.monotonic()
     physics_start_wall = next_tick

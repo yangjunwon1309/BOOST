@@ -1,6 +1,8 @@
 <?xml version='1.0' encoding='utf-8'?>
 <mujocoinclude>
   <asset>
+    <include file="assets/box_parcel_room/surroundings/assets.xml" />
+    <texture name="room_backdrop" type="skybox" builtin="flat" width="64" height="64" rgb1="0.58 0.58 0.57" />
     <texture name="floor_photo_tex" type="2d" file="assets/box_parcel_room/photo_texture/floor.png" />
     <material name="floor_photo_mat" texture="floor_photo_tex" specular="0" />
     <mesh name="floor_photo_mesh" file="assets/box_parcel_room/photo_texture/floor.obj" />
@@ -26,14 +28,15 @@
       <camera name="box_right" pos="0.583233581 -0.308258748 0.304979634" xyaxes="0.447186035 0.893207591 0.0469558339 -0.354030431 0.128547476 0.926357383" fovy="43" />
       <camera name="box_left" pos="-0.576694931 0.271706236 0.319348579" xyaxes="-0.447186035 -0.893207591 -0.0469558339 0.333532439 -0.21523439 0.917840002" fovy="43" />
       <body name="measured_table_frame" pos="0 0 -0.023404873" quat="0.999708829 0.0234828056 -0.00554951222 -0.000130356073">
+        <include file="assets/box_parcel_room/surroundings/bodies.xml" />
         <geom name="room_floor_collision" type="plane" pos="0 0 -0.742" size="0 0 0.03" rgba="0.619607843 0.603921569 0.580392157 1" friction="0.8 0.005 0.0001" margin="0" />
         <geom name="floor_photo_visual" type="mesh" mesh="floor_photo_mesh" pos="0 0 -0.742" material="floor_photo_mat" contype="0" conaffinity="0" group="2" />
         <body name="fixed_worktable">
-          <geom name="tabletop" type="box" pos="-0.175 0.21 -0.0175" size="0.865 0.48 0.0175" rgba="0.15 0.15 0.16 1" margin="0" priority="1" friction="0.25 0.005 0.0001" />
-          <geom name="table_leg_0_0" type="box" pos="-0.92 -0.15 -0.3885" size="0.0175 0.0175 0.3535" rgba="0.15 0.15 0.16 1" margin="0" priority="1" friction="0.25 0.005 0.0001" />
-          <geom name="table_leg_0_1" type="box" pos="-0.92 0.57 -0.3885" size="0.0175 0.0175 0.3535" rgba="0.15 0.15 0.16 1" margin="0" priority="1" friction="0.25 0.005 0.0001" />
+          <geom name="tabletop" type="box" pos="-0.315 0.26 -0.0175" size="1.005 0.53 0.0175" rgba="0.15 0.15 0.16 1" margin="0" priority="1" friction="0.25 0.005 0.0001" />
+          <geom name="table_leg_0_0" type="box" pos="-1.2 -0.15 -0.3885" size="0.0175 0.0175 0.3535" rgba="0.15 0.15 0.16 1" margin="0" priority="1" friction="0.25 0.005 0.0001" />
+          <geom name="table_leg_0_1" type="box" pos="-1.2 0.67 -0.3885" size="0.0175 0.0175 0.3535" rgba="0.15 0.15 0.16 1" margin="0" priority="1" friction="0.25 0.005 0.0001" />
           <geom name="table_leg_1_0" type="box" pos="0.57 -0.15 -0.3885" size="0.0175 0.0175 0.3535" rgba="0.15 0.15 0.16 1" margin="0" priority="1" friction="0.25 0.005 0.0001" />
-          <geom name="table_leg_1_1" type="box" pos="0.57 0.57 -0.3885" size="0.0175 0.0175 0.3535" rgba="0.15 0.15 0.16 1" margin="0" priority="1" friction="0.25 0.005 0.0001" />
+          <geom name="table_leg_1_1" type="box" pos="0.57 0.67 -0.3885" size="0.0175 0.0175 0.3535" rgba="0.15 0.15 0.16 1" margin="0" priority="1" friction="0.25 0.005 0.0001" />
         </body>
         <body name="fixed_open_cardboard_box" pos="0.007 -0.0025 0">
           <geom name="box_floor" type="box" pos="0 0 0.00675" size="0.096 0.1145 0.00675" rgba="0 0 0 0" margin="0" priority="1" friction="0.55 0.005 0.0001" />
@@ -60,7 +63,8 @@
           </flexcomp>
         </body>
       </body>
-      <geom name="colmap_context_visual" type="mesh" mesh="colmap_context" contype="0" conaffinity="0" group="2" material="colmap_photo" />
+      <!-- Group 5 keeps the previous background available for visual comparison. -->
+      <geom name="colmap_context_visual" type="mesh" mesh="colmap_context" contype="0" conaffinity="0" group="5" material="colmap_photo" />
     </body>
   </worldbody>
   <deformable>

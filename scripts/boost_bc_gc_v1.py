@@ -20,7 +20,12 @@ def main() -> int:
                                            "tcn_compare_report",
                                            "dual_graph_a1_5", "dual_graph_a2", "dual_graph_a3",
                                            "dual_diag_a1_5", "dual_diag_a2", "dual_diag_a3",
-                                           "dual_report"))
+                                           "dual_report", "dual_nolw_head",
+                                           "dual_nolw_pca_graph", "dual_nolw_align_graph",
+                                           "dual_nolw_pca_diag", "dual_nolw_align_diag",
+                                           "dual_nolw_graph_a1_5", "dual_nolw_graph_a2", "dual_nolw_graph_a3",
+                                           "dual_nolw_diag_a1_5", "dual_nolw_diag_a2", "dual_nolw_diag_a3",
+                                           "dual_nolw_report"))
     args = parser.parse_args()
     if args.stage == "tests":
         import unittest
@@ -104,6 +109,32 @@ def main() -> int:
     elif args.stage == "dual_report":
         from boost.perception.policy_learning.dual_report import run_dual_report
         result = run_dual_report()
+    elif args.stage == "dual_nolw_head":
+        from boost.perception.policy_learning.dual_nolw import run_dual_nolw_head
+        result = run_dual_nolw_head()
+    elif args.stage == "dual_nolw_pca_graph":
+        from boost.perception.policy_learning.dual_nolw import run_dual_nolw_pca_graph
+        result = run_dual_nolw_pca_graph()
+    elif args.stage == "dual_nolw_align_graph":
+        from boost.perception.policy_learning.dual_nolw import run_dual_nolw_align_graph
+        result = run_dual_nolw_align_graph()
+    elif args.stage == "dual_nolw_pca_diag":
+        from boost.perception.policy_learning.dual_nolw import run_dual_nolw_pca_diag
+        result = run_dual_nolw_pca_diag()
+    elif args.stage == "dual_nolw_align_diag":
+        from boost.perception.policy_learning.dual_nolw import run_dual_nolw_align_diag
+        result = run_dual_nolw_align_diag()
+    elif args.stage.startswith("dual_nolw_graph_"):
+        from boost.perception.policy_learning.dual_nolw import run_dual_nolw_graph
+        alpha = {"a1_5": 1.5, "a2": 2.0, "a3": 3.0}[args.stage.removeprefix("dual_nolw_graph_")]
+        result = run_dual_nolw_graph(alpha)
+    elif args.stage.startswith("dual_nolw_diag_"):
+        from boost.perception.policy_learning.dual_nolw import run_dual_nolw_diag
+        alpha = {"a1_5": 1.5, "a2": 2.0, "a3": 3.0}[args.stage.removeprefix("dual_nolw_diag_")]
+        result = run_dual_nolw_diag(alpha)
+    elif args.stage == "dual_nolw_report":
+        from boost.perception.policy_learning.dual_nolw_report import run_dual_nolw_report
+        result = run_dual_nolw_report()
     else:
         from boost.perception.policy_learning.report import run_report
         result = run_report()

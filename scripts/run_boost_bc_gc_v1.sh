@@ -25,8 +25,14 @@ if [[ "$#" -ne 1 || ( "$1" != "split" && "$1" != "tests" && "$1" != "ik" && \
       "$1" != "dual_graph_a1_5" && "$1" != "dual_graph_a2" && \
       "$1" != "dual_graph_a3" && "$1" != "dual_diag_a1_5" && \
       "$1" != "dual_diag_a2" && "$1" != "dual_diag_a3" && \
-      "$1" != "dual_report" ) ]]; then
-  echo "usage: run_boost_bc_gc_v1.sh {tests|split|ik|data|graph_train|labels|bc|gc|eval|report|diag_candidates|tcn_head|tcn_graph|tcn_diag_z|tcn_same_head|tcn_same_graph|tcn_same_diag|tcn_align_head|tcn_align_graph|tcn_align_diag|tcn_compare_report|dual_graph_a1_5|dual_graph_a2|dual_graph_a3|dual_diag_a1_5|dual_diag_a2|dual_diag_a3|dual_report}" >&2
+      "$1" != "dual_report" && "$1" != "dual_nolw_head" && \
+      "$1" != "dual_nolw_pca_graph" && "$1" != "dual_nolw_align_graph" && \
+      "$1" != "dual_nolw_pca_diag" && "$1" != "dual_nolw_align_diag" && \
+      "$1" != "dual_nolw_graph_a1_5" && "$1" != "dual_nolw_graph_a2" && \
+      "$1" != "dual_nolw_graph_a3" && "$1" != "dual_nolw_diag_a1_5" && \
+      "$1" != "dual_nolw_diag_a2" && "$1" != "dual_nolw_diag_a3" && \
+      "$1" != "dual_nolw_report" ) ]]; then
+  echo "usage: run_boost_bc_gc_v1.sh {tests|split|ik|data|graph_train|labels|bc|gc|eval|report|diag_candidates|tcn_head|tcn_graph|tcn_diag_z|tcn_same_head|tcn_same_graph|tcn_same_diag|tcn_align_head|tcn_align_graph|tcn_align_diag|tcn_compare_report|dual_graph_a1_5|dual_graph_a2|dual_graph_a3|dual_diag_a1_5|dual_diag_a2|dual_diag_a3|dual_report|dual_nolw_head|dual_nolw_pca_graph|dual_nolw_align_graph|dual_nolw_pca_diag|dual_nolw_align_diag|dual_nolw_graph_a1_5|dual_nolw_graph_a2|dual_nolw_graph_a3|dual_nolw_diag_a1_5|dual_nolw_diag_a2|dual_nolw_diag_a3|dual_nolw_report}" >&2
   exit 2
 fi
 
@@ -46,7 +52,13 @@ if [[ "$stage" != "diag_candidates" && "$stage" != "tcn_head" && \
       "$stage" != "tcn_compare_report" && "$stage" != "dual_graph_a1_5" && \
       "$stage" != "dual_graph_a2" && "$stage" != "dual_graph_a3" && \
       "$stage" != "dual_diag_a1_5" && "$stage" != "dual_diag_a2" && \
-      "$stage" != "dual_diag_a3" && "$stage" != "dual_report" ]]; then
+      "$stage" != "dual_diag_a3" && "$stage" != "dual_report" && \
+      "$stage" != "dual_nolw_head" && "$stage" != "dual_nolw_pca_graph" && \
+      "$stage" != "dual_nolw_align_graph" && "$stage" != "dual_nolw_pca_diag" && \
+      "$stage" != "dual_nolw_align_diag" && "$stage" != "dual_nolw_graph_a1_5" && \
+      "$stage" != "dual_nolw_graph_a2" && "$stage" != "dual_nolw_graph_a3" && \
+      "$stage" != "dual_nolw_diag_a1_5" && "$stage" != "dual_nolw_diag_a2" && \
+      "$stage" != "dual_nolw_diag_a3" && "$stage" != "dual_nolw_report" ]]; then
   mounted="$(findmnt -T "$DATA_ROOT" -n -o TARGET)"
   if [[ "$mounted" != "/media/yjw/Extreme SSD" || ! -r "$DATA_ROOT" ]]; then
     echo "DATA_ROOT unavailable: $DATA_ROOT" >&2

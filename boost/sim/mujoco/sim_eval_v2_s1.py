@@ -498,7 +498,7 @@ def _summary(profile: str, results: list[dict], contact_record: dict,
         "max_pss_kib": max((int(item["max_pss_kib"] or 0) for item in results), default=0),
         "contact_profile": contact_record,
         "configuration": config,
-        "worker_count": 1,
+        "worker_count": EPISODE_WORKERS,
         "episodes": [{
             "trial": item["initial_state"]["trial"], "split": item["initial_state"]["split"],
             "grasp_reached": item["grasp_reached"], "transport_reached": item["transport_reached"],

@@ -16,7 +16,8 @@ def main() -> int:
                                            "bc", "gc", "eval", "report", "diag_candidates",
                                            "tcn_head", "tcn_graph", "tcn_diag_z",
                                            "tcn_same_head", "tcn_same_graph", "tcn_same_diag",
-                                           "tcn_align_head", "tcn_align_graph", "tcn_align_diag"))
+                                           "tcn_align_head", "tcn_align_graph", "tcn_align_diag",
+                                           "tcn_compare_report"))
     args = parser.parse_args()
     if args.stage == "tests":
         import unittest
@@ -86,6 +87,9 @@ def main() -> int:
             result = run_variant_graph("tcn_align")
         else:
             result = run_variant_diag("tcn_align")
+    elif args.stage == "tcn_compare_report":
+        from boost.perception.policy_learning.tcn_variant_report import run_tcn_variant_report
+        result = run_tcn_variant_report()
     else:
         from boost.perception.policy_learning.report import run_report
         result = run_report()

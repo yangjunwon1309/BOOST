@@ -18,9 +18,12 @@ def main() -> int:
     if args.stage == "state":
         from boost.perception.policy_learning.v2_dataset import run_v2_state
         result = run_v2_state()
-    elif args.stage in ("bc", "gc"):
+    elif args.stage == "bc":
         from boost.perception.policy_learning.v2_training import run_v2_training
-        result = run_v2_training(args.stage)
+        result = run_v2_training()
+    elif args.stage == "gc":
+        from boost.perception.policy_learning.v2_gc_training import run_v2_gc_training
+        result = run_v2_gc_training()
     elif args.stage == "labels":
         from boost.perception.policy_learning.v2_labels import run_v2_labels
         result = run_v2_labels()

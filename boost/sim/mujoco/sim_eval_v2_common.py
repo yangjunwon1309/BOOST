@@ -572,9 +572,9 @@ def contact_profile_record(model: mj.MjModel, contact: dict) -> dict:
             "name": "right_dex1_motor",
             "kp": float(hand_cfg["hand_pd"]["kp"]),
             "kd": float(hand_cfg["hand_pd"]["kd"]),
-            "ctrlrange_nm": model.actuator_ctrlrange[right_actuator].astype(float).tolist(),
-            "forcerange_nm": model.actuator_forcerange[right_actuator].astype(float).tolist(),
-            "forcelimited": bool(model.actuator_forcelimited[right_actuator]),
+            "forcerange_nm": model.actuator_ctrlrange[right_actuator].astype(float).tolist(),
+            "native_forcerange_nm": model.actuator_forcerange[right_actuator].astype(float).tolist(),
+            "native_forcelimited": bool(model.actuator_forcelimited[right_actuator]),
             "joint_actuatorfrcrange": model.jnt_actfrcrange[
                 int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, RIGHT_DEX_JOINT_NAMES[0]))
             ].astype(float).tolist(),

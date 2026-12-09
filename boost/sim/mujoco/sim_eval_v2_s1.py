@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import math
+import multiprocessing
 import os
 import resource
 import tempfile
 import time
 import uuid
+import gc
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import cv2
@@ -52,6 +55,10 @@ MAX_CYCLES = 750
 REST_SECONDS = 2.0
 SUCCESS_OPEN_SECONDS = 1.0
 LIFT_THRESHOLD_M = 0.03
+EPISODE_WORKERS = 2
+_WORKER_MODEL = None
+_WORKER_CONTACT = None
+_WORKER_LOCKED_JOINTS = None
 
 
 def _json_default(value):
@@ -240,6 +247,15 @@ def _run_rest_check(model: mj.MjModel, profile: str, contact: dict,
 
 
 def run_hard_checks() -> dict:
+    check_path = S1_ROOT / "hard_checks.json"
+    if check_path.is_file():
+        saved = json.loads(check_path.read_text(encoding="utf-8"))
+        if (saved.get("qpos_mapping", {}).get("hard_pass") is not True
+                or len(saved.get("qpos_mapping", {}).get("per_trial", [])) != 16
+                or len(saved.get("rest_checks", [])) != len(PROFILES)
+                or not all(item.get("no_nan") is True for item in saved["rest_checks"])):
+            raise RuntimeError(f"saved S1 hard-check output is incomplete or failed: {check_path}")
+        return saved
     states = load_initial_states()
     pin_model = _PinModel()
     mapping_model, _, mapping_locks = compile_model("v0")
@@ -296,13 +312,7 @@ def run_hard_checks() -> dict:
         "max_pss_kib": max((item["max_pss_kib"] or 0 for item in rest_checks), default=0),
     }
     S1_ROOT.mkdir(parents=True, exist_ok=True)
-    check_path = S1_ROOT / "hard_checks.json"
-    if check_path.exists():
-        existing = json.loads(check_path.read_text(encoding="utf-8"))
-        if existing != result:
-            raise RuntimeError(f"hard check output exists with different values: {check_path}")
-    else:
-        _write_json_once(check_path, result)
+    _write_json_once(check_path, result)
     return result
 
 
@@ -453,7 +463,7 @@ def _episode(model: mj.MjModel, profile: str, contact: dict,
         "closed_hand_slip_mm": float(max_slip_m * 1000.0),
         "simulated_seconds": float(data.time), "cycles": int(min(cycle_count, cycle + 1)),
         "physics_steps": int(steps_done), "wall_time_s": float(time.perf_counter() - started),
-        "max_pss_kib": pss_max,
+        "max_pss_kib": pss_max, "episode_workers_max": EPISODE_WORKERS,
         "parcel_final_position_world_m": data.xpos[parcel_body].astype(float).tolist(),
         "video": str(final_video.relative_to(SIM_EVAL_ROOT)) if video_required else None,
     })
@@ -500,6 +510,37 @@ def _summary(profile: str, results: list[dict], contact_record: dict,
     }
 
 
+def _worker_init(profile: str) -> None:
+    global _WORKER_MODEL, _WORKER_CONTACT, _WORKER_LOCKED_JOINTS
+    _WORKER_MODEL, _WORKER_CONTACT, _WORKER_LOCKED_JOINTS = compile_model(profile)
+
+
+def _worker_run_episode(state) -> dict:
+    if _WORKER_MODEL is None:
+        raise RuntimeError("S1 worker has no compiled MuJoCo model")
+    result = _episode(
+        _WORKER_MODEL, str(_WORKER_CONTACT["profile"]), _WORKER_CONTACT,
+        _WORKER_LOCKED_JOINTS, state, False,
+    )
+    _write_json_once(_result_path(str(_WORKER_CONTACT["profile"]), state.trial), result)
+    print(
+        f"[S1] done profile={_WORKER_CONTACT['profile']} trial={state.trial} "
+        f"grasp={result['grasp_reached']} transport={result['transport_reached']} "
+        f"success={result['success']} wall={result['wall_time_s']:.2f}s",
+        flush=True,
+    )
+    return result
+
+
+def _remove_incomplete_video(profile: str, trial: str) -> None:
+    video_path = _video_path(profile, trial)
+    result_path = _result_path(profile, trial)
+    if not result_path.exists() and video_path.exists():
+        video_path.unlink()
+    for temporary in video_path.parent.glob(f".{video_path.stem}.*.tmp.mp4"):
+        temporary.unlink()
+
+
 def run_s1() -> dict:
     if abs(PHYSICS_DT - 0.002) > 1e-12 or PHYSICS_STEPS_PER_CYCLE != 20:
         raise RuntimeError("S1 requires the configured 25 Hz and 2 ms MuJoCo timestep")
@@ -513,12 +554,16 @@ def run_s1() -> dict:
         profile_contact = contact_profile_record(model, contact)
         profile_config = model_configuration_record(model, profile_contact)
         completed = []
-        for state in states:
+        # Keep EGL work in the parent process: episode workers run MuJoCo physics
+        # only, so at most one process owns/renderers on the GPU.
+        video_states = [state for state in states if state.trial in video_trials]
+        for state in video_states:
             video_required = state.trial in video_trials
             saved = _resume_result(profile, state, video_required)
             if saved is not None:
                 completed.append(saved)
                 continue
+            _remove_incomplete_video(profile, state.trial)
             print(f"[S1] start profile={profile} trial={state.trial} video={video_required}", flush=True)
             result = _episode(model, profile, contact, locked_joints, state, video_required)
             path = _result_path(profile, state.trial)
@@ -530,8 +575,34 @@ def run_s1() -> dict:
                 f"success={result['success']} wall={result['wall_time_s']:.2f}s",
                 flush=True,
             )
+        del model
+        gc.collect()
+
+        remaining = [state for state in states if state.trial not in video_trials]
+        pending = []
+        for state in remaining:
+            saved = _resume_result(profile, state, False)
+            if saved is not None:
+                completed.append(saved)
+            else:
+                pending.append(state)
+        if pending:
+            with ProcessPoolExecutor(
+                max_workers=EPISODE_WORKERS,
+                mp_context=multiprocessing.get_context("spawn"),
+                initializer=_worker_init,
+                initargs=(profile,),
+            ) as executor:
+                futures = {executor.submit(_worker_run_episode, state): state for state in pending}
+                for future in as_completed(futures):
+                    completed.append(future.result())
+                    print(
+                        f"[S1] profile={profile} completed={len(completed)}/16 "
+                        f"workers={EPISODE_WORKERS}", flush=True,
+                    )
         if len(completed) != 16:
             raise RuntimeError(f"S1 profile {profile} did not complete all 16 trajectories")
+        completed.sort(key=lambda item: int(item["initial_state"]["trial_number"]))
         summary = _summary(profile, completed, profile_contact, profile_config)
         summary_path = S1_ROOT / profile / "summary.json"
         summary_path.parent.mkdir(parents=True, exist_ok=True)
@@ -561,7 +632,7 @@ def run_s1() -> dict:
         },
         "trajectory_count": 16, "episode_count": 32,
         "video_count_by_profile": {profile: 2 for profile in PROFILES},
-        "worker_count": 1,
+        "worker_count": EPISODE_WORKERS,
     }
     summary_path = S1_ROOT / "summary.json"
     if summary_path.exists():

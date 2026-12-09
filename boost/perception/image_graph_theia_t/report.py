@@ -20,7 +20,7 @@ def _fmt(value, digits=4):
 def _read_exec(stage: str) -> dict | None:
     candidates=[]
     for path in (OUTPUT_ROOT/"report").glob(f"{stage}*.execution.json"):
-        if re.fullmatch(rf"{stage}(?:-attempt\d+)?\.execution\.json",path.name):
+        if re.fullmatch(rf"{re.escape(stage)}(?:-attempt\d+)?\.execution\.json",path.name):
             try: candidates.append((path.stat().st_mtime_ns,load_json(path)))
             except (OSError,json.JSONDecodeError): pass
     if not candidates: return None
@@ -123,6 +123,134 @@ def _graph_right_lines(old_result: dict, right: dict) -> list[str]:
     return lines
 
 
+def _graph_gsr_lines(i3_result: dict, results: list[dict]) -> list[str]:
+    root = OUTPUT_ROOT / "graph_gsr"
+    feature_path = root / "features.npy"
+    if not feature_path.is_file():
+        raise ImageGraphError("graph_gsr/features.npy is missing")
+    features = np.load(feature_path, allow_pickle=False)
+    tolerance = np.load(root / "gsr_a1.0/D.npy", allow_pickle=False)
+    with np.load(OUTPUT_ROOT / "graph_right/nodes.npz") as saved:
+        nodes = {key: saved[key].copy() for key in saved.files}
+    phase_names = ("잡기 전", "잡는 중", "놓은 뒤")
+    lines = ["## graph_gsr", ""]
+    common = np.load(root / "knn_M16.npz")
+    lines += _table(["공통 항목", "값"], [
+        ["features shape", list(features.shape)], ["features dtype", str(features.dtype)],
+        ["kNN shape", list(common["indices"].shape)], ["M", 16],
+        ["τ", float(common["tau_cross_trial_16th_neighbor_p90"])],
+        ["κ", float(common["kappa_median_5_over_f_delta_5"])],
+        ["τ sample rows", int(common["tau_sample_count"])],
+        ["candidate count", int(common["candidate_count"])],
+    ])
+    common.close()
+    table1, table2, hard_rows, phase_sections = [], [], [], []
+    by_rule = {rule: [] for rule in ("gsr", "max")}
+    random_metrics = None
+    for result in results:
+        rule, alpha = result["rule"], result["alpha"]
+        bridge, cost = result["bridge_stats"], result["row_cost"]
+        independent = result["independent_validation"]
+        by_rule[rule].append(result)
+        if random_metrics is None:
+            random_metrics = independent["random_other_trial_pairs"]
+        table1.append([
+            rule, alpha, bridge["cross_trial_bridge_count"], bridge["same_trial_bridge_count"],
+            bridge["cross_trial_bridge_node_fraction"], bridge["trial_pair_count"],
+            bridge["connected_component_count"], bridge["largest_component_size"],
+            cost["C_lt_C_own_fraction"], cost["shortening_p50_p90"][0],
+            cost["shortening_p50_p90"][1], cost["C_start_over_trial_length_median"],
+        ])
+        validation = independent["cross_trial_bridges"]
+        table2.append([
+            rule, alpha, validation["count"], validation["phase_match_fraction"],
+            validation["right_hand_position_difference_mm_p50_p90"],
+            validation["right_hand_rotation_difference_deg_p50_p90"],
+            validation["right_gripper_q_difference_rad_p50_p90"],
+            validation["progress_difference_p50_p90"], validation["error_fraction"],
+        ])
+        hard_rows.append([
+            rule, alpha, result["status"], result["hard_checks"]["block_matches_double_loop_500"],
+            result["hard_checks"]["all_bridges_satisfy_rule"],
+            result["hard_checks"]["all_row_costs_finite"], result["hard_checks"]["all_row_costs_le_own"],
+        ])
+        phase_sections.append((rule, alpha, result["phase_cross_trial_matrix"]))
+    if random_metrics is None or random_metrics["count"] != 10000:
+        raise ImageGraphError("graph_gsr random baseline must contain exactly 10,000 pairs")
+    table2.append([
+        "random baseline", 10000, random_metrics["count"], random_metrics["phase_match_fraction"],
+        random_metrics["right_hand_position_difference_mm_p50_p90"],
+        random_metrics["right_hand_rotation_difference_deg_p50_p90"],
+        random_metrics["right_gripper_q_difference_rad_p50_p90"],
+        random_metrics["progress_difference_p50_p90"], random_metrics["error_fraction"],
+    ])
+    lines += ["", "### 표 1 — 그래프 통계", ""]
+    lines += _table(["rule", "α", "cross-trial bridges", "same-trial bridges", "cross bridge node fraction",
+                     "connected trial pairs", "components", "largest component", "C < C_own fraction",
+                     "shortening p50 rows", "shortening p90 rows", "C_start / trial length median"], table1)
+    lines += ["", "### 그래프별 hard 검사", ""]
+    lines += _table(["rule", "α", "status", "500-node block == loop", "all bridges satisfy rule",
+                     "row costs finite", "C ≤ C_own"], hard_rows)
+    lines += ["", "### 표 2 — 독립 검증", ""]
+    lines += _table(["rule", "α / random pair count", "pairs", "phase match fraction",
+                     "right position p50/p90 mm", "right rotation p50/p90 °", "right gripper q p50/p90 rad",
+                     "progress p50/p90", "error fraction"], table2)
+    lines += ["", "### 표 3 — phase별 다른 trial bridge 수", ""]
+    for rule, alpha, matrix in phase_sections:
+        lines += [f"#### {rule}, α={alpha}", ""]
+        lines += _table(["phase", *phase_names], [
+            [phase_names[row], *matrix[row]] for row in range(3)
+        ])
+        lines.append("")
+    reference_rows = []
+    for rule in ("gsr", "max"):
+        acceptable = [result["alpha"] for result in by_rule[rule]
+                      if result["status"] == "passed" and
+                      result["independent_validation"]["cross_trial_bridges"]["error_fraction"] is not None and
+                      result["independent_validation"]["cross_trial_bridges"]["error_fraction"] <= 0.05]
+        reference_rows.append([rule, max(acceptable) if acceptable else "없음"])
+    lines += ["", "### 오류율 ≤ 0.05 기준 α", ""]
+    lines += _table(["rule", "largest α"], reference_rows)
+    lines += ["", "### 기존 질의 6개의 최근접 노드", ""]
+    query_rows = []
+    trial_names = [str(name) for name in nodes["trial_names"]]
+    for montage in i3_result["montages"]:
+        query_trial = montage["query"]["trial"]
+        query_row = int(montage["query"]["row"])
+        tid = trial_names.index(query_trial)
+        query_ids = np.flatnonzero((nodes["trial"] == tid) & (nodes["row"] == query_row))
+        if len(query_ids) != 1:
+            raise ImageGraphError(f"graph_gsr montage query node missing: {query_trial}/{query_row}")
+        query = int(query_ids[0])
+        others = np.flatnonzero(nodes["trial"] != tid)
+        distances = np.linalg.norm(features[others] - features[query], axis=1)
+        nearest = others[np.argsort(distances, kind="stable")[:5]]
+        for neighbor in nearest:
+            distance = float(np.linalg.norm(features[query] - features[neighbor]))
+            divisor = float(min(tolerance[query], tolerance[neighbor]))
+            ratio = distance / divisor if divisor > 0 else "∞"
+            position_delta = float(np.linalg.norm(nodes["right_hand_p"][query] - nodes["right_hand_p"][neighbor]) * 1000.0)
+            query_rows.append([
+                montage["phase"], query_trial, query_row,
+                str(nodes["trial_names"][int(nodes["trial"][neighbor])]), int(nodes["row"][neighbor]),
+                _fmt(distance, 6), _fmt(ratio, 6) if isinstance(ratio, (float, np.floating)) else ratio,
+                _fmt(position_delta, 3),
+            ])
+    lines += _table(["phase", "query trial", "query row", "neighbor trial", "neighbor row", "d", "d / min(Dq,Dj)", "ΔpR mm"], query_rows)
+    lines += ["", "### 단계별 자원", ""]
+    resource_rows = []
+    stages = ["GSR-common"] + [f"GSR-{rule}-a{alpha:.2f}".rstrip("0") for rule in ("gsr", "max") for alpha in (1.0, 1.25, 1.5, 2.0)]
+    for stage in stages:
+        if stage.endswith("."):
+            stage += "0"
+        record = _read_exec(stage)
+        if record:
+            resource_rows.append([stage, _fmt(record.get("wall_time_s"), 2), record.get("max_pss_bytes"),
+                                  record.get("memory_max_bytes"), record.get("worker_count"), record.get("exit_code")])
+    lines += _table(["stage", "wall time s", "max PSS bytes", "MemoryMax bytes", "workers", "exit"], resource_rows)
+    return lines
+
+
 def run_report() -> dict:
     started=time.monotonic()
     manifest,manifest_sha=load_inputs_manifest()
@@ -133,6 +261,24 @@ def run_report() -> dict:
     if not right_path.is_file(): raise ImageGraphError("graph_right result is missing")
     signatures={p.name:sha256_file(p) for p in (i1,i2,i3)}
     signatures["graph_right/tau_kappa.json"]=sha256_file(right_path)
+    gsr_root=OUTPUT_ROOT/"graph_gsr"
+    common_files=[gsr_root/"features.npy",gsr_root/"knn_M16.npz"]
+    for path in common_files:
+        if not path.is_file(): raise ImageGraphError(f"graph_gsr common artifact missing: {path.name}")
+        signatures[f"graph_gsr/{path.name}"]=sha256_file(path)
+    gsr_jobs=[]
+    for rule in ("gsr","max"):
+        for alpha in (1.0,1.25,1.5,2.0):
+            label=f"{rule}_a{alpha:.2f}".rstrip("0")
+            if label.endswith("."): label += "0"
+            directory=gsr_root/label
+            required=[directory/name for name in ("D_raw.npy","D.npy","edges_csr.npz","cost_rows.npy","candidates.npz","tau_kappa.json")]
+            missing=[str(path) for path in required if not path.is_file()]
+            if missing: raise ImageGraphError(f"graph_gsr output missing for {label}: {missing}")
+            sidecar=load_json(directory/"tau_kappa.json")
+            gsr_jobs.append(sidecar["result"])
+            for path in required:
+                signatures[f"graph_gsr/{label}/{path.name}"]=sha256_file(path)
     report_sig=stage_signature(manifest_sha,sha256_json({"configuration_sha256":manifest["configuration_sha256"]}),{"source_done_sha256":signatures})
     report_out=OUTPUT_ROOT/"report.md"
     repo_out=ROOT/"docs/reports/boost_image_graph_theia_t_v1.md"
@@ -145,6 +291,8 @@ def run_report() -> dict:
     i1r=load_json(i1)["result"]; i2r=load_json(i2)["result"]; i3r=load_json(i3)["result"]
     right_result=load_json(right_path)["stage_result"]
     lines=["# BOOST 이미지 임베딩 그래프 — Theia-T", ""]
+    lines+=_graph_gsr_lines(i3r,gsr_jobs)
+    lines += [""]
     lines+=_graph_right_lines(i3r,right_result)
     lines += ["", "## 실행 조건", ""]
     lines += _table(["항목","값"],[["브랜치","graph-prep"],["P0 manifest SHA-256",manifest_sha],
@@ -259,7 +407,7 @@ def run_report() -> dict:
             resource_rows.append([stage,_fmt(rec.get("wall_time_s"),2),rec.get("max_pss_bytes"),rec.get("memory_max_bytes"),rec.get("worker_count"),rec.get("exit_code")])
     lines+=_table(["stage","wall time s","max PSS bytes","MemoryMax bytes","workers","exit"],resource_rows)
     lines += ["", f"I1 GPU peak allocated bytes: {i1r['gpu_memory_max_bytes']}.",
-              "", "## 산출물", "", "`emb/<trial>.npz`, `hand_pose/<trial>.npz`, `graph/nodes.npz`, `graph/time_align.json`, `graph/pca_<camera>.npz`, `graph/radii.npy`, `graph/edges_csr.npz`, `graph/cost_rows.npy`, `graph/candidates.npz`, `graph/tau_kappa.json`, `graph/features_mu_sigma.npz`, `graph_right/nodes.npz`, `graph_right/time_align.json`, `graph_right/pca_<camera>.npz`, `graph_right/radii.npy`, `graph_right/edges_csr.npz`, `graph_right/cost_rows.npy`, `graph_right/candidates.npz`, `graph_right/tau_kappa.json`, `graph_right/features_mu_sigma.npz`.",
+              "", "## 산출물", "", "`emb/<trial>.npz`, `hand_pose/<trial>.npz`, `graph/nodes.npz`, `graph/time_align.json`, `graph/pca_<camera>.npz`, `graph/radii.npy`, `graph/edges_csr.npz`, `graph/cost_rows.npy`, `graph/candidates.npz`, `graph/tau_kappa.json`, `graph/features_mu_sigma.npz`, `graph_right/nodes.npz`, `graph_right/time_align.json`, `graph_right/pca_<camera>.npz`, `graph_right/radii.npy`, `graph_right/edges_csr.npz`, `graph_right/cost_rows.npy`, `graph_right/candidates.npz`, `graph_right/tau_kappa.json`, `graph_right/features_mu_sigma.npz`, `graph_gsr/features.npy`, `graph_gsr/knn_M16.npz`, `graph_gsr/<rule>_a<alpha>/D_raw.npy`, `graph_gsr/<rule>_a<alpha>/D.npy`, `graph_gsr/<rule>_a<alpha>/edges_csr.npz`, `graph_gsr/<rule>_a<alpha>/cost_rows.npy`, `graph_gsr/<rule>_a<alpha>/candidates.npz`, `graph_gsr/<rule>_a<alpha>/tau_kappa.json`.",
               "", "## Commit", ""]
     import subprocess
     commits=subprocess.run(["git","-C",str(ROOT),"log","--oneline","origin/graph-prep..HEAD"],check=True,capture_output=True,text=True).stdout.strip().splitlines()

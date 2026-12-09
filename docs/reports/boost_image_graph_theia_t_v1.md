@@ -1,5 +1,181 @@
 # BOOST 이미지 임베딩 그래프 — Theia-T
 
+## graph_gsr
+
+| 공통 항목 | 값 |
+|---|---|
+| features shape | [7137, 192] |
+| features dtype | float32 |
+| kNN shape | [7137, 16] |
+| M | 16 |
+| τ | 39.688799667358396 |
+| κ | 0.21614540474988234 |
+| τ sample rows | 5000 |
+| candidate count | 34577 |
+
+### 표 1 — 그래프 통계
+
+| rule | α | cross-trial bridges | same-trial bridges | cross bridge node fraction | connected trial pairs | components | largest component | C < C_own fraction | shortening p50 rows | shortening p90 rows | C_start / trial length median |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| gsr | 1.0 | 1045 | 1320 | 0.11279248984167017 | 474 | 1 | 7137 | 0.9197309161393307 | 32.0 | 80.0 | 0.7454545454545455 |
+| gsr | 1.25 | 16806 | 6148 | 0.47204707860445566 | 2093 | 1 | 7137 | 0.9738897440282767 | 114.0 | 298.0 | 0.07575757575757576 |
+| gsr | 1.5 | 118188 | 16516 | 0.8132268460137313 | 4166 | 1 | 7137 | 0.9767402086540106 | 148.0 | 324.0 | 0.03787878787878788 |
+| gsr | 2.0 | 1843031 | 66576 | 0.9892111531455794 | 5050 | 1 | 7137 | 0.9768827318852973 | 161.0 | 334.0 | 0.017543859649122806 |
+| max | 1.0 | 2355 | 1885 | 0.17906683480453972 | 804 | 1 | 7137 | 0.9432472493016362 | 49.0 | 221.0 | 0.13157894736842105 |
+| max | 1.25 | 52002 | 9973 | 0.7061790668348046 | 3298 | 1 | 7137 | 0.9763126389601505 | 149.0 | 322.0 | 0.043478260869565216 |
+| max | 1.5 | 556713 | 35027 | 0.9948157489141096 | 5032 | 1 | 7137 | 0.9768827318852973 | 161.0 | 333.0 | 0.01818181818181818 |
+| max | 2.0 | 7810339 | 136634 | 1.0 | 5050 | 1 | 7137 | 0.9768827318852973 | 166.0 | 337.0 | 0.01524390243902439 |
+
+### 그래프별 hard 검사
+
+| rule | α | status | 500-node block == loop | all bridges satisfy rule | row costs finite | C ≤ C_own |
+|---|---|---|---|---|---|---|
+| gsr | 1.0 | passed | True | True | True | True |
+| gsr | 1.25 | passed | True | True | True | True |
+| gsr | 1.5 | passed | True | True | True | True |
+| gsr | 2.0 | passed | True | True | True | True |
+| max | 1.0 | passed | True | True | True | True |
+| max | 1.25 | passed | True | True | True | True |
+| max | 1.5 | passed | True | True | True | True |
+| max | 2.0 | passed | True | True | True | True |
+
+### 표 2 — 독립 검증
+
+| rule | α / random pair count | pairs | phase match fraction | right position p50/p90 mm | right rotation p50/p90 ° | right gripper q p50/p90 rad | progress p50/p90 | error fraction |
+|---|---|---|---|---|---|---|---|---|
+| gsr | 1.0 | 1045 | 1.0 | [36.410389708333966, 69.59436665229713] | [11.891558676917896, 22.93778950500659] | [0.0003681182861328125, 0.06631088256835958] | [0.020039045199673478, 0.05949292935324051] | 0.010526315789473684 |
+| gsr | 1.25 | 16806 | 0.9753064381768416 | [43.559807945738534, 86.40700063357373] | [15.245545652999084, 30.728403622806702] | [0.0005140304565429688, 0.3478109538555145] | [0.02578671469747862, 0.07861201780585886] | 0.07181958824229442 |
+| gsr | 1.5 | 118188 | 0.8806393204047789 | [52.32728605944576, 105.79193648254447] | [19.625225682964803, 44.04865979839976] | [0.0007901191711425781, 1.4197590559720994] | [0.03691713599000847, 0.14967182119711162] | 0.20889599620942906 |
+| gsr | 2.0 | 1843031 | 0.6010007427981406 | [83.24372382925516, 172.63758060490215] | [35.0025604143726, 76.36760389811259] | [0.27518084645271307, 4.9469119012355804] | [0.09545933534004214, 0.674206348784232] | 0.5652682998820964 |
+| max | 1.0 | 2355 | 0.9910828025477707 | [40.32601796189613, 75.12169408659156] | [12.711346056340583, 24.560100471239455] | [0.0003838539123544038, 0.08932834863662721] | [0.022836414381587344, 0.06540947703556921] | 0.03099787685774947 |
+| max | 1.25 | 52002 | 0.8518518518518519 | [57.00523050400172, 114.37039732556639] | [19.19608083077305, 44.57784998381125] | [0.00063657760620206, 1.7336912482976923] | [0.038237171546007226, 0.20402622461997194] | 0.26070151148032766 |
+| max | 1.5 | 556713 | 0.6366206645075649 | [83.26292639420589, 168.63241789587468] | [32.10147506379092, 74.63908389374753] | [0.04118740558624262, 4.917144620418549] | [0.08578038848606291, 0.5246754865464546] | 0.5578098589398847 |
+| max | 2.0 | 7810339 | 0.432644857028613 | [134.98934848765182, 253.2572452053235] | [52.262653313249515, 91.42970278374432] | [1.0670599937438965, 5.107113063335419] | [0.2284677528907707, 0.7281449054757916] | 0.7984712315304112 |
+| random baseline | 10000 | 10000 | 0.3684 | [152.85560087206645, 273.77827533832357] | [62.6428416234188, 98.51242731163109] | [1.9876940622925758, 5.15200141966343] | [0.2964372730411436, 0.6978264388353947] | 0.8734 |
+
+### 표 3 — phase별 다른 trial bridge 수
+
+#### gsr, α=1.0
+
+| phase | 잡기 전 | 잡는 중 | 놓은 뒤 |
+|---|---|---|---|
+| 잡기 전 | 413 | 0 | 0 |
+| 잡는 중 | 0 | 126 | 0 |
+| 놓은 뒤 | 0 | 0 | 506 |
+
+#### gsr, α=1.25
+
+| phase | 잡기 전 | 잡는 중 | 놓은 뒤 |
+|---|---|---|---|
+| 잡기 전 | 6019 | 14 | 231 |
+| 잡는 중 | 14 | 3388 | 170 |
+| 놓은 뒤 | 231 | 170 | 6984 |
+
+#### gsr, α=1.5
+
+| phase | 잡기 전 | 잡는 중 | 놓은 뒤 |
+|---|---|---|---|
+| 잡기 전 | 38307 | 734 | 6763 |
+| 잡는 중 | 734 | 31304 | 6610 |
+| 놓은 뒤 | 6763 | 6610 | 34470 |
+
+#### gsr, α=2.0
+
+| phase | 잡기 전 | 잡는 중 | 놓은 뒤 |
+|---|---|---|---|
+| 잡기 전 | 416040 | 156532 | 193937 |
+| 잡는 중 | 156532 | 451768 | 384899 |
+| 놓은 뒤 | 193937 | 384899 | 239855 |
+
+#### max, α=1.0
+
+| phase | 잡기 전 | 잡는 중 | 놓은 뒤 |
+|---|---|---|---|
+| 잡기 전 | 984 | 1 | 14 |
+| 잡는 중 | 1 | 302 | 6 |
+| 놓은 뒤 | 14 | 6 | 1048 |
+
+#### max, α=1.25
+
+| phase | 잡기 전 | 잡는 중 | 놓은 뒤 |
+|---|---|---|---|
+| 잡기 전 | 17664 | 964 | 2911 |
+| 잡는 중 | 964 | 10395 | 3829 |
+| 놓은 뒤 | 2911 | 3829 | 16239 |
+
+#### max, α=1.5
+
+| phase | 잡기 전 | 잡는 중 | 놓은 뒤 |
+|---|---|---|---|
+| 잡기 전 | 147223 | 39531 | 55009 |
+| 잡는 중 | 39531 | 112585 | 107758 |
+| 놓은 뒤 | 55009 | 107758 | 94607 |
+
+#### max, α=2.0
+
+| phase | 잡기 전 | 잡는 중 | 놓은 뒤 |
+|---|---|---|---|
+| 잡기 전 | 1379837 | 1389975 | 1387657 |
+| 잡는 중 | 1389975 | 1476742 | 1653604 |
+| 놓은 뒤 | 1387657 | 1653604 | 522524 |
+
+
+### 오류율 ≤ 0.05 기준 α
+
+| rule | largest α |
+|---|---|
+| gsr | 1.0 |
+| max | 1.0 |
+
+### 기존 질의 6개의 최근접 노드
+
+| phase | query trial | query row | neighbor trial | neighbor row | d | d / min(Dq,Dj) | ΔpR mm |
+|---|---|---|---|---|---|---|---|
+| 0 | path_wrist_experiment_074 | 96 | path_wrist_experiment_064 | 136 | 30.939335 | 1.301093 | 63.552 |
+| 0 | path_wrist_experiment_074 | 96 | path_wrist_experiment_064 | 126 | 32.041420 | 1.377644 | 42.596 |
+| 0 | path_wrist_experiment_074 | 96 | path_wrist_experiment_018 | 116 | 32.491413 | 1.431800 | 24.878 |
+| 0 | path_wrist_experiment_074 | 96 | path_wrist_experiment_064 | 141 | 32.910324 | 1.367884 | 68.642 |
+| 0 | path_wrist_experiment_074 | 96 | path_wrist_experiment_018 | 111 | 33.200172 | 1.435603 | 18.488 |
+| 0 | path_wrist_experiment_020 | 46 | path_wrist_experiment_037 | 41 | 33.936821 | 1.054127 | 89.978 |
+| 0 | path_wrist_experiment_020 | 46 | path_wrist_experiment_021 | 26 | 35.230995 | 1.045206 | 132.568 |
+| 0 | path_wrist_experiment_020 | 46 | path_wrist_experiment_028 | 46 | 35.572678 | 1.168996 | 72.036 |
+| 0 | path_wrist_experiment_020 | 46 | path_wrist_experiment_028 | 41 | 35.991470 | 1.067767 | 99.342 |
+| 0 | path_wrist_experiment_020 | 46 | path_wrist_experiment_033 | 36 | 37.210602 | 1.103935 | 121.278 |
+| 1 | path_wrist_experiment_010 | 291 | path_wrist_experiment_009 | 171 | 40.746864 | 2.423292 | 67.882 |
+| 1 | path_wrist_experiment_010 | 291 | path_wrist_experiment_011 | 221 | 41.439007 | 2.464455 | 55.270 |
+| 1 | path_wrist_experiment_010 | 291 | path_wrist_experiment_009 | 161 | 41.936089 | 2.494018 | 75.118 |
+| 1 | path_wrist_experiment_010 | 291 | path_wrist_experiment_009 | 166 | 42.769016 | 2.543554 | 72.988 |
+| 1 | path_wrist_experiment_010 | 291 | path_wrist_experiment_011 | 226 | 43.129272 | 2.564979 | 112.379 |
+| 1 | path_wrist_experiment_075 | 166 | path_wrist_experiment_014 | 111 | 27.829836 | 1.346711 | 43.913 |
+| 1 | path_wrist_experiment_075 | 166 | path_wrist_experiment_014 | 116 | 28.530678 | 1.428256 | 35.674 |
+| 1 | path_wrist_experiment_075 | 166 | path_wrist_experiment_014 | 106 | 29.322815 | 1.396485 | 49.994 |
+| 1 | path_wrist_experiment_075 | 166 | path_wrist_experiment_061 | 161 | 29.541374 | 1.422201 | 66.104 |
+| 1 | path_wrist_experiment_075 | 166 | path_wrist_experiment_017 | 186 | 29.548384 | 1.407227 | 42.148 |
+| 2 | path_wrist_experiment_004 | 457 | path_wrist_experiment_011 | 386 | 33.941864 | 1.443061 | 44.084 |
+| 2 | path_wrist_experiment_004 | 457 | path_wrist_experiment_007 | 436 | 34.122894 | 1.406416 | 40.449 |
+| 2 | path_wrist_experiment_004 | 457 | path_wrist_experiment_007 | 416 | 35.026997 | 1.445527 | 35.962 |
+| 2 | path_wrist_experiment_004 | 457 | path_wrist_experiment_012 | 416 | 36.021332 | 1.288138 | 27.882 |
+| 2 | path_wrist_experiment_004 | 457 | path_wrist_experiment_091 | 276 | 36.189949 | 1.507675 | 54.236 |
+| 2 | path_wrist_experiment_030 | 276 | path_wrist_experiment_032 | 281 | 22.220858 | 0.963949 | 46.128 |
+| 2 | path_wrist_experiment_030 | 276 | path_wrist_experiment_032 | 286 | 27.633459 | 1.198750 | 30.231 |
+| 2 | path_wrist_experiment_030 | 276 | path_wrist_experiment_032 | 287 | 28.126982 | 1.220159 | 27.978 |
+| 2 | path_wrist_experiment_030 | 276 | path_wrist_experiment_035 | 260 | 30.589285 | 1.326975 | 19.606 |
+| 2 | path_wrist_experiment_030 | 276 | path_wrist_experiment_033 | 246 | 31.938280 | 1.385495 | 23.441 |
+
+### 단계별 자원
+
+| stage | wall time s | max PSS bytes | MemoryMax bytes | workers | exit |
+|---|---|---|---|---|---|
+| GSR-common | 33.76 | 976666624 | 18610641305 | 1 | 0 |
+| GSR-gsr-a1.0 | 4.09 | 691113984 | 18605133004 | 4 | 0 |
+| GSR-gsr-a1.25 | 4.15 | 738567168 | 18689130496 | 4 | 0 |
+| GSR-gsr-a1.5 | 4.08 | 729220096 | 18634057318 | 4 | 0 |
+| GSR-gsr-a2.0 | 11.32 | 1181328384 | 18579200409 | 4 | 0 |
+| GSR-max-a1.0 | 4.14 | 739306496 | 18625481932 | 4 | 0 |
+| GSR-max-a1.25 | 4.12 | 741355520 | 18639998156 | 4 | 0 |
+| GSR-max-a1.5 | 6.12 | 833536000 | 18619639398 | 4 | 0 |
+| GSR-max-a2.0 | 34.01 | 2524168192 | 18560106496 | 4 | 0 |
+
 ## graph_right
 
 | 항목 | 값 |
@@ -430,8 +606,8 @@ I1 GPU peak allocated bytes: 204826112.
 
 ## 산출물
 
-`emb/<trial>.npz`, `hand_pose/<trial>.npz`, `graph/nodes.npz`, `graph/time_align.json`, `graph/pca_<camera>.npz`, `graph/radii.npy`, `graph/edges_csr.npz`, `graph/cost_rows.npy`, `graph/candidates.npz`, `graph/tau_kappa.json`, `graph/features_mu_sigma.npz`, `graph_right/nodes.npz`, `graph_right/time_align.json`, `graph_right/pca_<camera>.npz`, `graph_right/radii.npy`, `graph_right/edges_csr.npz`, `graph_right/cost_rows.npy`, `graph_right/candidates.npz`, `graph_right/tau_kappa.json`, `graph_right/features_mu_sigma.npz`.
+`emb/<trial>.npz`, `hand_pose/<trial>.npz`, `graph/nodes.npz`, `graph/time_align.json`, `graph/pca_<camera>.npz`, `graph/radii.npy`, `graph/edges_csr.npz`, `graph/cost_rows.npy`, `graph/candidates.npz`, `graph/tau_kappa.json`, `graph/features_mu_sigma.npz`, `graph_right/nodes.npz`, `graph_right/time_align.json`, `graph_right/pca_<camera>.npz`, `graph_right/radii.npy`, `graph_right/edges_csr.npz`, `graph_right/cost_rows.npy`, `graph_right/candidates.npz`, `graph_right/tau_kappa.json`, `graph_right/features_mu_sigma.npz`, `graph_gsr/features.npy`, `graph_gsr/knn_M16.npz`, `graph_gsr/<rule>_a<alpha>/D_raw.npy`, `graph_gsr/<rule>_a<alpha>/D.npy`, `graph_gsr/<rule>_a<alpha>/edges_csr.npz`, `graph_gsr/<rule>_a<alpha>/cost_rows.npy`, `graph_gsr/<rule>_a<alpha>/candidates.npz`, `graph_gsr/<rule>_a<alpha>/tau_kappa.json`.
 
 ## Commit
 
-- 73e495c Build right-hand-only Theia graph
+- bb4df70 Build GSR image-only graph comparisons

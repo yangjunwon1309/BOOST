@@ -12,7 +12,8 @@ sys.path.insert(0, str(ROOT))
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("stage", choices=("split", "tests", "ik"))
+    parser.add_argument("stage", choices=("split", "tests", "ik", "data", "graph_train", "labels",
+                                           "bc", "gc", "eval", "report"))
     args = parser.parse_args()
     if args.stage == "tests":
         import unittest
@@ -27,9 +28,30 @@ def main() -> int:
         result = run_ik_validation()
         print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
         return 0
-    from boost.perception.policy_learning.split import run_split
-
-    result = run_split()
+    if args.stage == "split":
+        from boost.perception.policy_learning.split import run_split
+        result = run_split()
+    elif args.stage == "data":
+        from boost.perception.policy_learning.dataset import run_data
+        result = run_data()
+    elif args.stage == "graph_train":
+        from boost.perception.policy_learning.graph_train import run_graph_train
+        result = run_graph_train()
+    elif args.stage == "labels":
+        from boost.perception.policy_learning.labels import run_labels
+        result = run_labels()
+    elif args.stage == "bc":
+        from boost.perception.policy_learning.training import run_training
+        result = run_training("bc")
+    elif args.stage == "gc":
+        from boost.perception.policy_learning.training import run_training
+        result = run_training("gc")
+    elif args.stage == "eval":
+        from boost.perception.policy_learning.evaluate import run_evaluation
+        result = run_evaluation()
+    else:
+        from boost.perception.policy_learning.report import run_report
+        result = run_report()
     print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
     return 0
 

@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="/home/yjw/BOOST"
+OUTPUT_ROOT="/home/yjw/data/boost/derived/prep_v1/policy_v2"
+EMB_PYTHON="$ROOT/boost/perception/object_pose_graph/.pixi/envs/emb/bin/python"
+MONITOR_PYTHON="$ROOT/.pixi/envs/sim/bin/python"
+MONITOR="$ROOT/scripts/boost_prep_monitor.py"
+ENTRY="$ROOT/scripts/boost_bc_gc_v2.py"
+STAGES=(state bc labels gc eval_real sim_data sim_calib sim_eval report)
+
+if [[ "${BOOST_BC_GC_V2_INHIBITED:-0}" != "1" ]]; then
+  export BOOST_BC_GC_V2_INHIBITED=1
+  exec systemd-inhibit --what=sleep:idle --why=boost-bc-gc-v2 "$0" "$@"
+fi
+
+if [[ "$#" -ne 1 ]]; then
+  echo "usage: run_boost_bc_gc_v2.sh {${STAGES[*]}}" >&2
+  exit 2
+fi
+stage="$1"
+valid=0
+for value in "${STAGES[@]}"; do
+  if [[ "$stage" == "$value" ]]; then valid=1; break; fi
+done
+if [[ "$valid" -ne 1 ]]; then
+  echo "usage: run_boost_bc_gc_v2.sh {${STAGES[*]}}" >&2
+  exit 2
+fi
+
+cd "$ROOT"
+mkdir -p "$OUTPUT_ROOT/logs"
+export OMP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export NUMEXPR_NUM_THREADS=1
+available_kib="$(awk '$1 == "MemAvailable:" {print $2; exit}' /proc/meminfo)"
+memory_max="$((available_kib * 1024 * 80 / 100))"
+stem="$OUTPUT_ROOT/logs/$stage"
+record="$stem.execution.json"
+console="$stem.console.log"
+attempt=1
+while [[ -e "$record" || -e "$console" ]]; do
+  attempt=$((attempt + 1))
+  record="$stem-attempt${attempt}.execution.json"
+  console="$stem-attempt${attempt}.console.log"
+done
+systemd-run --user --scope --quiet \
+  -p "MemoryMax=${memory_max}" \
+  -- "$MONITOR_PYTHON" "$MONITOR" \
+     --memory-max "$memory_max" \
+     --record "$record" \
+     --console "$console" \
+     -- "$EMB_PYTHON" "$ENTRY" "$stage"

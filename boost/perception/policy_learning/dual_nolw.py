@@ -34,7 +34,7 @@ from boost.perception.policy_learning.common import (
     sha256_json, write_json_once,
 )
 from boost.perception.policy_learning.dataset import ROWS_PATH
-from boost.perception.policy_learning.graph_train import _knn, _row_tau_kappa
+from boost.perception.policy_learning.graph_train import GRAPH_TRAIN_DIR, _knn, _row_tau_kappa
 from boost.perception.policy_learning.tcn_head import (
     BATCH, CHECKPOINT_STEPS, LEARNING_RATE, LOG_INTERVAL, SEED, STEPS,
     TEMPERATURE, _effective_rank,

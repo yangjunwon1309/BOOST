@@ -45,18 +45,29 @@ def _stats(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 def _input_signature(manifest_sha: str, split_path: Path) -> str:
     paths = (
         split_path,
-        GRAPH_ROOT / "graph_right/nodes.npz",
+        GRAPH_ROOT / "graph/nodes.npz",
         GRAPH_ROOT / "graph/time_align.json",
         GRAPH_ROOT / "graph_gsr/features.npy",
-        GRAPH_ROOT / "graph_gsr/knn_M16.npz",
+        GRAPH_ROOT / "I1.done.json",
+        GRAPH_ROOT / "I2.done.json",
+        GRAPH_ROOT / "I3.done.json",
         *(GRAPH_ROOT / "graph" / f"pca_{camera}.npz" for camera in CAMERAS),
     )
     missing = [str(path) for path in paths if not path.is_file()]
     if missing:
         raise PolicyLearningError(f"reused policy inputs are missing: {missing}")
+    manifest, _ = load_manifest()
+    trial_artifacts = {}
+    for trial in sorted(manifest["trials"]):
+        for category in ("emb", "hand_pose"):
+            path = GRAPH_ROOT / category / f"{trial}.npz"
+            if not path.is_file():
+                raise PolicyLearningError(f"reused {category} artifact is missing: {path}")
+            trial_artifacts[str(path)] = sha256_file(path)
     return sha256_json({
         "inputs_manifest_sha256": manifest_sha,
         "artifacts": {str(path): sha256_file(path) for path in paths},
+        "trial_artifacts": trial_artifacts,
     })
 
 
@@ -115,15 +126,29 @@ def run_data() -> dict:
         done = read_json(OUTPUT_ROOT / "data.done.json")
         return {"stage": "data", "skipped": True, **done.get("result", {})}
 
-    with np.load(GRAPH_ROOT / "graph_right/nodes.npz", allow_pickle=False) as saved:
+    with np.load(GRAPH_ROOT / "graph/nodes.npz", allow_pickle=False) as saved:
         old_nodes = {name: saved[name].copy() for name in saved.files}
     pca = _load_pca()
     time_align = read_json(GRAPH_ROOT / "graph/time_align.json")
     arrays = _assemble_reused_inputs(old_nodes, pca, time_align, manifest)
-    feature_file = GRAPH_ROOT / "graph_gsr/knn_M16.npz"
-    with np.load(feature_file, allow_pickle=False) as saved:
-        signature = json.loads(str(saved["signature"].item()))
-    centers = signature["camera_center"]
+    centers = {
+        camera: np.mean(arrays["node_camera"][camera], axis=0, dtype=np.float64).astype(np.float32)
+        for camera in CAMERAS
+    }
+    recomputed_node_features = np.concatenate([
+        arrays["node_camera"][camera] - centers[camera] for camera in CAMERAS
+    ], axis=1).astype(np.float32)
+    reference_node_features = np.load(GRAPH_ROOT / "graph_gsr/features.npy", allow_pickle=False)
+    if reference_node_features.shape != recomputed_node_features.shape:
+        raise PolicyLearningError(
+            f"recomputed node image feature shape {recomputed_node_features.shape} differs from "
+            f"graph_gsr/features.npy {reference_node_features.shape}"
+        )
+    node_feature_max_abs_diff = float(np.max(np.abs(recomputed_node_features - reference_node_features)))
+    if node_feature_max_abs_diff > 1e-5:
+        raise PolicyLearningError(
+            f"recomputed node image feature max abs diff {node_feature_max_abs_diff} exceeds 1e-5"
+        )
     image_rows = np.concatenate([
         arrays["row_camera"][camera] - np.asarray(centers[camera], dtype=np.float32)
         for camera in CAMERAS
@@ -136,6 +161,8 @@ def run_data() -> dict:
     zhat_parts, mprev_parts = [], []
     node_states = []
     trial_tables, hand_states = [], []
+    node_times = np.empty(len(old_nodes["row"]), dtype=np.int64)
+    node_order = np.empty(len(old_nodes["row"]), dtype=np.int64)
     for tid, trial in enumerate(trial_names):
         table = pd.read_csv(Path(manifest["data_root"]) / trial / "data.csv")
         state_path = GRAPH_ROOT / "hand_pose" / f"{trial}.npz"
@@ -143,6 +170,10 @@ def run_data() -> dict:
             state = {key: saved[key].copy() for key in saved.files}
         trial_tables.append(table)
         hand_states.append(state)
+        node_ids = np.flatnonzero(old_nodes["trial"] == tid)
+        node_times[node_ids] = state["recorded_monotonic_ns"][old_nodes["row"][node_ids]]
+        sorted_node_ids = node_ids[np.argsort(old_nodes["row"][node_ids], kind="stable")]
+        node_order[sorted_node_ids] = np.arange(len(sorted_node_ids), dtype=np.int64)
         rows = arrays["row_ids"][arrays["row_trial"] == tid]
         if not len(rows):
             raise PolicyLearningError(f"no linked rows for trial {trial}")
@@ -227,6 +258,12 @@ def run_data() -> dict:
         "train_mask": train_ids,
         "node_trial": old_nodes["trial"].astype(np.int32, copy=True),
         "node_row": old_nodes["row"].astype(np.int64, copy=True),
+        "node_order": node_order,
+        "node_phase": old_nodes["phase"][:, 1].astype(np.uint8, copy=True),
+        "node_times_ns": node_times,
+        "node_hand_p": old_nodes["right_hand_p"].astype(np.float64, copy=True),
+        "node_hand_r6": old_nodes["right_hand_R6"].astype(np.float64, copy=True),
+        "node_gripper_q": old_nodes["grip_q"][:, 1].astype(np.float64, copy=True),
         "node_z_raw": node_z,
         "node_z_valid": node_z_valid,
         "node_train_mask": node_train,
@@ -251,6 +288,7 @@ def run_data() -> dict:
         "row_count": int(len(states)), "train_row_count": int(train_ids.sum()),
         "held_out_row_count": int((~train_ids).sum()), "state_dim": 220, "action_dim": 8,
         "train_node_target_count": int((node_train & node_z_valid).sum()),
+        "node_image_feature_max_abs_diff": node_feature_max_abs_diff,
         "state_columns": list(STATE_COLUMNS), "action_columns": list(ACTION_COLUMNS),
         "row_interval_ms_p50": float(np.median(np.concatenate([
             np.diff(row_times[row_trial == tid]) for tid in np.unique(row_trial)

@@ -80,7 +80,8 @@ def _row_tau_kappa(features: np.ndarray, row_trial: np.ndarray,
 
 
 def _input_signature(manifest_sha: str, split_path: Path) -> str:
-    paths = [split_path, ROWS_PATH, GRAPH_ROOT / "graph_gsr/features.npy"]
+    paths = [split_path, ROWS_PATH, GRAPH_ROOT / "graph/nodes.npz",
+             GRAPH_ROOT / "graph_gsr/features.npy"]
     missing = [str(path) for path in paths if not path.is_file()]
     if missing:
         raise PolicyLearningError(f"graph_train inputs are missing: {missing}")
@@ -111,37 +112,39 @@ def run_graph_train() -> dict:
         return {"stage": "graph_train", "skipped": True,
                 **read_json(OUTPUTS[-1]).get("result", {})}
 
-    global_nodes_path = GRAPH_ROOT / "graph_right/nodes.npz"
-    with np.load(global_nodes_path, allow_pickle=False) as saved:
-        global_nodes = {name: saved[name].copy() for name in saved.files}
+    with np.load(GRAPH_ROOT / "graph/nodes.npz", allow_pickle=False) as saved:
+        global_trial = saved["trial"].astype(np.int32, copy=True)
+        global_row = saved["row"].astype(np.int64, copy=True)
+        all_names = [str(name) for name in saved["trial_names"]]
     global_features = np.load(GRAPH_ROOT / "graph_gsr/features.npy", allow_pickle=False)
-    if global_features.shape != (7137, 192) or len(global_nodes["row"]) != len(global_features):
+    if global_features.shape != (7137, 192) or len(global_row) != len(global_features):
         raise PolicyLearningError(f"shared graph feature/node shape mismatch: {global_features.shape}")
-    all_names = [str(name) for name in global_nodes["trial_names"]]
     if all_names != sorted(manifest["trials"]):
         raise PolicyLearningError("shared graph trial order differs from P0 manifest")
     train_set = set(train_trials)
-    selected = np.asarray([all_names[int(tid)] in train_set for tid in global_nodes["trial"]], dtype=bool)
+    selected = np.asarray([all_names[int(tid)] in train_set for tid in global_trial], dtype=bool)
     global_node_ids = np.flatnonzero(selected)
     features = global_features[selected].astype(np.float32, copy=True)
     train_names = [name for name in all_names if name in train_set]
     trial_lookup = {name: idx for idx, name in enumerate(train_names)}
-    node_trial = np.asarray([trial_lookup[all_names[int(tid)]] for tid in global_nodes["trial"][selected]], dtype=np.int32)
-    node_row = global_nodes["row"][selected].astype(np.int64, copy=True)
-    node_order = global_nodes["node_order"][selected].astype(np.int64, copy=True)
-    phase = global_nodes["phase"][selected, 1].astype(np.uint8, copy=True)
-    node_times = global_nodes["node_times"][selected].astype(np.int64, copy=True)
-    nodes = {
-        "trial": node_trial, "row": node_row, "node_order": node_order,
-        "phase": phase, "node_times": node_times,
-        "right_hand_p": global_nodes["right_hand_p"][selected].astype(np.float64, copy=True),
-        "right_hand_R6": global_nodes["right_hand_R6"][selected].astype(np.float64, copy=True),
-        "right_gripper_q": global_nodes["right_gripper_q"][selected].astype(np.float64, copy=True),
-        "trial_names": np.asarray(train_names),
-        "source_global_node_id": global_node_ids.astype(np.int64),
-    }
     row_data = np.load(ROWS_PATH, allow_pickle=False)
     with row_data as saved:
+        if not np.array_equal(saved["node_trial"], global_trial) or not np.array_equal(saved["node_row"], global_row):
+            raise PolicyLearningError("data-stage node order differs from graph/nodes.npz")
+        node_trial = np.asarray([trial_lookup[all_names[int(tid)]] for tid in global_trial[selected]], dtype=np.int32)
+        node_row = saved["node_row"][selected].astype(np.int64, copy=True)
+        node_order = saved["node_order"][selected].astype(np.int64, copy=True)
+        phase = saved["node_phase"][selected].astype(np.uint8, copy=True)
+        node_times = saved["node_times_ns"][selected].astype(np.int64, copy=True)
+        nodes = {
+            "trial": node_trial, "row": node_row, "node_order": node_order,
+            "phase": phase, "node_times": node_times,
+            "right_hand_p": saved["node_hand_p"][selected].astype(np.float64, copy=True),
+            "right_hand_R6": saved["node_hand_r6"][selected].astype(np.float64, copy=True),
+            "right_gripper_q": saved["node_gripper_q"][selected].astype(np.float64, copy=True),
+            "trial_names": np.asarray(train_names),
+            "source_global_node_id": global_node_ids.astype(np.int64),
+        }
         row_mask = np.asarray([all_names[int(tid)] in train_set for tid in saved["row_trial"]], dtype=bool)
         row_ids = saved["row_ids"][row_mask].astype(np.int64, copy=True)
         row_features = saved["image_features"][row_mask].astype(np.float32, copy=True)

@@ -56,6 +56,13 @@ def _inputs_for_report() -> list[Path]:
     paths.extend(V2_ROOT / "logs" / name for name in (
         "state.execution.json", "bc.execution.json", "labels-attempt2.execution.json",
         "gc.execution.json", "eval_real.execution.json", "raw_mode_check-attempt2.execution.json",
+        "sim_data-attempt2.execution.json", "sim_calib.execution.json",
+        "sim_eval-attempt2.execution.json",
+    ))
+    paths.extend(V2_ROOT / name for name in (
+        "sim_data.done.json", "sim_data/pooled.npz", "sim_data/pair_map.npz", "sim_data/summary.json",
+        "sim_calib.done.json", "sim_calib/params.npz", "sim_calib/summary.json",
+        "sim_eval.done.json", "sim_eval/summary.json",
     ))
     paths.extend(SIM_ROOT / name for name in SIM_FILES if (SIM_ROOT / name).is_file())
     return paths
@@ -153,6 +160,9 @@ def _resource_rows() -> list[list[object]]:
         ("GC", "gc.execution.json", V2_ROOT / "gc/summary.json"),
         ("eval_real", "eval_real.execution.json", V2_ROOT / "eval/summary.json"),
         ("raw mode test", "raw_mode_check-attempt2.execution.json", None),
+        ("sim_data", "sim_data-attempt2.execution.json", None),
+        ("sim_calib", "sim_calib.execution.json", V2_ROOT / "sim_calib/summary.json"),
+        ("sim_eval", "sim_eval-attempt2.execution.json", V2_ROOT / "sim_eval/summary.json"),
     )
     rows = []
     for stage, log_name, metric_path in names:
@@ -161,7 +171,8 @@ def _resource_rows() -> list[list[object]]:
         rows.append([
             stage, execution["wall_time_s"], execution["max_pss_bytes"],
             execution["memory_max_bytes"], execution["exit_code"],
-            metric.get("gpu_peak_allocated_bytes"), metric.get("gpu_peak_reserved_bytes"),
+            metric.get("gpu_peak_allocated_bytes", metric.get("gpu_memory_peak_allocated_bytes")),
+            metric.get("gpu_peak_reserved_bytes", metric.get("gpu_memory_peak_reserved_bytes")),
         ])
     return rows
 
@@ -172,6 +183,9 @@ def build_report() -> str:
     bc = _read(V2_ROOT / "bc/summary.json")
     gc = _read(V2_ROOT / "gc/summary.json")
     evaluation = _read(V2_ROOT / "eval/summary.json")
+    sim_data = _read(V2_ROOT / "sim_data/summary.json")
+    sim_calib = _read(V2_ROOT / "sim_calib/summary.json")
+    sim_eval = _read(V2_ROOT / "sim_eval/summary.json")
     old_labels = _read(V1_ROOT / "labels/summary.json")
     sim_status = {name: (SIM_ROOT / name).is_file() for name in SIM_FILES}
     present = sum(sim_status.values())
@@ -196,12 +210,59 @@ def build_report() -> str:
         sim_eval_status = "실행 안 됨 (입력 확인 미통과)"
     else:
         sim_status_text = f"필수 파일 {present}/4 존재; sha256은 아래 표 참조"
-        calibration_status = "입력 확인 후속 단계 상태를 기록"
-        sim_eval_status = "입력 확인 후속 단계 상태를 기록"
+        calibration_status = f"{sim_calib['fit_pair_count']} pairs; hard mean_shift match={'pass' if sim_calib['hard_check_mean_shift_match'] else 'fail'}"
+        sim_eval_status = f"{sim_eval['pair_count']} pairs; {len(sim_eval['folds'])} folds × {len(sim_eval['mode_aggregate'])} modes"
     hashes = []
     for name, exists in sim_status.items():
         path = SIM_ROOT / name
         hashes.append([name, "존재" if exists else "없음", sha256_file(path) if exists else "—"])
+
+    calibration_rows = []
+    for camera in ("head", "right_wrist"):
+        values = sim_calib["camera_summary"][camera]
+        ratio = values["sigma_ratio_clamped_p10_p50_p90"]
+        calibration_rows.append([
+            camera, values["mean_shift_l2"], ratio[0], ratio[1], ratio[2], values["e"],
+            values["mean_shift_max_abs_difference_vs_desktop"],
+        ])
+
+    sim_proxy_rows = []
+    for fold in sim_eval["fold_metrics"]:
+        image = fold["image_pca_l2"]
+        arm = fold["bc_arm_action_rmse"]
+        grip = fold["bc_gripper_action_rmse"]
+        goal_p = fold["gc_goal_difference"]["position_mm"]
+        goal_r = fold["gc_goal_difference"]["rotation_deg"]
+        cand = fold["candidate"]
+        sim_proxy_rows.append([
+            fold["mode"], fold["fold"], fold["paired_count"], image["p50"], image["p90"],
+            arm["p50"], arm["p90"], grip["p50"], grip["p90"],
+            goal_p["p50"], goal_p["p90"], goal_r["p50"], goal_r["p90"],
+            cand["coverage_fraction_before_fallback"],
+            cand["nearest_fallback_phase_match_fraction_all_pairs"],
+            cand["nearest_fallback_hand_error_mm_p50_p90"][0],
+            cand["nearest_fallback_hand_error_mm_p50_p90"][1],
+            cand["candidate_set_jaccard_vs_real_p50_p90"][0],
+            cand["candidate_set_jaccard_vs_real_p50_p90"][1],
+        ])
+    for mode, values in sim_eval["mode_aggregate"].items():
+        image = values["image_pca_l2"]
+        arm = values["bc_arm_action_rmse"]
+        grip = values["bc_gripper_action_rmse"]
+        goal_p = values["gc_goal_difference"]["position_mm"]
+        goal_r = values["gc_goal_difference"]["rotation_deg"]
+        cand = values["candidate"]
+        sim_proxy_rows.append([
+            mode, "all", values["paired_count"], image["p50"], image["p90"],
+            arm["p50"], arm["p90"], grip["p50"], grip["p90"],
+            goal_p["p50"], goal_p["p90"], goal_r["p50"], goal_r["p90"],
+            cand["coverage_fraction_before_fallback"],
+            cand["nearest_fallback_phase_match_fraction_all_pairs"],
+            cand["nearest_fallback_hand_error_mm_p50_p90"][0],
+            cand["nearest_fallback_hand_error_mm_p50_p90"][1],
+            cand["candidate_set_jaccard_vs_real_p50_p90"][0],
+            cand["candidate_set_jaccard_vs_real_p50_p90"][1],
+        ])
 
     commits = subprocess.run(
         ["git", "log", "--format=%h %s", "origin/bc-gc-v1..HEAD"], check=True,
@@ -216,6 +277,9 @@ def build_report() -> str:
         ["BC/GC finite loss", f"NaN count 0 / 0", "pass" if all(np.isfinite(v) for v in train_losses.values()) and all(np.isfinite(v) for v in gc_losses.values()) else "fail"],
         ["raw mode equality", f"{raw['rows_checked']} max_abs_diff={raw['max_abs_diff']}", "pass" if raw["max_abs_diff"] <= raw["tolerance"] else "fail"],
         ["sim input checks", sim_status_text, "pass" if present == 4 else "fail"],
+        ["sim pair/data mapping", f"{sim_data['pair_count']} pairs; mapped={sim_data['all_pair_rows_mapped']}", "pass" if sim_data["all_pair_rows_mapped"] else "fail"],
+        ["sim desktop mean_shift", sim_calib["desktop_mean_shift_max_abs_difference"], "pass" if sim_calib["hard_check_mean_shift_match"] else "fail"],
+        ["sim proxy evaluation", f"{sim_eval['pair_count']} pairs; 3 modes × 4 folds", "pass" if sim_eval["pair_count"] == 90 else "fail"],
     ]
     parts = [
         "# BOOST policy learning v2",
@@ -275,9 +339,9 @@ def build_report() -> str:
             ["hybrid right_wrist", "x + 0.5·(μ_real + clip(max(σ_real,e)/max(σ_sim,e),0.5,2)·(x−μ_sim) − x)"],
         ]),
         "",
-        _table(["Camera", "‖μ_real−μ_sim‖", "σ ratio p10", "p50", "p90", "Input sha256"], []),
+        _table(["Camera", "‖μ_real−μ_sim‖", "σ ratio p10", "p50", "p90", "e", "Desktop max abs diff"], calibration_rows),
         "",
-        f"`params.npz`: {'생성됨' if (V2_ROOT / 'sim_calib/params.npz').is_file() else '생성 안 됨'}; desktop mean_shift max difference: 미확인 (허용 ≤ 1e-4).",
+        f"`params.npz`: {'생성됨' if (V2_ROOT / 'sim_calib/params.npz').is_file() else '생성 안 됨'}; desktop mean_shift max difference: {max(sim_calib['desktop_mean_shift_max_abs_difference'].values()):.8g} (허용 ≤ 1e-4).",
         "",
         "## Sim input manifest",
         "",
@@ -285,7 +349,7 @@ def build_report() -> str:
         "",
         "## Sim frame proxy",
         "",
-        _table(["Mode", "Fold", "Paired frames", "Image PCA L2 p50/p90", "BC arm/grip RMSE", "GC goal pos/rot", "Candidate coverage/phase/hand/Jaccard"], []),
+        _table(["Mode", "Fold", "Frames", "PCA L2 p50", "PCA L2 p90", "BC arm RMSE p50", "BC arm RMSE p90", "BC grip RMSE p50", "BC grip RMSE p90", "GC pos mm p50", "GC pos mm p90", "GC rot ° p50", "GC rot ° p90", "Coverage", "Nearest phase match", "Hand mm p50", "Hand mm p90", "Jaccard p50", "Jaccard p90"], sim_proxy_rows),
         "",
         "## Hard checks",
         "",
@@ -306,7 +370,7 @@ def build_report() -> str:
 def run_v2_report() -> dict:
     inputs = _inputs_for_report()
     input_hashes, input_sha = stage_hash(inputs)
-    config = {"source": "v2 stage summaries and held-out evaluation", "format": 1,
+    config = {"source": "v2 stage summaries and held-out evaluation", "format": 2,
               "sim_inputs": list(SIM_FILES)}
     config_sha = sha256_json(config)
     done = validate_stage("report", input_sha, config_sha, [OUTPUT_REPORT])

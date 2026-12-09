@@ -140,7 +140,9 @@ def _resource_rows() -> list[list[object]]:
 
 
 def _build_section(existing_report: str) -> str:
-    graph_headers, previous_rows = _existing_table_rows(existing_report)
+    # The prior markdown header spells the absolute-delta column as `|Δu|`,
+    # which the simple table reader otherwise treats as two extra columns.
+    graph_headers, previous_rows = _existing_table_rows(existing_report.replace("|Δu|", "Δu"))
     graph_rows = [previous_rows["Theia PCA"], previous_rows["tcn_align"]]
     graph_rows[0][0] = "Theia PCA (기존, 왼손목 포함)"
     graph_rows[1][0] = "tcn_align (기존, 왼손목 포함)"

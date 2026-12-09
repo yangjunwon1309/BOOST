@@ -56,8 +56,10 @@ def run_v2_gc_training() -> dict:
     condition_state = np.asarray(np.load(V2_ROOT / "labels/states.npy", mmap_mode="r", allow_pickle=False), dtype=np.float32)
     zhat = np.asarray(np.load(V2_ROOT / "labels/zhat.npy", mmap_mode="r", allow_pickle=False), dtype=np.float32)
     mprev = np.asarray(np.load(V2_ROOT / "labels/mprev.npy", mmap_mode="r", allow_pickle=False), dtype=np.float32)
-    goals = np.asarray(np.load(V2_ROOT / "labels/goals.npy", mmap_mode="r", allow_pickle=False), dtype=np.float32)
-    weights = np.asarray(np.load(V2_ROOT / "labels/weights.npy", mmap_mode="r", allow_pickle=False), dtype=np.float32)
+    goals = np.array(np.load(V2_ROOT / "labels/goals.npy", mmap_mode="r", allow_pickle=False),
+                      dtype=np.float32, copy=True)
+    weights = np.array(np.load(V2_ROOT / "labels/weights.npy", mmap_mode="r", allow_pickle=False),
+                       dtype=np.float32, copy=True)
     condition_np = np.concatenate((condition_state, mprev[:, None] * zhat, mprev[:, None]), axis=1).astype(np.float32)
     if condition_np.shape != (len(condition_state), 164) or goals.shape != (len(condition_state), 65, 7):
         raise PolicyLearningError(f"GC v2 condition/goal shapes differ: {condition_np.shape}, {goals.shape}")

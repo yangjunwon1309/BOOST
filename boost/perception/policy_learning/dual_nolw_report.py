@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 from boost.perception.policy_learning.common import OUTPUT_ROOT, PolicyLearningError, read_json
-from boost.perception.policy_learning.dual import ALPHAS, alpha_name, alpha_tag
+from boost.perception.policy_learning.dual import ALPHAS, COMPONENTS, alpha_name, alpha_tag
 from boost.perception.policy_learning.dual_nolw import ALIGN_ROOT, DUAL_NOLW_ROOT, PCA_ROOT
 from boost.perception.policy_learning.dual_report import _existing_table_rows, _fmt, _pair, _table
 

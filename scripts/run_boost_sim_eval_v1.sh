@@ -22,7 +22,7 @@ export HF_HUB_OFFLINE=1
 export MUJOCO_GL=egl PYOPENGL_PLATFORM=egl
 export LIBGL_ALWAYS_SOFTWARE=1
 export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 LP_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 LP_NUM_THREADS=2
 memory_max="$(awk '/^MemAvailable:/{printf "%.0f", $2*1024*.8}' /proc/meminfo)"
 exec systemd-run --user --quiet --scope -p "MemoryMax=$memory_max" \
   "$python" -m boost.sim.mujoco.closed_loop_eval "$@"

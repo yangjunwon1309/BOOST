@@ -43,6 +43,33 @@ def fk_check(qpos):
             'passed': bool(pos <= 1 and rot <= .5)}
 
 
+def duplicate_visuals(model):
+    """Find repeated opaque draws of the same mesh on the same body."""
+    seen=set()
+    duplicate=[]
+    for i in range(model.ngeom):
+        if (model.geom_group[i]>4 or model.geom_type[i]!=mj.mjtGeom.mjGEOM_MESH
+                or model.geom_rgba[i,3]!=1):
+            continue
+        key=(model.geom_bodyid[i],model.geom_dataid[i],model.geom_matid[i],
+             model.geom_pos[i].tobytes(),model.geom_quat[i].tobytes(),
+             model.geom_size[i].tobytes(),model.geom_rgba[i].tobytes())
+        if key in seen:
+            duplicate.append(i)
+        seen.add(key)
+    return duplicate
+
+
+def view_planes(model, camera):
+    """Conservative perspective frustum with extra margin for principal offset."""
+    if not np.all(model.cam_sensorsize[camera]>0):
+        raise ValueError('Evaluation camera requires calibrated sensor size')
+    upper=(model.cam_sensorsize[camera]/2 + abs(model.cam_intrinsic[camera,2:]))/model.cam_intrinsic[camera,:2]
+    x,y=upper*1.06
+    normals=np.array([[1,0,x],[-1,0,x],[0,1,y],[0,-1,y],[0,0,1]],dtype=float)
+    return normals/np.linalg.norm(normals,axis=1)[:,None]
+
+
 def make_spec(base):
     spec = mj.MjSpec.from_file(str(SCENE))
     pelvis = spec.body('pelvis')
@@ -91,6 +118,12 @@ class Scene:
         self.right_jaw_vel = int(self.model.joint('right_dex1_finger_joint_1').dofadr[0])
         self.arm_range = np.stack([self.model.joint(n).range for n in RIGHT_ARM_JOINT_NAMES])
         self.parcel_qadr = int(self.model.joint('parcel_orange_free').qposadr[0])
+        self.draw_groups=self.model.geom_group.copy()
+        self.render_groups=self.draw_groups.copy()
+        self.render_groups[duplicate_visuals(self.model)]=5
+        self.mesh_ids=np.flatnonzero((self.model.geom_type==mj.mjtGeom.mjGEOM_MESH)&(self.render_groups<5))
+        self.cameras=[self.model.camera(name).id for name in CAMERAS]
+        self.planes=[view_planes(self.model,i) for i in self.cameras]
 
     def start(self, initial):
         m,d = self.model,self.data
@@ -120,13 +153,24 @@ class Scene:
         raw=np.r_[arm[LOCKED_COUNT:],speed[LOCKED_COUNT:],arm[12:15],jaw,jaw_speed,ee[:3,3],ee[:3,:2].T.ravel()]
         return arm,ee,jaw,raw.astype(np.float32)
 
-    def frames(self):
+    def frames(self, *, cull=True):
         if self.renderer is None:
             self.renderer=mj.Renderer(self.model,width=640,height=480)
         images=[]
-        for camera in CAMERAS:
-            self.renderer.update_scene(self.data,camera=camera,scene_option=self.scene_options)
-            images.append(self.renderer.render())
+        try:
+            for camera,planes in zip(self.cameras,self.planes,strict=True):
+                if cull:
+                    self.model.geom_group[:]=self.render_groups
+                    R=self.data.cam_xmat[camera].reshape(3,3)
+                    local=(self.data.geom_xpos[self.mesh_ids]-self.data.cam_xpos[camera])@R
+                    local[:,2] *= -1
+                    extent=self.model.geom_rbound[self.mesh_ids,None]+.02
+                    outside=np.any(local@planes.T < -extent,axis=1)
+                    self.model.geom_group[self.mesh_ids[outside]]=5
+                self.renderer.update_scene(self.data,camera=camera,scene_option=self.scene_options)
+                images.append(self.renderer.render())
+        finally:
+            self.model.geom_group[:]=self.draw_groups
         return images
 
     def step(self, command):

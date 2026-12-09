@@ -13,7 +13,7 @@ from scipy.sparse.csgraph import connected_components
 from boost.perception.image_graph_theia_t.graph import BLOCK, _cost_rows, _graph_costs
 from boost.perception.image_graph_theia_t.graph_gsr import (
     _bridge_graph, _brute_check, _bridge_stats, _independent_measurements,
-    _inequality_check, _local_tolerances, _phase_matrix,
+    _inequality_check, _local_tolerances,
 )
 from boost.perception.policy_learning.common import (
     GRAPH_ROOT, OUTPUT_ROOT, PolicyLearningError, read_json, sha256_file,
@@ -120,6 +120,12 @@ def _graph_summary(nodes: dict, pairs: np.ndarray, ratios: np.ndarray, workers: 
     before_after = int(np.count_nonzero(
         ((phase[cross[:, 0]] == 0) & (phase[cross[:, 1]] == 2))
         | ((phase[cross[:, 0]] == 2) & (phase[cross[:, 1]] == 0)))) if len(cross) else 0
+    phase_matrix = np.zeros((3, 3), dtype=np.int64)
+    for left, right in cross:
+        a, b = int(phase[left]), int(phase[right])
+        phase_matrix[a, b] += 1
+        if a != b:
+            phase_matrix[b, a] += 1
     _, labels = connected_components(graph, directed=False, return_labels=True)
     sizes = np.bincount(labels)
     stats = _bridge_stats(pairs, ratios, trial, exact, workers, ALPHA)
@@ -138,7 +144,7 @@ def _graph_summary(nodes: dict, pairs: np.ndarray, ratios: np.ndarray, workers: 
         "bridge_stats": {
             **stats, "phase_cross_trial_bridge_count": phase_cross,
             "before_to_after_cross_trial_bridge_count": before_after,
-            "phase_cross_trial_matrix": _phase_matrix(nodes, pairs),
+            "phase_cross_trial_matrix": phase_matrix.tolist(),
         },
         "component_count_undirected": int(len(sizes)),
         "largest_component_size": int(sizes.max()) if len(sizes) else 0,

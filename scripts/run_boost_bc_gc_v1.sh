@@ -17,8 +17,9 @@ fi
 if [[ "$#" -ne 1 || ( "$1" != "split" && "$1" != "tests" && "$1" != "ik" && \
       "$1" != "data" && "$1" != "graph_train" && "$1" != "labels" && \
       "$1" != "bc" && "$1" != "gc" && "$1" != "eval" && "$1" != "report" && \
-      "$1" != "diag_candidates" ) ]]; then
-  echo "usage: run_boost_bc_gc_v1.sh {tests|split|ik|data|graph_train|labels|bc|gc|eval|report|diag_candidates}" >&2
+      "$1" != "diag_candidates" && "$1" != "tcn_head" && "$1" != "tcn_graph" && \
+      "$1" != "tcn_diag_z" ) ]]; then
+  echo "usage: run_boost_bc_gc_v1.sh {tests|split|ik|data|graph_train|labels|bc|gc|eval|report|diag_candidates|tcn_head|tcn_graph|tcn_diag_z}" >&2
   exit 2
 fi
 
@@ -30,7 +31,8 @@ export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export NUMEXPR_NUM_THREADS=1
 
-if [[ "$stage" != "diag_candidates" ]]; then
+if [[ "$stage" != "diag_candidates" && "$stage" != "tcn_head" && \
+      "$stage" != "tcn_graph" && "$stage" != "tcn_diag_z" ]]; then
   mounted="$(findmnt -T "$DATA_ROOT" -n -o TARGET)"
   if [[ "$mounted" != "/media/yjw/Extreme SSD" || ! -r "$DATA_ROOT" ]]; then
     echo "DATA_ROOT unavailable: $DATA_ROOT" >&2

@@ -18,7 +18,8 @@ head_camera:
   binocular: true
   fps: 30
   enable_depth: false
-  rotation: 0
+  # The head calibration and graph crops use the upright full stereo frame.
+  rotation: 180
 
   # Pin the Thor USB port; /dev/videoN can change after reconnecting.
   # Re-read /sys/class/video4linux/videoN/device if the USB port changes.

@@ -197,8 +197,15 @@ def main() -> int:
     calibrate.add_argument("--target", choices=("charuco", "apriltag"), default="charuco")
     calibrate.add_argument("--tag-id", type=int, default=1, help="AprilTag 36h11 ID (default: parcel tag 1)")
     calibrate.add_argument("--square-mm", type=float, required=True, help="ChArUco square or black tag edge in mm")
+    calibrate.add_argument(
+        "--square-height-mm", type=float, help="Measured ChArUco square height when it differs from its width"
+    )
     calibrate.add_argument("--host", default="127.0.0.1")
     calibrate.add_argument("--port", type=int, default=55558)
+    calibrate.add_argument(
+        "--stream-rotation-deg", type=int, choices=(0, 180),
+        help="Record the Teleimager head-frame rotation used for capture",
+    )
     calibrate.add_argument("--min-views", type=int, default=30)
     calibrate.add_argument("--timeout", type=float, default=5)
     args = parser.parse_args()
@@ -212,6 +219,13 @@ def main() -> int:
             raise ValueError("Calibration output must use the .npz extension")
         if not math.isfinite(args.square_mm) or args.square_mm <= 0:
             raise ValueError("--square-mm must be positive and finite")
+        square_height_mm = args.square_mm
+        if args.square_height_mm is not None:
+            if args.target != "charuco":
+                raise ValueError("--square-height-mm is only available for ChArUco")
+            square_height_mm = args.square_height_mm
+            if not math.isfinite(square_height_mm) or square_height_mm <= 0:
+                raise ValueError("--square-height-mm must be positive and finite")
         if args.min_views < 20:
             raise ValueError("--min-views must be at least 20")
         if args.output.exists():
@@ -235,14 +249,18 @@ def main() -> int:
                 return corners, ids
 
             views = capture(args, detect_board, "ChArUco board", MIN_COMMON_CORNERS)
-            result = solve(board.getChessboardCorners(), views)
-            target_info = dict(target="charuco", board_squares=BOARD_SQUARES)
+            points = board.getChessboardCorners().copy()
+            points[:, 1] *= square_height_mm / args.square_mm
+            result = solve(points, views)
+            target_info = dict(target="charuco", board_squares=BOARD_SQUARES, square_height_mm=square_height_mm)
         print(f"Fit pairs: {result['fit_views']}. Held-out pairs: {result['held_out_views']}.")
         print(f"RMS left/right/stereo: {result['rms_left_px']:.3f} / "
               f"{result['rms_right_px']:.3f} / {result['rms_stereo_px']:.3f} px")
         print(f"Held-out vertical disparity median/P90: {result['held_out_vertical_median_px']:.3f} / "
               f"{result['held_out_vertical_p90_px']:.3f} px")
         print(f"Estimated baseline: {result['baseline_m'] * 1000:.2f} mm")
+        if args.stream_rotation_deg is not None:
+            target_info["stream_rotation_deg"] = args.stream_rotation_deg
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("xb") as output:
             np.savez(output, **result, **target_info, square_mm=args.square_mm)

@@ -52,6 +52,7 @@
     <mesh name="Dex1_finger_link_2" content_type="model/stl" file="../../../assets/robot/meshes/Dex1_finger_link_2.STL" />
     <mesh name="dex1_col_1" content_type="model/stl" file="../../../assets/robot/meshes/dex1_col_1.stl" />
     <mesh name="dex1_col_2" content_type="model/stl" file="../../../assets/robot/meshes/dex1_col_2.stl" />
+    <mesh name="Dex1_camera" content_type="model/stl" file="../../../assets/robot/meshes/Dex1_camera.STL" />
     <mesh name="left_wrist_pitch_link_5010" content_type="model/stl" file="../../../assets/robot/meshes/left_wrist_pitch_link_5010.STL" />
     <mesh name="left_wrist_roll_link_5010" content_type="model/stl" file="../../../assets/robot/meshes/left_wrist_roll_link_5010.STL" />
     <mesh name="left_wrist_yaw_link_5010" content_type="model/stl" file="../../../assets/robot/meshes/left_wrist_yaw_link_5010.STL" />
@@ -160,6 +161,16 @@
           <body name="torso_link" pos="0 0 0.019">
             <inertial pos="0.00331658 0.000261533 0.179856" quat="0.999831 0.000376204 0.0179895 -0.00377704" mass="9.598" diaginertia="0.12407 0.111951 0.0325382" />
             <joint name="waist_pitch_joint" pos="0 0 0" axis="0 1 0" range="-0.52 0.52" actuatorfrcrange="-50 50" class="torso_motor" />
+            <!-- ChArUco intrinsics and stereo pose from head_stereo_charuco_upright.npz.
+                 The upright stream orders head_camera_right, then head_camera_left. -->
+            <camera name="head_camera_left" pos="0.092978839059 0.01753 0.465225339059"
+                    quat="0.659252482101 0.255707185749 -0.255707185749 -0.659252482101"
+                    resolution="640 480" sensorsize="0.0064 0.0048"
+                    focalpixel="341.795947078 340.708398136" principalpixel="-49.703311383 29.353235208" />
+            <camera name="head_camera_right" pos="0.091555742683 0.077140394391 0.466797982616"
+                    quat="0.662674255429 0.254044124666 -0.246427555648 -0.659998389189"
+                    resolution="640 480" sensorsize="0.0064 0.0048"
+                    focalpixel="342.496864062 341.659194773" principalpixel="-9.526435543 6.033662641" />
             <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.7 0.7 0.7 1" mesh="torso_link" />
             <geom type="mesh" rgba="0.7 0.7 0.7 1" mesh="torso_link" />
             <geom pos="0.0039635 0 -0.054" quat="1 0 0 0" type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.2 0.2 0.2 1" mesh="logo_link" />
@@ -208,7 +219,14 @@
                           <geom quat="1 0 0 0" type="mesh" contype="0" conaffinity="0" group="1" rgba="0.7 0.7 0.7 1" density="0" mesh="left_wrist_yaw_link_5010" />
                           <geom quat="1 0 0 0" type="mesh" rgba="0.7 0.7 0.7 1" mesh="left_wrist_yaw_link_5010" />
                           <body name="left_dex1_base_link" pos="0.0415 0 0">
+                            <!-- Pinhole intrinsics from apriltag.yaml. Camera axes match the published wrist view. -->
+                            <camera name="left_wrist_camera" pos="0.068743 0 0.047476" xyaxes="0 -1 0 0.500001060363 0 0.866024791582"
+                                    resolution="640 480" sensorsize="0.0064 0.0048"
+                                    focalpixel="303.8303706 304.517467" principalpixel="-0.7957221 -4.553855" />
                             <inertial pos="0.043853 -0.0001306 1.4003e-05" quat="0.999987 -0.000931982 0.000113868 0.00500584" mass="0.19138" diaginertia="7.48436e-05 5.86084e-05 3.93639e-05" />
+                            <geom type="mesh" mesh="Dex1_camera" pos="0.068743 0 0.047476"
+                                  quat="0.683011335428 0.683013844273 0.183012783910 -0.183013456155"
+                                  contype="0" conaffinity="0" mass="0" rgba="0.035 0.035 0.035 1" />
                             <geom pos="0 0 0" quat="1 0 0 0" type="mesh" contype="0" conaffinity="0" group="1" rgba="0.035 0.035 0.035 1" density="0" mesh="Dex1_base_link" />
                             <geom pos="0 0 0" quat="1 0 0 0" type="mesh" rgba="0.035 0.035 0.035 1" mesh="Dex1_base_link" />
                             <body name="left_dex1_finger_link_1">
@@ -267,7 +285,13 @@
                           <geom quat="1 0 0 0" type="mesh" contype="0" conaffinity="0" group="1" rgba="0.7 0.7 0.7 1" density="0" mesh="right_wrist_yaw_link_5010" />
                           <geom quat="1 0 0 0" type="mesh" rgba="0.7 0.7 0.7 1" mesh="right_wrist_yaw_link_5010" />
                           <body name="right_dex1_base_link" pos="0.0415 0 0">
+                            <camera name="right_wrist_camera" pos="0.068743 0 0.047476" xyaxes="0 -1 0 0.500001060363 0 0.866024791582"
+                                    resolution="640 480" sensorsize="0.0064 0.0048"
+                                    focalpixel="320.5116342 328.4650586" principalpixel="27.6015134 -34.59975187" />
                             <inertial pos="0.043853 -0.0001306 1.4003e-05" quat="0.999987 -0.000931982 0.000113868 0.00500584" mass="0.19138" diaginertia="7.48436e-05 5.86084e-05 3.93639e-05" />
+                            <geom type="mesh" mesh="Dex1_camera" pos="0.068743 0 0.047476"
+                                  quat="0.683011335428 0.683013844273 0.183012783910 -0.183013456155"
+                                  contype="0" conaffinity="0" mass="0" rgba="0.035 0.035 0.035 1" />
                             <geom pos="0 0 0" quat="1 0 0 0" type="mesh" contype="0" conaffinity="0" group="1" rgba="0.035 0.035 0.035 1" density="0" mesh="Dex1_base_link" />
                             <geom pos="0 0 0" quat="1 0 0 0" type="mesh" rgba="0.035 0.035 0.035 1" mesh="Dex1_base_link" />
                             <body name="right_dex1_finger_link_1">

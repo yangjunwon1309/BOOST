@@ -544,6 +544,19 @@
     <parent link="torso_link" />
     <child link="d435_link" />
   </joint>
+  <!-- Stereo head left optical frame. Offset from D435 by 0.05/sqrt(2) m in +X and +Z at zero waist. -->
+  <link name="head_camera_left_optical" />
+  <joint name="head_camera_left_optical_joint" type="fixed">
+    <origin xyz="0.092978839059 0.01753 0.465225339059" rpy="-2.401573050744 0 -1.570796326795" />
+    <parent link="torso_link" />
+    <child link="head_camera_left_optical" />
+  </joint>
+  <link name="head_camera_right_optical" />
+  <joint name="head_camera_right_optical_joint" type="fixed">
+    <origin xyz="0.091555742683 0.077140394391 0.466797982616" rpy="-2.418100805445 0.008735143298 -1.563444807938" />
+    <parent link="torso_link" />
+    <child link="head_camera_right_optical" />
+  </joint>
   <link name="mid360_link" />
   <joint name="mid360_joint" type="fixed">
     <origin xyz="0.0002835 0.00003 0.41618" rpy="0 0.04014257279586953 0" />
@@ -933,6 +946,12 @@
     <parent link="left_wrist_yaw_link" />
     <child link="left_dex1_base_link" />
   </joint>
+  <link name="left_wrist_camera_optical" />
+  <joint name="left_wrist_camera_optical_joint" type="fixed">
+    <origin xyz="0.068743 0 0.047476" rpy="-2.094396326795 0 -1.570796326795" />
+    <parent link="left_dex1_base_link" />
+    <child link="left_wrist_camera_optical" />
+  </joint>
   <link name="left_dex1_base_link">
     <inertial>
       <origin xyz="0.043853 -0.0001306 1.4003E-05" rpy="0 0 0" />
@@ -947,6 +966,14 @@
       <material name="">
         <color rgba="0.035 0.035 0.035 1" />
       </material>
+    </visual>
+    <!-- Unitree unitree_ros Dex1-1 Camera.STL, commit 8927c58e. -->
+    <visual>
+      <origin xyz="0.068743 0 0.047476" rpy="1.5708 0.5236 0" />
+      <geometry>
+        <mesh filename="meshes/Dex1_camera.STL" />
+      </geometry>
+      <material name="dark" />
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
@@ -1019,6 +1046,12 @@
     <parent link="right_wrist_yaw_link" />
     <child link="right_dex1_base_link" />
   </joint>
+  <link name="right_wrist_camera_optical" />
+  <joint name="right_wrist_camera_optical_joint" type="fixed">
+    <origin xyz="0.068743 0 0.047476" rpy="-2.094396326795 0 -1.570796326795" />
+    <parent link="right_dex1_base_link" />
+    <child link="right_wrist_camera_optical" />
+  </joint>
   <link name="right_dex1_base_link">
     <inertial>
       <origin xyz="0.043853 -0.0001306 1.4003E-05" rpy="0 0 0" />
@@ -1033,6 +1066,13 @@
       <material name="">
         <color rgba="0.035 0.035 0.035 1" />
       </material>
+    </visual>
+    <visual>
+      <origin xyz="0.068743 0 0.047476" rpy="1.5708 0.5236 0" />
+      <geometry>
+        <mesh filename="meshes/Dex1_camera.STL" />
+      </geometry>
+      <material name="dark" />
     </visual>
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />

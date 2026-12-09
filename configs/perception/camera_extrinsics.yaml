@@ -3,4 +3,28 @@ head_camera:
   T_parent_cam:              # torso_link에서 본 카메라 광학 좌표계(OpenCV: x 오른쪽, y 아래, z 앞)
     xyz_m: [0.092978839059, 0.017530000000, 0.465225339059]
     quat_wxyz: [0.255707185749, -0.659252482101, 0.659252482101, -0.255707185749]
+  image_crop: [640, 0, 640, 480]
+
+# Right-eye pose is composed from the left-eye mount and the ChArUco stereo
+# calibration. Crops use [x, y, width, height] in the upright stereo stream.
+head_camera_right:
+  parent_link: torso_link
+  T_parent_cam:
+    xyz_m: [0.091555742683, 0.077140394391, 0.466797982616]
+    quat_wxyz: [0.254044124666, -0.662674255429, 0.659998389189, -0.246427555648]
+  image_crop: [0, 0, 640, 480]
+
+# Unitree Dex1-1 Camera joint origin and lens axis. The optical roll follows
+# the published upright wrist views, including Teleimager's left-wrist rotation.
+left_wrist_camera:
+  parent_link: left_dex1_base_link
+  T_parent_cam:
+    xyz_m: [0.068743, 0.0, 0.047476]
+    quat_wxyz: [0.353553015698, -0.612372652141, 0.612372652141, -0.353553015698]
+  image_crop: [0, 0, 640, 480]
+right_wrist_camera:
+  parent_link: right_dex1_base_link
+  T_parent_cam:
+    xyz_m: [0.068743, 0.0, 0.047476]
+    quat_wxyz: [0.353553015698, -0.612372652141, 0.612372652141, -0.353553015698]
   image_crop: [0, 0, 640, 480]

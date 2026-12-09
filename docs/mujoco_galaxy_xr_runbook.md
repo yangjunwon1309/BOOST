@@ -95,6 +95,10 @@ in the launcher terminal. Use the mouse to orbit, pan, and zoom in the
 default viewer. Pass `--viewer-keyboard` to reopen the full MuJoCo UI with
 its visual shortcuts and overlay.
 
+Add `--camera-preview` to `mujoco` or `mujoco-no-xr` to show the live left
+and right head and wrist cameras in the Dex1 scene. The previews appear under
+the main viewport and use the same movement keys as the default viewer.
+
 ## Stop the stack
 
 Press **Ctrl+C** in the launcher terminal. The launcher stops the simulator,

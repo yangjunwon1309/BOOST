@@ -318,7 +318,9 @@ def main() -> int:
 
     objects = yaml.safe_load((ROOT / "configs/perception/objects.yaml").read_text(encoding="utf-8"))
     april = yaml.safe_load((ROOT / "configs/perception/apriltag.yaml").read_text(encoding="utf-8"))
-    upright = yaml.safe_load((ROOT / "configs/perception/head_camera_upright.yaml").read_text(encoding="utf-8"))
+    upright_path = ROOT / "configs/perception/head_camera_upright.yaml"
+    camera_configs = yaml.safe_load(upright_path.read_text(encoding="utf-8"))
+    upright = {"head_camera_upright": camera_configs["head_camera_upright_legacy_u2"]}
     per_trial = [_transform_trial(trial) for trial in trials]
     pose_check = _pose_equivalence(trials, upright, objects)
     image_check = _sample_reextract(trials, april, upright, objects)
@@ -328,7 +330,7 @@ def main() -> int:
         "row_count": sum(item["row_count"] for item in per_trial),
         "detection_count": sum(item["detection_count"] for item in per_trial),
         "new_csv_count": sum(item["created"] for item in per_trial),
-        "configuration_sha256": sha256_file(ROOT / "configs/perception/head_camera_upright.yaml"),
+        "configuration_sha256": sha256_file(upright_path),
         "trials": per_trial,
         "pose_equivalence": pose_check,
         "image_reextract": image_check,

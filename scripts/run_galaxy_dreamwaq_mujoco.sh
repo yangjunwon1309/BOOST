@@ -12,11 +12,12 @@ usage() {
 Run the captured box/table scene with G1 + Dex1, DreamWaQ, and PATH.
 Use --hand-mppi-xr for the archived G1 + Revo2 teleoperation profile.
 
-Usage: pixi run -e sim mujoco [--no-xr] [--headless] [--viewer-keyboard] [--hand-mppi-xr]
+Usage: pixi run -e sim mujoco [--no-xr] [--headless | --camera-preview | --viewer-keyboard] [--hand-mppi-xr]
 
 Options:
   --no-xr     Start MuJoCo DreamWaQ and PATH/G1 bridges without a headset.
   --headless  Run the physics loop without opening the MuJoCo viewer.
+  --camera-preview Show live head and wrist views in the locomotion viewer.
   --viewer-keyboard Enable the full MuJoCo UI and visual shortcuts.
   --hand-mppi-xr Enable Televuer hand tracking and the Mimic Revo2 DDS publisher.
   -h, --help  Show this help.
@@ -27,10 +28,12 @@ start_xr=1
 headless=0
 hand_mppi=0
 viewer_keyboard=0
+camera_preview=0
 while (($#)); do
   case "$1" in
     --no-xr) start_xr=0 ;;
     --headless) headless=1 ;;
+    --camera-preview) camera_preview=1 ;;
     --viewer-keyboard) viewer_keyboard=1 ;;
     --hand-mppi-xr) hand_mppi=1 ;;
     -h|--help) usage; exit 0 ;;
@@ -38,6 +41,11 @@ while (($#)); do
   esac
   shift
 done
+
+if ((camera_preview && (headless || viewer_keyboard))); then
+  echo "--camera-preview requires the default viewer. Remove --headless and --viewer-keyboard." >&2
+  exit 2
+fi
 
 if [[ "${PIXI_PROJECT_ROOT:-}" != "$BOOST_ROOT" ]]; then
   echo "Run this stack through Pixi: pixi run -e sim mujoco" >&2
@@ -167,6 +175,9 @@ if ((headless)); then
 fi
 if ((viewer_keyboard)); then
   sim_args+=(--viewer-keyboard)
+fi
+if ((camera_preview)); then
+  sim_args+=(--camera-preview)
 fi
 if ((hand_mppi)); then
   sim_args+=(--surface-query-endpoint "$surface_query_endpoint")

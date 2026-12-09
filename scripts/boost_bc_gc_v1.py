@@ -14,7 +14,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("stage", choices=("split", "tests", "ik", "data", "graph_train", "labels",
                                            "bc", "gc", "eval", "report", "diag_candidates",
-                                           "tcn_head", "tcn_graph", "tcn_diag_z"))
+                                           "tcn_head", "tcn_graph", "tcn_diag_z",
+                                           "tcn_same_head", "tcn_same_graph", "tcn_same_diag"))
     args = parser.parse_args()
     if args.stage == "tests":
         import unittest
@@ -62,6 +63,17 @@ def main() -> int:
     elif args.stage == "tcn_diag_z":
         from boost.perception.policy_learning.tcn_candidate_diag import run_tcn_candidate_diagnostic
         result = run_tcn_candidate_diagnostic()
+    elif args.stage.startswith("tcn_same_"):
+        from boost.perception.policy_learning.tcn_variants import (
+            run_variant_diag, run_variant_graph, run_variant_head,
+        )
+        action = args.stage.removeprefix("tcn_same_")
+        if action == "head":
+            result = run_variant_head("tcn_same")
+        elif action == "graph":
+            result = run_variant_graph("tcn_same")
+        else:
+            result = run_variant_diag("tcn_same")
     else:
         from boost.perception.policy_learning.report import run_report
         result = run_report()

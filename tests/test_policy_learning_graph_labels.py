@@ -7,7 +7,9 @@ import torch
 
 from boost.perception.policy_learning.dataset import ACTION_COLUMNS, STATE_COLUMNS
 from boost.perception.policy_learning.graph_train import _knn
+from boost.perception.policy_learning.flow_model import ConditionalFlowVectorField, flow_sample
 from boost.perception.policy_learning.labels import _solve_pd
+from boost.perception.policy_learning.training import _ema_decay, _learning_rate
 
 
 class PolicyGraphLabelTests(unittest.TestCase):
@@ -49,6 +51,24 @@ class PolicyGraphLabelTests(unittest.TestCase):
         self.assertTrue(np.all(value[0, 2:] == 0.0))
         self.assertGreaterEqual(float(value[0, :2].min()), 0.0)
         self.assertEqual(stats["fallback_count"], 0)
+
+    def test_flow_shapes_sampling_and_schedules(self):
+        torch.manual_seed(0)
+        bc = ConditionalFlowVectorField(220, 8)
+        gc = ConditionalFlowVectorField(228, 7)
+        condition_bc = torch.zeros((3, 220))
+        condition_gc = torch.zeros((3, 228))
+        sample_bc = flow_sample(bc, condition_bc, steps=10)
+        sample_gc = flow_sample(gc, condition_gc, steps=10)
+        self.assertEqual(tuple(sample_bc.shape), (3, 8))
+        self.assertEqual(tuple(sample_gc.shape), (3, 7))
+        self.assertTrue(torch.isfinite(sample_bc).all())
+        self.assertTrue(torch.isfinite(sample_gc).all())
+        self.assertEqual(_learning_rate(0), 0.0)
+        self.assertAlmostEqual(_learning_rate(500), 3e-4)
+        self.assertEqual(_ema_decay(0), 0.0)
+        self.assertEqual(_ema_decay(1), 0.0)
+        self.assertLessEqual(_ema_decay(100_000), 0.9999)
 
 
 if __name__ == "__main__":

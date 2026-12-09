@@ -199,10 +199,12 @@ def _query_targets(query_features: np.ndarray, query_trial: np.ndarray,
                    z_std: np.ndarray, device: torch.device) -> dict:
     n = len(query_features)
     goals = np.zeros((n, 17, 7), dtype=np.float32)
+    map_targets = np.zeros((n, 7), dtype=np.float32)
     weights = np.zeros((n, 17), dtype=np.float32)
     energy = np.full((n, 17), np.inf, dtype=np.float32)
     candidate_counts = np.zeros(n, dtype=np.int16)
     map_slot = np.zeros(n, dtype=bool)
+    coverage = np.zeros(n, dtype=bool)
     map_weight = np.zeros(n, dtype=np.float64)
     entropy_exp = np.zeros(n, dtype=np.float64)
     same_trial_num = 0
@@ -239,6 +241,7 @@ def _query_targets(query_features: np.ndarray, query_trial: np.ndarray,
         valid = (candidate_d <= tau) & (kappa * candidate_d <= 5.0)
         valid &= valid_node[candidate_ids]
         empty = ~np.any(valid, axis=1)
+        coverage[lo:hi] = ~empty
         nearest_replacement_count += int(np.count_nonzero(empty))
         for local in np.flatnonzero(empty):
             eligible_positions = np.flatnonzero(valid_node[candidate_ids[local]])
@@ -293,6 +296,7 @@ def _query_targets(query_features: np.ndarray, query_trial: np.ndarray,
         map_energy = np.einsum("bi,bi->b", lam, candidate_cost, optimize=True)
         map_energy += kappa * np.sqrt(mix_a) + query_mprev[lo:hi] * kappa_z * np.sqrt(mix_z)
         include_map = np.max(lam, axis=1) < 0.999
+        map_targets[lo:hi] = np.einsum("bi,bid->bd", lam, zbar).astype(np.float32)
         logits = np.full((b, 17), -np.inf, dtype=np.float64)
         logits[:, :16] = -node_energy
         logits[include_map, 16] = -map_energy[include_map]
@@ -313,6 +317,7 @@ def _query_targets(query_features: np.ndarray, query_trial: np.ndarray,
         map_max_weight_count += int(np.count_nonzero(np.argmax(row_weights, axis=1) == 16))
     return {
         "goals": goals, "weights": weights, "energy": energy,
+        "map_target": map_targets, "coverage": coverage,
         "candidate_count": candidate_counts, "map_slot": map_slot,
         "map_weight": map_weight, "exp_entropy": entropy_exp,
         "same_trial_candidate_count": same_trial_num, "candidate_total": candidate_total,

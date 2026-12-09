@@ -16,8 +16,9 @@ fi
 
 if [[ "$#" -ne 1 || ( "$1" != "split" && "$1" != "tests" && "$1" != "ik" && \
       "$1" != "data" && "$1" != "graph_train" && "$1" != "labels" && \
-      "$1" != "bc" && "$1" != "gc" && "$1" != "eval" && "$1" != "report" ) ]]; then
-  echo "usage: run_boost_bc_gc_v1.sh {tests|split|ik|data|graph_train|labels|bc|gc|eval|report}" >&2
+      "$1" != "bc" && "$1" != "gc" && "$1" != "eval" && "$1" != "report" && \
+      "$1" != "diag_candidates" ) ]]; then
+  echo "usage: run_boost_bc_gc_v1.sh {tests|split|ik|data|graph_train|labels|bc|gc|eval|report|diag_candidates}" >&2
   exit 2
 fi
 
@@ -28,10 +29,12 @@ export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export NUMEXPR_NUM_THREADS=1
 
-mounted="$(findmnt -T "$DATA_ROOT" -n -o TARGET)"
-if [[ "$mounted" != "/media/yjw/Extreme SSD" || ! -r "$DATA_ROOT" ]]; then
-  echo "DATA_ROOT unavailable: $DATA_ROOT" >&2
-  exit 2
+if [[ "$stage" != "diag_candidates" ]]; then
+  mounted="$(findmnt -T "$DATA_ROOT" -n -o TARGET)"
+  if [[ "$mounted" != "/media/yjw/Extreme SSD" || ! -r "$DATA_ROOT" ]]; then
+    echo "DATA_ROOT unavailable: $DATA_ROOT" >&2
+    exit 2
+  fi
 fi
 available_kib="$(awk '$1 == "MemAvailable:" {print $2; exit}' /proc/meminfo)"
 memory_max="$((available_kib * 1024 * 80 / 100))"

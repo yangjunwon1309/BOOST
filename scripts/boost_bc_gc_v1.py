@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT))
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("stage", choices=("split", "tests", "ik", "data", "graph_train", "labels",
-                                           "bc", "gc", "eval", "report"))
+                                           "bc", "gc", "eval", "report", "diag_candidates"))
     args = parser.parse_args()
     if args.stage == "tests":
         import unittest
@@ -49,6 +49,9 @@ def main() -> int:
     elif args.stage == "eval":
         from boost.perception.policy_learning.evaluate import run_evaluation
         result = run_evaluation()
+    elif args.stage == "diag_candidates":
+        from boost.perception.policy_learning.candidate_diag import run_candidate_diagnostic
+        result = run_candidate_diagnostic()
     else:
         from boost.perception.policy_learning.report import run_report
         result = run_report()

@@ -22,6 +22,7 @@ if [[ "$#" -ne 1 || ( "$1" != "split" && "$1" != "tests" && "$1" != "ik" && \
   exit 2
 fi
 
+stage="$1"
 cd "$ROOT"
 mkdir -p "$OUTPUT_ROOT/logs"
 export OMP_NUM_THREADS=1
@@ -38,7 +39,6 @@ if [[ "$stage" != "diag_candidates" ]]; then
 fi
 available_kib="$(awk '$1 == "MemAvailable:" {print $2; exit}' /proc/meminfo)"
 memory_max="$((available_kib * 1024 * 80 / 100))"
-stage="$1"
 stem="$OUTPUT_ROOT/logs/$stage"
 record="$stem.execution.json"
 console="$stem.console.log"

@@ -14,8 +14,8 @@ if [[ "${BOOST_BC_GC_INHIBITED:-0}" != "1" ]]; then
   exec systemd-inhibit --what=sleep:idle --why=boost-bc-gc-v1 "$0" "$@"
 fi
 
-if [[ "$#" -ne 1 || ( "$1" != "split" && "$1" != "tests" ) ]]; then
-  echo "usage: run_boost_bc_gc_v1.sh {tests|split}" >&2
+if [[ "$#" -ne 1 || ( "$1" != "split" && "$1" != "tests" && "$1" != "ik" ) ]]; then
+  echo "usage: run_boost_bc_gc_v1.sh {tests|split|ik}" >&2
   exit 2
 fi
 

@@ -43,7 +43,7 @@
   <worldbody>
     <body name="parcel_orange" pos="0.6675 -0.437 0.7425">
       <freejoint name="parcel_orange_free" />
-      <inertial pos="-0.0015748425 0.000495558 0.0298817505" mass="0.5" fullinertia="0.000920275122 0.00116993464 0.0019599384 8.11979141e-06 3.58367244e-06 -2.0510741e-05" />
+      <inertial pos="-0.0015748425 0.000495558 0.0298817505" mass="0.1" fullinertia="0.0001840550244 0.000233986928 0.00039198768 1.623958282e-06 7.16734488e-07 -4.1021482e-06" />
       <geom name="parcel_orange_visual" class="parcel_visual" mesh="parcel_orange_visual" material="parcel_orange_mat" />
       <geom name="parcel_orange_col00" class="parcel_collision" mesh="parcel_orange_col00" />
       <geom name="parcel_orange_col01" class="parcel_collision" mesh="parcel_orange_col01" />

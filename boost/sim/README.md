@@ -73,10 +73,12 @@ bash scripts/run_gc_walk_eval.sh sim 0 --camera-preview
 Camera preview requires the default viewer; it cannot be combined with
 `BOOST_GC_WALK_HEADLESS=1` or the full `--viewer-keyboard` UI.
 
-Use W/S, A/D, and Q/R in the viewer to move; Space stops and returns DreamWaQ
-to stand. The startup line prints the selected trajectory's data pelvis x, y,
-and yaw for reference. F5 restores the parcel pose. In a second terminal start
-the inference client:
+The walk simulator starts in HOLD with both arms at all-zero joint angles.
+Inference can start from that pose. Use `release` in the client to return to
+NORMAL and enable keyboard teleop; then W/S, A/D, and Q/R move the base, Space
+stops, and F5 restores the parcel pose. The startup line prints the selected
+trajectory's data pelvis x, y, and yaw for reference. In a second terminal
+start the inference client:
 
 ~~~bash
 bash scripts/run_gc_walk_eval.sh client
@@ -85,10 +87,11 @@ bash scripts/run_gc_walk_eval.sh client
 Enter `check` to inspect pelvis alignment, Dex1-to-parcel distances, and
 robot-object contacts. Enter `run` to execute one lockstep GC episode; use
 `run --yes` to accept a starting pose that has penetrating robot-object
-contacts, or `run --max-cycles 50` to limit its duration. By default the
-client loads GC v2 `ema_100000.pt`, with `mean_shift`, epsilon 0, continuous
-clipped Dex1 motor commands, and 5-cycle decisions. Choose another compatible
-GC checkpoint when starting the client:
+contacts. Inference has no cycle or success cutoff; type `stop` and press Enter
+to end the current run. You can enter `run` again from HOLD to continue from
+the held robot pose. By default the client loads GC v2 `ema_100000.pt`, with
+`mean_shift`, epsilon 0, continuous clipped Dex1 motor commands, and 5-cycle
+decisions. Choose another compatible GC checkpoint when starting the client:
 
 ~~~bash
 bash scripts/run_gc_walk_eval.sh client --checkpoint /home/yjw/data/boost/derived/prep_v1/policy_v2/gc/ema_50000.pt

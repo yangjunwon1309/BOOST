@@ -328,7 +328,7 @@ class Client:
         action[:7] = np.clip(action[:7], self.kinematics.arm_lower, self.kinematics.arm_upper)
         return action.astype(np.float32)
 
-    def _run_episode(self, yes: bool, max_cycles: int):
+    def _run_episode(self, yes: bool):
         before, arrays = self._snapshot()
         if not before.get("ok"):
             print(before.get("reason", "snapshot failed")); return
@@ -400,8 +400,9 @@ class Client:
         failure = None
         stopped_by_user = False
 
+        cycle = 0
         try:
-            for cycle in range(max_cycles):
+            while True:
                 if self.monitor.stop_episode.is_set():
                     episode_status = "discarded"
                     failure = self.monitor.stop_reason
@@ -526,7 +527,8 @@ class Client:
                     event_times["transport"] = float(reply["sim_time"] - start_time)
                 if inside and not closed:
                     success_open_cycles += 1
-                    if success_open_cycles >= round(SUCCESS_OPEN_SECONDS / 0.04):
+                    if (event_times["success"] is None
+                            and success_open_cycles >= round(SUCCESS_OPEN_SECONDS / 0.04)):
                         event_times["success"] = float(reply["sim_time"] - start_time)
                 else:
                     success_open_cycles = 0
@@ -553,8 +555,7 @@ class Client:
                     other_force, float(stats.get("pelvis_z_min_m", self.data.qpos[2])),
                     float(stats.get("pelvis_z_max_m", self.data.qpos[2])),
                 ])
-                if event_times["success"] is not None:
-                    break
+                cycle += 1
         except KeyboardInterrupt:
             stopped_by_user = True
             episode_status = "operator_stopped"
@@ -578,8 +579,6 @@ class Client:
                 failure = "fell_below_floor"
             elif success_open_cycles:
                 failure = "release_not_stable_for_1s"
-            else:
-                failure = "timeout"
         root_quat = self.data.qpos[3:7]
         final_rotation = Rotation.from_quat([root_quat[1], root_quat[2], root_quat[3], root_quat[0]])
         initial_rotation = Rotation.from_matrix(start_rotation)
@@ -905,7 +904,8 @@ def main() -> int:
         args.endpoint, DEFAULT_OUTPUT_ROOT, policy=args.policy, checkpoint_path=checkpoint,
     )
     try:
-        print("Commands: check | run [--yes] [--max-cycles N] | release | quit", flush=True)
+        print("Commands: check | run [--yes] | release | quit", flush=True)
+        print("During inference type 'stop' and press Enter to end; run can restart from HOLD.", flush=True)
         while True:
             try:
                 line = input("gc-walk> ")
@@ -926,16 +926,13 @@ def main() -> int:
             elif args[0] == "run":
                 sub = argparse.ArgumentParser(prog="run", add_help=False)
                 sub.add_argument("--yes", action="store_true")
-                sub.add_argument("--max-cycles", type=int, default=750)
                 options = sub.parse_args(args[1:])
-                if options.max_cycles <= 0:
-                    raise ValueError("--max-cycles must be positive")
-                client._run_episode(options.yes, options.max_cycles)
+                client._run_episode(options.yes)
                 if client.monitor.stop_episode.is_set():
                     print(f"monitor requested stop: {client.monitor.stop_reason}")
                     break
             else:
-                print("Commands: check | run [--yes] [--max-cycles N] | release | quit")
+                print("Commands: check | run [--yes] | release | quit")
     finally:
         client.close()
     return 0

@@ -156,6 +156,8 @@ def run(args, repo_root: Path) -> int:
     with body_config_path.open("r", encoding="utf-8") as stream:
         body_config = yaml.safe_load(stream)
     default_q = np.asarray(body_config["default_angles"], dtype=np.float64).reshape(29)
+    # Start both arms at the requested all-zero joint pose and hold it until inference starts.
+    default_q[15:29] = 0.0
     startup_kp = np.asarray(body_config["kps"], dtype=np.float64).reshape(29)
     startup_kd = np.asarray(body_config["kds"], dtype=np.float64).reshape(29)
     dt = float(args.sim_dt if args.sim_dt is not None else sim_config.get("sim_dt", PHYSICS_DT))
@@ -223,6 +225,7 @@ def run(args, repo_root: Path) -> int:
     (DreamWaQPolicy, DreamWaQConfig, make_arm_source, joint_lower, joint_upper) = _load_dreamwaq_components()
     config_path = body_config_path
     dreamwaq_config = DreamWaQConfig(config_path)
+    dreamwaq_config.default_angles = default_q.astype(np.float32).copy()
     policy = DreamWaQPolicy(export_path, device=args.dreamwaq_device)
     if policy.contract.action_dim != 12:
         policy.close()
@@ -245,7 +248,7 @@ def run(args, repo_root: Path) -> int:
     endpoint = args.gc_endpoint or DEFAULT_ENDPOINT
     socket.bind(endpoint)
 
-    mode = "NORMAL"
+    mode = "HOLD"
     nonnormal_warning = False
     reset_objects = False
     arm_target14 = data.qpos[body_qpos][15:29].copy()
@@ -272,6 +275,7 @@ def run(args, repo_root: Path) -> int:
         f"data_pelvis_xy_yaw=({reference[0,3]:.4f},{reference[1,3]:.4f},{reference_yaw:.4f}) "
         f"model_signature={model_signature(model)} endpoint={endpoint}", flush=True,
     )
+    print("[GC walk sim] starting in HOLD with all 14 arm joints at 0 rad; run from the client to infer, or release to enable keyboard teleop.", flush=True)
     print(f"[GC walk sim] soft_contact={contact_record['profile']} changed_geoms={len(contact_record['changed_geoms'])}", flush=True)
 
     viewer = None
@@ -392,17 +396,19 @@ def run(args, repo_root: Path) -> int:
         if op == "snapshot":
             return snapshot()
         if op == "begin":
+            resume_from_hold = mode == "HOLD"
+            if mode not in ("NORMAL", "HOLD"):
+                return encode_message({"ok": False, "reason": f"mode is {mode}"})
             cmd, _, locomotion_mode = keyboard.command()
             speed = float(np.linalg.norm(data.qvel[3:5]))
-            if mode != "NORMAL":
-                return encode_message({"ok": False, "reason": f"mode is {mode}"})
-            if locomotion_mode != 0 or np.linalg.norm(cmd) > 1e-8:
+            if not resume_from_hold and (locomotion_mode != 0 or np.linalg.norm(cmd) > 1e-8):
                 return encode_message({"ok": False, "reason": "keyboard locomotion is active; press Space"})
             if speed > 0.05:
                 return encode_message({"ok": False, "reason": f"pelvis horizontal speed {speed:.4f} m/s exceeds 0.05"})
             arm_target14 = data.qpos[body_qpos][15:29].astype(np.float64, copy=True)
             arm_lpf14 = arm_target14.copy()
-            right_grip_q = stroke.open_rad
+            if not resume_from_hold:
+                right_grip_q = stroke.open_rad
             mode = "EPISODE"
             return snapshot()
         if op == "step":

@@ -365,10 +365,9 @@ class Client:
         q_open = float(self.hand_config["mapping"]["q_open"])
         initial_grip = q_open
         last_closed = _command_is_closed(initial_grip, self.hand_config)
-        last_command_arm = _q29_from_sim(self.model, self.data)[self.kinematics.arm_positions].copy()
         prior_hand_pose = None
         grip_cmd_now = initial_grip
-        command_chunk = None
+        arm_command_target = None
         close_record = None
         slip_reference = None
         slip_max_m = 0.0
@@ -443,10 +442,7 @@ class Client:
                         solution = prediction["solution"]
                         target = prediction["target_transform"]
                         current = prediction["current_transform"]
-                        current_arm = last_command_arm.copy()
-                        command_chunk = current_arm[None, :] + prediction["fractions"][:, None] * (
-                            solution.q_arm7[None, :] - current_arm[None, :]
-                        )
+                        arm_command_target = solution.q_arm7.copy()
                         raw_grip_output = float(prediction["z"][6])
                         grip_cmd_now = clip_grip_command(raw_grip_output, q_closed, q_open)
                         z6_values.append(raw_grip_output)
@@ -468,7 +464,7 @@ class Client:
                         action = self._bc_prediction(state_normalized)
                         raw_grip_output = float(action[7])
                         grip_cmd_now = clip_grip_command(raw_grip_output, q_closed, q_open)
-                        command_chunk = action[None, :7]
+                        arm_command_target = action[:7].copy()
                         z6_values.append(raw_grip_output)
                         decisions.append({
                             "time_s": elapsed, "action": action.astype(float).tolist(),
@@ -480,12 +476,9 @@ class Client:
                             f"grip={grip_cmd_now:.3f} rad",
                             flush=True,
                         )
-                if command_chunk is None:
+                if arm_command_target is None:
                     raise RuntimeError(f"{self.policy_name.upper()} did not produce the initial arm command")
-                arm_command = np.asarray(
-                    command_chunk[cycle % self.decision_interval_cycles], dtype=np.float64,
-                )
-                last_command_arm = arm_command.copy()
+                arm_command = np.asarray(arm_command_target, dtype=np.float64)
                 closed = _command_is_closed(grip_cmd_now, self.hand_config)
                 if closed != last_closed:
                     toggles += 1

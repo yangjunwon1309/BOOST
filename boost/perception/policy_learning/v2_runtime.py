@@ -187,15 +187,14 @@ def bc_act(obs: Mapping[str, object], calib_mode: str = "mean_shift") -> np.ndar
 
 def gc_act(obs: Mapping[str, object], state: Mapping[str, object],
            calib_mode: str = "mean_shift") -> dict:
-    """Return a v1-compatible five-row GC command proposal without sending I/O."""
+    """Return one direct GC joint target without sending I/O."""
     norm = _load_norm()
     state_normalized = _state_from_pooled(obs, norm, calib_mode)
     q_now29 = np.asarray(state["q_now29"], dtype=np.float64)
-    current_command = np.asarray(state["current_command"], dtype=np.float64)
     zhat_raw = np.asarray(state["zhat_raw"], dtype=np.float32)
     mprev = int(bool(state["mprev"]))
-    if q_now29.shape != (29,) or current_command.shape != (8,) or zhat_raw.shape != (7,):
-        raise ValueError("GC state requires q_now29(29), current_command(8), zhat_raw(7), and mprev")
+    if q_now29.shape != (29,) or zhat_raw.shape != (7,):
+        raise ValueError("GC state requires q_now29(29), zhat_raw(7), and mprev")
     zhat_normalized = ((zhat_raw - norm["z_mean"]) / norm["z_std"] if mprev
                        else np.zeros(7, dtype=np.float32))
     condition = np.concatenate((state_normalized, mprev * zhat_normalized,
@@ -210,10 +209,8 @@ def gc_act(obs: Mapping[str, object], state: Mapping[str, object],
     delta[:3, 3] = z[:3]
     target_transform = current_transform @ delta
     solution = kinematics.ik_right_arm(q_now29, target_transform)
-    fractions = np.arange(1, 6, dtype=np.float64) / 5.0
-    arm_commands = current_command[None, :7] + fractions[:, None] * (solution.q_arm7[None, :] - current_command[None, :7])
-    commands = np.column_stack((arm_commands, np.full(5, float(z[6])))).astype(np.float32)
-    return {"commands": commands, "ik_failed": bool(solution.failed),
+    command = np.r_[solution.q_arm7, float(z[6])].astype(np.float32)
+    return {"commands": command[None, :], "ik_failed": bool(solution.failed),
             "ik_iterations": int(solution.iterations), "target_transform": target_transform}
 
 

@@ -93,6 +93,7 @@ CONTROL_DT = 1.0 / CONTROL_HZ
 PHYSICS_DT = 0.002
 PHYSICS_STEPS_PER_CYCLE = round(CONTROL_DT / PHYSICS_DT)
 MAX_CYCLES = 750
+# GC is trained to predict the row+5 target, so decisions remain 5 control cycles apart.
 GC_INTERVAL_CYCLES = 5
 LIFT_THRESHOLD_M = 0.03
 SUCCESS_OPEN_SECONDS = 1.0
@@ -306,11 +307,9 @@ def _gc_prediction(state_normalized: np.ndarray, zhat_raw: np.ndarray, mprev: in
     delta[:3, 3] = z[:3]
     target_transform = current_transform @ delta
     solution = kinematics.ik_right_arm(q_now29, target_transform)
-    fractions = np.arange(1, GC_INTERVAL_CYCLES + 1, dtype=np.float64) / GC_INTERVAL_CYCLES
     return {
         "z": z.astype(np.float32), "target_transform": target_transform,
         "current_transform": current_transform, "solution": solution,
-        "fractions": fractions,
     }
 
 
@@ -699,7 +698,7 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
     is_video = (index in VIDEO_EPISODE_INDICES if capture_video is None
                 else bool(capture_video))
     video_frames: list[np.ndarray] = []
-    command_chunk = None
+    command = None
     event_times = {"grasp": None, "transport": None, "success": None}
     contact_count_max = 0
     maximum_normal_force_n = 0.0
@@ -752,12 +751,7 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
             ) * 1000.0))
             decisions += 1
             ik_failures += int(bool(solution.failed))
-            fractions = prediction["fractions"]
-            current_arm_q = q_now29[kinematics.arm_positions]
-            arm_commands = current_arm_q[None, :] + fractions[:, None] * (
-                solution.q_arm7[None, :] - current_arm_q[None, :]
-            )
-            command_chunk = np.column_stack((arm_commands, np.full(GC_INTERVAL_CYCLES, float(prediction["z"][6]))))
+            command = np.r_[solution.q_arm7, float(prediction["z"][6])]
             zhat_raw = prediction["z"].astype(np.float32, copy=True)
             mprev = 1
             if log_decisions:
@@ -769,9 +763,9 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
                     flush=True,
                 )
 
-        if command_chunk is None:
-            raise RuntimeError("GC did not produce an initial five-cycle command chunk")
-        command = np.asarray(command_chunk[cycle % GC_INTERVAL_CYCLES], dtype=np.float64)
+        if command is None:
+            raise RuntimeError("GC did not produce an initial command")
+        command = np.asarray(command, dtype=np.float64)
         grip_endpoint = _command_endpoint(float(command[7]), control["hand_config"])
         grip_closed = grip_endpoint == "closed"
         if (grip_endpoint is not None and last_grip_endpoint is not None

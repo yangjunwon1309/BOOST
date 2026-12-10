@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+from collections import Counter
 import json
 import os
 import re
@@ -112,8 +113,7 @@ class GpuHealthMonitor:
         self.stop_episode = threading.Event()
         self._stop_monitor = threading.Event()
         self._thread: threading.Thread | None = None
-        self._baseline_kernel_lines = set(baseline_kernel_lines)
-        self._seen_kernel_lines = set(baseline_kernel_lines)
+        self._seen_kernel_line_counts = Counter(baseline_kernel_lines)
         self._hot_samples = 0
         self._reason: str | None = None
         self._lock = threading.Lock()
@@ -140,6 +140,10 @@ class GpuHealthMonitor:
                 self._reason = reason
         self.stop_episode.set()
 
+    def request_stop(self, reason: str) -> None:
+        """Request a normal stop while discarding the currently running episode."""
+        self._set_stop(reason)
+
     def _append(self, row: dict[str, Any]) -> None:
         with self.csv_path.open("a", newline="", encoding="utf-8") as stream:
             writer = csv.DictWriter(stream, fieldnames=HEALTH_FIELDS)
@@ -149,12 +153,13 @@ class GpuHealthMonitor:
 
     def _kernel_errors(self) -> tuple[str, list[str]]:
         source, lines = read_kernel_lines(self.started_wall)
+        counts = Counter(lines)
         fresh = []
-        for line in lines:
-            if line not in self._seen_kernel_lines:
-                self._seen_kernel_lines.add(line)
-                if KERNEL_ERROR.search(line):
-                    fresh.append(line)
+        for line, count in counts.items():
+            new_count = count - self._seen_kernel_line_counts[line]
+            if new_count > 0 and KERNEL_ERROR.search(line):
+                fresh.extend([line] * new_count)
+        self._seen_kernel_line_counts = counts
         return source, fresh
 
     def poll_once(self) -> dict[str, Any]:

@@ -1,10 +1,10 @@
-# BOOST sim 평가 v4 — GC walk 보고
+# BOOST sim 평가 v4 — BC/GC walk 보고
 
 입력 root: `/home/yjw/data/boost/derived/prep_v1/gc_walk/smoke`
 
-| # | trial | split | status | grasp s | transport s | success s | failure | close s | base surface mm | finger center mm | contacts max | force max N | slip mm | min surface mm | IK fail rate | target move p50 mm | grip toggles | z6 p50/min | closed fraction | pelvis dz mm | tilt deg | flap ΔL/R deg | nonfinger force N | wall s |
-|---:|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---|---:|---:|
-| 0 | path_wrist_experiment_007 | train | complete | — | — | — | no_grasp | — | — | — | 0 | 0.0 | 0.0 | 445.022274549037 | 0.0 | 4.229610149040485 | 0 | 4.222479820251465 / 3.9396023750305176 | 0.0 | 0.018453767434589707 | 0.023073040795835078 | 1.005e-19,7.222e-17 | 0.0 | 1.4349393929987855 |
+| # | policy | checkpoint | trial | split | status | grasp s | transport s | success s | failure | close s | base surface mm | finger center mm | contacts max | force max N | slip mm | min surface mm | IK fail rate | target move p50 mm | grip toggles | grip output p50/min | closed fraction | pelvis dz mm | tilt deg | flap ΔL/R deg | nonfinger force N | wall s |
+|---:|---|---|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---|---:|---:|
+| 0 | GC v2 | /home/yjw/data/boost/derived/prep_v1/policy_v2/gc/ema_100000.pt | path_wrist_experiment_007 | train | complete | — | — | — | no_grasp | — | — | — | 0 | 0.0 | 0.0 | 445.022274549037 | 0.0 | 4.229610149040485 | 0 | 4.222479820251465 / 3.9396023750305176 | 0.0 | 0.018453767434589707 | 0.023073040795835078 | 1.005e-19,7.222e-17 | 0.0 | 1.4349393929987855 |
 
 ## 시작 pose 및 task-object 접촉
 
@@ -31,7 +31,7 @@
 | episode_min_hand_parcel_surface_distance_mm | 445.022274549037 | 445.022274549037 | 1 |
 | gc_ik_failure_rate | 0.0 | 0.0 | 1 |
 | gc_target_movement_mm_p50 | 4.229610149040485 | 4.229610149040485 | 1 |
-| gc_z6_p50 | 4.222479820251465 | 4.222479820251465 | 1 |
+| policy_grip_output_p50 | 4.222479820251465 | 4.222479820251465 | 1 |
 | gc_ik_position_error_mm_p50 | 0.4871214452902094 | 0.4871214452902094 | 1 |
 | gc_ik_position_error_mm_p90 | 0.8530406758325768 | 0.8530406758325768 | 1 |
 | pelvis_z_change_max_mm | 0.018453767434589707 | 0.018453767434589707 | 1 |
@@ -58,7 +58,8 @@
 | 자동 중단 | no | `[]` | no stop |
 | MemoryMax | — | 11523310796 bytes | client 55% MemAvailable |
 | 모델 signature | — | `09237f5632e6092b4106b5d8c779e9b08af33fffd12de0317dd06189d017513c` | client/server equal |
-| GC checkpoint | — | `/home/yjw/data/boost/derived/prep_v1/policy_v2/gc/ema_100000.pt` | selected client checkpoint |
+| selected policy/checkpoint | — | `gc / /home/yjw/data/boost/derived/prep_v1/policy_v2/gc/ema_100000.pt` | — |
+| C2 GC reference checkpoint | — | `/home/yjw/data/boost/derived/prep_v1/policy_v2/gc/ema_100000.pt` | C2 goal check |
 | C6 50-cycle smoke | pass | cycles=50; finite=True; monitor stop=False; files={"cycles": true, "decisions": true, "episode": true, "health": true, "run": true} | finite; run/episode/decisions/cycles/health; no stop |
 
 ## 접촉 설정

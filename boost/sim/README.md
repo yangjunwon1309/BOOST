@@ -54,7 +54,7 @@ stop the current episode. Results are written to a timestamped subdirectory of
 evaluation outputs are not changed. The sim uses the soft contact profile,
 `mean_shift`, epsilon 0, and the selected GC checkpoint.
 
-## GC v2 walkable sim (v4)
+## BC/GC v2 walkable sim (v4)
 
 Start a walkable soft-contact simulator for one of the 16 `pairs.json`
 first-open trajectories:
@@ -84,9 +84,18 @@ GC checkpoint when starting the client:
 bash scripts/run_gc_walk_eval.sh client --checkpoint /home/yjw/data/boost/derived/prep_v1/policy_v2/gc/ema_50000.pt
 ~~~
 
-The selected checkpoint path and step are recorded in each run and episode.
-Enter `release` after a run to move the arm back to the default pose over 3
-seconds, then `quit` to close the client. Repeat runs with
+To run BC instead, use the BC checkpoint path. With no `--checkpoint`, BC
+defaults to EMA 25k; GC defaults to EMA 100k:
+
+~~~bash
+bash scripts/run_gc_walk_eval.sh client --policy bc --checkpoint /home/yjw/data/boost/derived/prep_v1/policy_v2/bc/ema_25000.pt
+~~~
+
+BC predicts the seven arm joint targets and continuous Dex1 command every
+control cycle. GC predicts an EE delta every five cycles, solves IK, and
+interpolates the arm target over those cycles. The selected checkpoint path
+and step are recorded in each run and episode. Enter `release` after a run to
+move the arm back to the default pose over 3 seconds, then `quit` to close the client. Repeat runs with
 F5 in the simulator followed by a new `run`. Change the selected trajectory by
 restarting the simulator with another index from 0 through 15.
 

@@ -100,7 +100,7 @@ mujoco-no-xr = { cmd = "bash scripts/run_galaxy_dreamwaq_mujoco.sh --no-xr", des
 mujoco-headless = { cmd = "bash scripts/run_galaxy_dreamwaq_mujoco.sh --no-xr --headless", description = "Run the DreamWaQ/PATH MuJoCo stack without XR or a viewer" }
 gc-mujoco-interactive = { cmd = "python -m boost.sim.mujoco.gc_mujoco_interactive", description = "Run GC v2 inference in the MuJoCo viewer for selected first-open trajectories" }
 gc-walk-sim = { cmd = "bash scripts/run_gc_walk_eval.sh sim 0", description = "Run the keyboard-walk DreamWaQ simulator endpoint for GC inference" }
-gc-walk-client = { cmd = "bash scripts/run_gc_walk_eval.sh client", description = "Run the external GC v2 lockstep inference client" }
+gc-walk-client = { cmd = "bash scripts/run_gc_walk_eval.sh client", description = "Run the external BC/GC v2 lockstep inference client" }
 gc-walk-report = { cmd = "bash scripts/run_gc_walk_eval.sh report", description = "Aggregate GC walk episode results without GPU inference" }
 
 [environments.sim]

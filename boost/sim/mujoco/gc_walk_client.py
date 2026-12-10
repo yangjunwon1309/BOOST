@@ -1,4 +1,4 @@
-"""External, lockstep GC v2 inference client for the v4 walkable simulator."""
+"""External, lockstep BC/GC v2 inference client for the v4 walkable simulator."""
 
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ import torch
 import zmq
 from scipy.spatial.transform import Rotation
 
+from boost.perception.policy_learning.flow_model import ConditionalFlowVectorField, flow_sample
+from boost.perception.policy_learning.v2_common import V2_ROOT
 from boost.perception.image_graph_theia_t.embedding import load_theia_model
 from boost.perception.policy_learning.ik import G1Dex1Model
 from boost.perception.policy_learning.v2_dataset import NORM_PATH
@@ -70,6 +72,7 @@ from boost.sim.mujoco.sim_eval_v2_s1 import _box_classification as _box_classifi
 
 DEFAULT_OUTPUT_ROOT = PREP_ROOT / "gc_walk"
 DEFAULT_ENDPOINT = "tcp://127.0.0.1:5591"
+DEFAULT_BC_CHECKPOINT = V2_ROOT / "bc" / "ema_25000.pt"
 SUCCESS_OPEN_SECONDS = 1.0
 LIFT_THRESHOLD_M = 0.03
 
@@ -116,15 +119,32 @@ def _contact_names(payload: dict, arrays: dict) -> list[dict[str, Any]]:
     return rows
 
 
+def _load_bc_checkpoint(path: Path, device: torch.device) -> ConditionalFlowVectorField:
+    if not path.is_file():
+        raise FileNotFoundError(f"BC checkpoint does not exist: {path}")
+    model = ConditionalFlowVectorField(156, 8).to(device)
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(state, dict):
+        raise RuntimeError(f"BC checkpoint must contain a state dict: {path}")
+    model.load_state_dict(state, strict=True)
+    model.eval()
+    return model
+
+
 class Client:
-    def __init__(self, endpoint: str, output_root: Path, checkpoint_path: Path = GC_CHECKPOINT):
+    def __init__(self, endpoint: str, output_root: Path, *, policy: str,
+                 checkpoint_path: Path):
         torch.set_num_threads(1)
         torch.set_num_interop_threads(1)
         if not torch.cuda.is_available():
-            raise RuntimeError("GC walk inference requires CUDA")
+            raise RuntimeError("walk policy inference requires CUDA")
+        if policy not in ("bc", "gc"):
+            raise ValueError("policy must be bc or gc")
+        self.policy_name = policy
+        self.decision_interval_cycles = GC_INTERVAL_CYCLES if policy == "gc" else 1
         checkpoint_path = checkpoint_path.expanduser().resolve()
         if not checkpoint_path.is_file():
-            raise FileNotFoundError(f"GC checkpoint does not exist: {checkpoint_path}")
+            raise FileNotFoundError(f"{policy.upper()} checkpoint does not exist: {checkpoint_path}")
         self.checkpoint_path = checkpoint_path
         self.device = torch.device("cuda", torch.cuda.current_device())
         torch.cuda.set_per_process_memory_fraction(0.5, device=self.device)
@@ -140,7 +160,7 @@ class Client:
             has_episode = any(self.run_dir.glob("episode_*_r*.json"))
             reuse_preflight_dir = bool(override and (self.run_dir / "run.json").is_file() and not has_episode)
             if not reuse_preflight_dir:
-                raise FileExistsError(f"refusing to reuse GC walk output directory: {self.run_dir}")
+                raise FileExistsError(f"refusing to reuse policy walk output directory: {self.run_dir}")
         else:
             self.run_dir.mkdir(parents=True, exist_ok=False)
         self.monitor = GpuHealthMonitor(
@@ -167,7 +187,6 @@ class Client:
         self.hand_config = load_yaml(HAND_CONFIG_PATH)
         self.sim_config = load_yaml(SIM_CONFIG_PATH)
         self.theia_model = load_theia_model()
-        self.gc_model = _load_gc_checkpoint(self.checkpoint_path, self.device)
         hello, _ = self.request("hello")
         self.episode_index = int(hello.get("episode", -1))
         if self.episode_index not in range(16):
@@ -179,15 +198,28 @@ class Client:
                 f"server={hello.get('model_signature')} client={self.signature}"
             )
         self.grip_mapping_check = run_c4_check()
+        if policy == "gc":
+            gc_reference_model = _load_gc_checkpoint(self.checkpoint_path, self.device)
+            self.policy_model = gc_reference_model
+            c2_checkpoint = self.checkpoint_path
+        else:
+            gc_reference_model = _load_gc_checkpoint(GC_CHECKPOINT, self.device)
+            c2_checkpoint = GC_CHECKPOINT
         self.input_equality = _input_equality_check(
-            self.theia_model, self.gc_model, self.device, self.norm, self.kinematics,
+            self.theia_model, gc_reference_model, self.device, self.norm, self.kinematics,
         )
         if self.input_equality.get("pass") is not True:
             raise RuntimeError(f"C2 input equality check failed: {self.input_equality}")
+        if policy == "bc":
+            del gc_reference_model
+            torch.cuda.empty_cache()
+            self.policy_model = _load_bc_checkpoint(self.checkpoint_path, self.device)
         self.run_record = {
-            "stage": "gc_walk_v4", "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "stage": "policy_walk_v4", "policy": policy,
+            "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "checkpoint": str(self.checkpoint_path),
             "checkpoint_step": _checkpoint_step(self.checkpoint_path, None),
+            "input_equality_gc_reference_checkpoint": str(c2_checkpoint),
             "calib_mode": "mean_shift", "epsilon": 0, "contact_profile": "soft",
             "endpoint": endpoint, "model_signature": self.signature,
             "gpu_preflight": {key: value for key, value in self.gpu.items()
@@ -201,12 +233,14 @@ class Client:
         if reuse_preflight_dir:
             saved = json.loads(run_path.read_text(encoding="utf-8"))
             if (saved.get("model_signature") != self.signature
+                    or saved.get("policy") != self.policy_name
                     or saved.get("checkpoint") != str(self.checkpoint_path)
                     or saved.get("input_equality", {}).get("pass") is not True):
                 raise RuntimeError(f"existing preflight record does not match checkpoint/model: {run_path}")
         else:
             write_json_atomic(run_path, self.run_record)
-        print(f"[GC walk client] run_dir={self.run_dir} checkpoint={self.checkpoint_path} C2=pass", flush=True)
+        print(f"[{policy.upper()} walk client] run_dir={self.run_dir} "
+              f"checkpoint={self.checkpoint_path} C2=pass", flush=True)
         self.last_snapshot: tuple[dict, dict] | None = None
         self.active = False
         self.closed = False
@@ -276,6 +310,23 @@ class Client:
         Rh = self.data.xmat[hand_id].reshape(3, 3)
         p = Rp.T @ (self.data.xpos[hand_id] - self.data.xpos[pelvis_id])
         return p.copy(), (Rp.T @ Rh).copy()
+
+    def _bc_prediction(self, state_normalized: np.ndarray) -> np.ndarray:
+        condition = torch.as_tensor(
+            np.asarray(state_normalized, dtype=np.float32)[None, :],
+            dtype=torch.float32, device=self.device,
+        )
+        with torch.inference_mode():
+            normalized_action = flow_sample(self.policy_model, condition, steps=10)[0].cpu().numpy()
+        action_mean = np.asarray(self.norm["action_mean"], dtype=np.float32)
+        action_std = np.asarray(self.norm["action_std"], dtype=np.float32)
+        if action_mean.shape != (8,) or action_std.shape != (8,) or np.any(action_std <= 0.0):
+            raise RuntimeError("BC action normalization must contain 8 finite dimensions")
+        action = normalized_action * action_std + action_mean
+        if action.shape != (8,) or not np.all(np.isfinite(action)):
+            raise RuntimeError(f"BC predicted an invalid action: shape={action.shape}")
+        action[:7] = np.clip(action[:7], self.kinematics.arm_lower, self.kinematics.arm_upper)
+        return action.astype(np.float32)
 
     def _run_episode(self, yes: bool, max_cycles: int):
         before, arrays = self._snapshot()
@@ -363,7 +414,7 @@ class Client:
                         episode_status = "operator_stopped"
                         break
                 elapsed = float(self.data.time - start_time)
-                if cycle % GC_INTERVAL_CYCLES == 0:
+                if cycle % self.decision_interval_cycles == 0:
                     head = _render_rgb(self.renderer, self.data, CAMERA_NAMES[0])
                     wrist = _render_rgb(self.renderer, self.data, CAMERA_NAMES[1])
                     pooled = _encode_theia_pair(self.theia_model, head, wrist)
@@ -371,50 +422,69 @@ class Client:
                         self.model, self.data, self.control["hand_config"], self.control["sim_config"],
                     )
                     state_normalized = _state_from_pooled({**pooled, "proprio": proprio}, self.norm, "mean_shift")
-                    q_now29 = _q29_from_sim(self.model, self.data)
-                    if prior_hand_pose is None:
-                        zhat = np.zeros(7, dtype=np.float32)
-                        mprev = 0
+                    if self.policy_name == "gc":
+                        q_now29 = _q29_from_sim(self.model, self.data)
+                        if prior_hand_pose is None:
+                            zhat = np.zeros(7, dtype=np.float32)
+                            mprev = 0
+                        else:
+                            p_prev, R_prev = prior_hand_pose
+                            p_now, R_now = self._hand_pose_pelvis()
+                            zhat = np.r_[
+                                R_prev.T @ (p_now - p_prev),
+                                Rotation.from_matrix(R_prev.T @ R_now).as_rotvec(),
+                                grip_cmd_now,
+                            ].astype(np.float32)
+                            mprev = 1
+                        prediction = _gc_prediction(
+                            state_normalized, zhat, mprev, self.policy_model, self.device,
+                            self.norm, self.kinematics, q_now29,
+                        )
+                        solution = prediction["solution"]
+                        target = prediction["target_transform"]
+                        current = prediction["current_transform"]
+                        current_arm = last_command_arm.copy()
+                        command_chunk = current_arm[None, :] + prediction["fractions"][:, None] * (
+                            solution.q_arm7[None, :] - current_arm[None, :]
+                        )
+                        raw_grip_output = float(prediction["z"][6])
+                        grip_cmd_now = clip_grip_command(raw_grip_output, q_closed, q_open)
+                        z6_values.append(raw_grip_output)
+                        ik_position_errors_mm.append(float(solution.position_error_m * 1000.0))
+                        target_moves_mm.append(float(np.linalg.norm(target[:3, 3] - current[:3, 3]) * 1000.0))
+                        ik_failures += int(bool(solution.failed))
+                        decisions.append({
+                            "time_s": elapsed, "z": prediction["z"].astype(float).tolist(),
+                            "grip_command_clipped": grip_cmd_now,
+                            "closed_decision": _command_is_closed(grip_cmd_now, self.hand_config),
+                            "ik_failed": bool(solution.failed), "ik_iterations": int(solution.iterations),
+                            "ik_position_error_mm": float(solution.position_error_m * 1000.0),
+                            "ik_rotation_error_deg": float(np.degrees(solution.rotation_error_rad)),
+                            "target_movement_mm": target_moves_mm[-1], "zhat": zhat.astype(float).tolist(),
+                            "mprev": mprev,
+                        })
+                        prior_hand_pose = self._hand_pose_pelvis()
                     else:
-                        p_prev, R_prev = prior_hand_pose
-                        p_now, R_now = self._hand_pose_pelvis()
-                        zhat = np.r_[
-                            R_prev.T @ (p_now - p_prev),
-                            Rotation.from_matrix(R_prev.T @ R_now).as_rotvec(),
-                            grip_cmd_now,
-                        ].astype(np.float32)
-                        mprev = 1
-                    prediction = _gc_prediction(
-                        state_normalized, zhat, mprev, self.gc_model, self.device,
-                        self.norm, self.kinematics, q_now29,
-                    )
-                    solution = prediction["solution"]
-                    target = prediction["target_transform"]
-                    current = prediction["current_transform"]
-                    current_arm = last_command_arm.copy()
-                    next_arm_chunk = current_arm[None, :] + prediction["fractions"][:, None] * (
-                        solution.q_arm7[None, :] - current_arm[None, :]
-                    )
-                    grip_cmd_now = clip_grip_command(prediction["z"][6], q_closed, q_open)
-                    command_chunk = next_arm_chunk
-                    z6_values.append(float(prediction["z"][6]))
-                    ik_position_errors_mm.append(float(solution.position_error_m * 1000.0))
-                    target_moves_mm.append(float(np.linalg.norm(target[:3, 3] - current[:3, 3]) * 1000.0))
-                    ik_failures += int(bool(solution.failed))
-                    decisions.append({
-                        "time_s": elapsed, "z": prediction["z"].astype(float).tolist(),
-                        "grip_command_clipped": grip_cmd_now,
-                        "closed_decision": _command_is_closed(grip_cmd_now, self.hand_config),
-                        "ik_failed": bool(solution.failed), "ik_iterations": int(solution.iterations),
-                        "ik_position_error_mm": float(solution.position_error_m * 1000.0),
-                        "ik_rotation_error_deg": float(np.degrees(solution.rotation_error_rad)),
-                        "target_movement_mm": target_moves_mm[-1], "zhat": zhat.astype(float).tolist(),
-                        "mprev": mprev,
-                    })
-                    prior_hand_pose = self._hand_pose_pelvis()
+                        action = self._bc_prediction(state_normalized)
+                        raw_grip_output = float(action[7])
+                        grip_cmd_now = clip_grip_command(raw_grip_output, q_closed, q_open)
+                        command_chunk = action[None, :7]
+                        z6_values.append(raw_grip_output)
+                        decisions.append({
+                            "time_s": elapsed, "action": action.astype(float).tolist(),
+                            "grip_command_clipped": grip_cmd_now,
+                            "closed_decision": _command_is_closed(grip_cmd_now, self.hand_config),
+                        })
+                        print(
+                            f"[BC] t={elapsed:.2f}s action={len(decisions)} "
+                            f"grip={grip_cmd_now:.3f} rad",
+                            flush=True,
+                        )
                 if command_chunk is None:
-                    raise RuntimeError("GC did not produce the initial arm command")
-                arm_command = np.asarray(command_chunk[cycle % GC_INTERVAL_CYCLES], dtype=np.float64)
+                    raise RuntimeError(f"{self.policy_name.upper()} did not produce the initial arm command")
+                arm_command = np.asarray(
+                    command_chunk[cycle % self.decision_interval_cycles], dtype=np.float64,
+                )
                 last_command_arm = arm_command.copy()
                 closed = _command_is_closed(grip_cmd_now, self.hand_config)
                 if closed != last_closed:
@@ -522,13 +592,13 @@ class Client:
         initial_rotation = Rotation.from_matrix(start_rotation)
         flap_delta = np.abs(np.degrees(self.data.qpos[flap_qpos] - flap_start))
         result = {
-            "stage": "GC_walk_v4", "status": episode_status,
+            "stage": "policy_walk_v4", "status": episode_status,
             "episode_index": state_index, "trial": state.trial, "split": state.split,
             "pair_id": state.pair_id,
-            "policy": {"name": "GC v2", "checkpoint": str(self.checkpoint_path),
+            "policy": {"name": self.policy_name.upper(), "checkpoint": str(self.checkpoint_path),
                        "checkpoint_step": _checkpoint_step(self.checkpoint_path, None),
                        "calib_mode": "mean_shift", "epsilon": 0,
-                       "decision_interval_cycles": GC_INTERVAL_CYCLES},
+                       "decision_interval_cycles": self.decision_interval_cycles},
             "contact_profile": "soft", "cycles": len(cycles["sim_time"]),
             "physics_steps": len(cycles["sim_time"]) * 20,
             "simulated_seconds": float(self.data.time - start_time),
@@ -540,9 +610,12 @@ class Client:
             "closed_max_normal_force_n": float(closed_force_max),
             "closed_1s_slip_mm": float(slip_max_m * 1000.0),
             "episode_min_hand_parcel_surface_distance_mm": float(min_surface * 1000.0),
-            "gc_ik_failure_count": ik_failures, "gc_decision_count": len(decisions),
-            "gc_ik_failure_rate": float(ik_failures / len(decisions)) if decisions else None,
-            "gc_target_movement_mm_p50": _percentiles(target_moves_mm, (50,))["p50"],
+            "gc_ik_failure_count": ik_failures if self.policy_name == "gc" else None,
+            "gc_decision_count": len(decisions),
+            "gc_ik_failure_rate": (float(ik_failures / len(decisions))
+                                    if decisions and self.policy_name == "gc" else None),
+            "gc_target_movement_mm_p50": (_percentiles(target_moves_mm, (50,))["p50"]
+                                           if self.policy_name == "gc" else None),
             "gripper_open_close_transition_count": toggles,
             "begin_pelvis_pose": {"xyz_m": start_pelvis.tolist(), "rpy_deg": np.degrees(start_rpy).tolist()},
             "data_reference_pelvis_xy_yaw": {
@@ -555,11 +628,18 @@ class Client:
             "box_flap_angle_change_max_deg": flap_delta.astype(float).tolist(),
             "non_finger_robot_object_force_max_n": nonfinger_force_max,
             "non_finger_robot_object_force_geom_pair": nonfinger_pair,
-            "gc_z6_p50": _percentiles(z6_values, (50,))["p50"],
-            "gc_z6_min": float(np.min(z6_values)) if z6_values else None,
+            "policy_grip_output_p50": _percentiles(z6_values, (50,))["p50"],
+            "policy_grip_output_min": float(np.min(z6_values)) if z6_values else None,
+            "gc_z6_p50": (_percentiles(z6_values, (50,))["p50"]
+                          if self.policy_name == "gc" else None),
+            "gc_z6_min": (float(np.min(z6_values))
+                          if z6_values and self.policy_name == "gc" else None),
+            "closed_decision_fraction": float(closed_cycles / max(1, len(cycles["sim_time"]))),
             "gc_closed_decision_fraction": float(closed_cycles / max(1, len(cycles["sim_time"]))),
-            "gc_ik_position_error_mm_p50": _percentiles(ik_position_errors_mm, (50,))["p50"],
-            "gc_ik_position_error_mm_p90": _percentiles(ik_position_errors_mm, (90,))["p90"],
+            "gc_ik_position_error_mm_p50": (_percentiles(ik_position_errors_mm, (50,))["p50"]
+                                             if self.policy_name == "gc" else None),
+            "gc_ik_position_error_mm_p90": (_percentiles(ik_position_errors_mm, (90,))["p90"]
+                                             if self.policy_name == "gc" else None),
             "wall_time_s": None,
             "discard_reason": failure if episode_status == "discarded" else None,
         }
@@ -653,24 +733,29 @@ def _report(root: Path, out: Path) -> None:
         if value.get("status") in ("complete", "operator_stopped", "discarded"):
             episodes.append(value)
     episodes.sort(key=lambda item: (int(item.get("episode_index", -1)), str(item.get("created_at", ""))))
-    lines = ["# BOOST sim 평가 v4 — GC walk 보고", "", f"입력 root: `{root}`", "",
-             "| # | trial | split | status | grasp s | transport s | success s | failure | close s | base surface mm | finger center mm | contacts max | force max N | slip mm | min surface mm | IK fail rate | target move p50 mm | grip toggles | z6 p50/min | closed fraction | pelvis dz mm | tilt deg | flap ΔL/R deg | nonfinger force N | wall s |",
-             "|---:|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---|---:|---:|"]
+    lines = ["# BOOST sim 평가 v4 — BC/GC walk 보고", "", f"입력 root: `{root}`", "",
+             "| # | policy | checkpoint | trial | split | status | grasp s | transport s | success s | failure | close s | base surface mm | finger center mm | contacts max | force max N | slip mm | min surface mm | IK fail rate | target move p50 mm | grip toggles | grip output p50/min | closed fraction | pelvis dz mm | tilt deg | flap ΔL/R deg | nonfinger force N | wall s |",
+             "|---:|---|---|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---|---:|---:|"]
     for item in episodes:
         close = item.get("first_close") or {}
         event = item.get("event_times_s", {})
+        policy = item.get("policy", {})
         flap = item.get("box_flap_angle_change_max_deg", [None, None])
         flap_text = ",".join("—" if value is None else f"{float(value):.4g}" for value in flap)
-        z6_text = f"{item.get('gc_z6_p50')} / {item.get('gc_z6_min')}"
+        grip_p50 = item.get("policy_grip_output_p50", item.get("gc_z6_p50"))
+        grip_min = item.get("policy_grip_output_min", item.get("gc_z6_min"))
+        grip_text = f"{grip_p50} / {grip_min}"
         values = [
-            item.get("episode_index"), item.get("trial"), item.get("split"), item.get("status"),
+            item.get("episode_index"), policy.get("name", "—"), policy.get("checkpoint", "—"),
+            item.get("trial"), item.get("split"), item.get("status"),
             event.get("grasp"), event.get("transport"), event.get("success"), item.get("failure_cause"),
             close.get("time_s"), close.get("dex1_base_to_parcel_surface_mm"),
             close.get("finger_center_to_parcel_center_mm"), item.get("closed_contact_count_max"),
             item.get("closed_max_normal_force_n"), item.get("closed_1s_slip_mm"),
             item.get("episode_min_hand_parcel_surface_distance_mm"), item.get("gc_ik_failure_rate"),
             item.get("gc_target_movement_mm_p50"), item.get("gripper_open_close_transition_count"),
-            z6_text, item.get("gc_closed_decision_fraction"), item.get("pelvis_z_change_max_mm"),
+            grip_text, item.get("closed_decision_fraction", item.get("gc_closed_decision_fraction")),
+            item.get("pelvis_z_change_max_mm"),
             item.get("pelvis_roll_pitch_change_max_deg"), flap_text,
             item.get("non_finger_robot_object_force_max_n"), item.get("wall_time_s"),
         ]
@@ -718,7 +803,7 @@ def _report(root: Path, out: Path) -> None:
         ("episode_min_hand_parcel_surface_distance_mm", lambda x: x.get("episode_min_hand_parcel_surface_distance_mm")),
         ("gc_ik_failure_rate", lambda x: x.get("gc_ik_failure_rate")),
         ("gc_target_movement_mm_p50", lambda x: x.get("gc_target_movement_mm_p50")),
-        ("gc_z6_p50", lambda x: x.get("gc_z6_p50")),
+        ("policy_grip_output_p50", lambda x: x.get("policy_grip_output_p50", x.get("gc_z6_p50"))),
         ("gc_ik_position_error_mm_p50", lambda x: x.get("gc_ik_position_error_mm_p50")),
         ("gc_ik_position_error_mm_p90", lambda x: x.get("gc_ik_position_error_mm_p90")),
         ("pelvis_z_change_max_mm", lambda x: x.get("pelvis_z_change_max_mm")),
@@ -756,9 +841,12 @@ def _report(root: Path, out: Path) -> None:
         f"| 자동 중단 | {'yes' if stop_rows else 'no'} | `{json.dumps(sorted({row.get('stop_reason', '') for row in stop_rows}), ensure_ascii=False)}` | no stop |",
         f"| MemoryMax | — | {record.get('memory_max_bytes', '—')} bytes | client 55% MemAvailable |",
         f"| 모델 signature | — | `{record.get('model_signature', '—')}` | client/server equal |",
-        f"| GC checkpoint | — | `{record.get('checkpoint', '—')}` | selected client checkpoint |",
+        f"| selected policy/checkpoint | — | `{record.get('policy', 'gc')} / {record.get('checkpoint', '—')}` | — |",
+        f"| C2 GC reference checkpoint | — | `{record.get('input_equality_gc_reference_checkpoint', record.get('checkpoint', '—'))}` | C2 goal check |",
     ]
-    smoke_episode = next((item for item in episodes if int(item.get("cycles", -1)) == 50), None)
+    smoke_episode = next((item for item in episodes
+                          if int(item.get("cycles", -1)) == 50
+                          and item.get("policy", {}).get("name") in ("GC", "GC v2")), None)
     if smoke_episode is not None:
         episode_prefix = f"episode_{smoke_episode['episode_index']}_r"
         cycle_paths = sorted(root.rglob(f"{episode_prefix}*_cycles.npz"))
@@ -808,14 +896,21 @@ def main() -> int:
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
+    parser.add_argument("--policy", choices=("gc", "bc"), default="gc",
+                        help="policy family (default: gc)")
     parser.add_argument(
-        "--checkpoint", type=Path, default=GC_CHECKPOINT,
-        help=f"GC v2 checkpoint (default: {GC_CHECKPOINT})",
+        "--checkpoint", type=Path, default=None,
+        help="checkpoint path; defaults to GC EMA 100k or BC EMA 25k by policy",
     )
     args = parser.parse_args()
     if not NORM_PATH.is_file():
         raise FileNotFoundError(f"policy v2 norm is missing: {NORM_PATH}")
-    client = Client(args.endpoint, DEFAULT_OUTPUT_ROOT, args.checkpoint)
+    checkpoint = args.checkpoint
+    if checkpoint is None:
+        checkpoint = GC_CHECKPOINT if args.policy == "gc" else DEFAULT_BC_CHECKPOINT
+    client = Client(
+        args.endpoint, DEFAULT_OUTPUT_ROOT, policy=args.policy, checkpoint_path=checkpoint,
+    )
     try:
         print("Commands: check | run [--yes] [--max-cycles N] | release | quit", flush=True)
         while True:

@@ -11,6 +11,7 @@ import trimesh
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
+from boost.perception.dataset_config import PARCEL_NAME
 from .common import (
     DATA_ROOT,
     LIVE_TAG_FILE,
@@ -618,7 +619,7 @@ def _diagnostic_support_z_medians() -> dict[str, float]:
         raise InputError(f"missing U4 D4 support-z baseline: {path}")
     document = read_json(path)
     values = document.get("support_z_median_by_object", document.get("D4", {}).get("support_z_median_by_object", {}))
-    required = {"box", "parcel_orange"}
+    required = {"box", PARCEL_NAME}
     if not required.issubset(values):
         raise InputError(f"D4 support-z medians missing objects: {path}")
     return {name: float(values[name]) for name in required}

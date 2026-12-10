@@ -12,12 +12,12 @@ if [[ "${BOOST_PREP_INHIBITED:-0}" != "1" ]]; then
 fi
 
 ROOT="/home/yjw/BOOST"
-DATA_ROOT="/media/yjw/Extreme SSD/box_parcel_orange"
-OUTPUT_ROOT="/home/yjw/data/boost/derived/prep_v1"
 PYTHON="$ROOT/boost/perception/object_pose_graph/.pixi/envs/prep/bin/python"
 MONITOR_PYTHON="$ROOT/.pixi/envs/sim/bin/python"
 MONITOR="$ROOT/scripts/boost_prep_monitor.py"
 ENTRY="$ROOT/scripts/boost_object_pose_graph.py"
+eval "$("$PYTHON" "$ROOT/boost/perception/dataset_config.py" --shell)"
+OUTPUT_ROOT="$DERIVED_ROOT"
 
 cd "$ROOT"
 mkdir -p "$OUTPUT_ROOT/report"
@@ -64,7 +64,9 @@ run_stage P0
 run_stage P1
 run_stage P2
 run_stage P4
-run_stage P5
-run_stage P6
-run_stage P7
-run_stage report
+if [[ "$BOOST_DATASET" == "orange" ]]; then
+  run_stage P5
+  run_stage P6
+  run_stage P7
+  run_stage report
+fi

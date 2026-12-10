@@ -1,0 +1,119 @@
+"""Dataset-specific paths and invariants for BOOST perception experiments.
+
+Set ``BOOST_DATASET=gray`` to select the gray parcel campaign.  The default
+is the original orange dataset so existing commands keep their prior inputs.
+"""
+
+from __future__ import annotations
+
+import os
+import shlex
+from dataclasses import dataclass
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@dataclass(frozen=True)
+class DatasetSettings:
+    name: str
+    data_root: Path
+    derived_root: Path
+    sim_root: Path
+    objects_config: Path
+    parcel_name: str
+    expected_trial_count: int
+    held_out_rule: str
+    required_files: tuple[str, ...]
+
+
+_DATASETS = {
+    "orange": DatasetSettings(
+        name="orange",
+        data_root=Path("/media/yjw/Extreme SSD/box_parcel_orange"),
+        derived_root=Path("/home/yjw/data/boost/derived/prep_v1"),
+        sim_root=Path("/home/yjw/data/boost/sim_real_check/adaptation"),
+        objects_config=ROOT / "configs/perception/objects.yaml",
+        parcel_name="parcel_orange",
+        expected_trial_count=101,
+        held_out_rule="random10_seed0",
+        required_files=("data.csv", "summary.json", "apriltag_head_offline.csv",
+                       "apriltag_head_offline_upright.csv", "apriltag.csv",
+                       "images_index.csv", "images"),
+    ),
+    "gray": DatasetSettings(
+        name="gray",
+        data_root=Path("/media/yjw/Extreme SSD/box_parcel_gray"),
+        derived_root=Path("/home/yjw/data/boost/derived/prep_gray_v1"),
+        sim_root=Path("/media/yjw/Extreme SSD/theia_sim_real_check/parcel_gray_adaptation"),
+        objects_config=ROOT / "configs/perception/objects.yaml",
+        parcel_name="parcel_gray",
+        expected_trial_count=110,
+        held_out_rule="stratified10_seed0",
+        required_files=("data.csv", "summary.json", "images_index.csv", "images"),
+    ),
+}
+
+
+def get_dataset_settings(name: str | None = None) -> DatasetSettings:
+    selected = (name if name is not None else os.environ.get("BOOST_DATASET", "orange"))
+    selected = selected.strip().lower() or "orange"
+    try:
+        return _DATASETS[selected]
+    except KeyError as exc:
+        raise ValueError(
+            f"unsupported BOOST_DATASET={selected!r}; expected one of {', '.join(_DATASETS)}"
+        ) from exc
+
+
+SETTINGS = get_dataset_settings()
+BOOST_DATASET = SETTINGS.name
+DATA_ROOT = SETTINGS.data_root
+DERIVED_ROOT = SETTINGS.derived_root
+SIM_ROOT = SETTINGS.sim_root
+OBJECTS_CONFIG = SETTINGS.objects_config
+PARCEL_NAME = SETTINGS.parcel_name
+EXPECTED_TRIAL_COUNT = SETTINGS.expected_trial_count
+HELD_OUT_RULE = SETTINGS.held_out_rule
+REQUIRED_FILES = SETTINGS.required_files
+TRIAL_GRADES_PATH = DERIVED_ROOT / "trial_grades.json"
+
+
+def shell_exports() -> str:
+    values = {
+        "BOOST_DATASET": BOOST_DATASET,
+        "DATA_ROOT": str(DATA_ROOT),
+        "DERIVED_ROOT": str(DERIVED_ROOT),
+        "SIM_ROOT": str(SIM_ROOT),
+        "OBJECTS_CONFIG": str(OBJECTS_CONFIG),
+        "PARCEL_NAME": PARCEL_NAME,
+        "EXPECTED_TRIAL_COUNT": str(EXPECTED_TRIAL_COUNT),
+        "HELD_OUT_RULE": HELD_OUT_RULE,
+        "REQUIRED_FILES": ",".join(REQUIRED_FILES),
+    }
+    return "\n".join(f"export {key}={shlex.quote(value)}" for key, value in values.items())
+
+
+if __name__ == "__main__":
+    import sys
+
+    if sys.argv[1:] == ["--shell"]:
+        print(shell_exports())
+    else:
+        print(
+            "\n".join(
+                f"{key}={value}"
+                for key, value in (
+                    ("BOOST_DATASET", BOOST_DATASET),
+                    ("DATA_ROOT", DATA_ROOT),
+                    ("DERIVED_ROOT", DERIVED_ROOT),
+                    ("SIM_ROOT", SIM_ROOT),
+                    ("OBJECTS_CONFIG", OBJECTS_CONFIG),
+                    ("PARCEL_NAME", PARCEL_NAME),
+                    ("EXPECTED_TRIAL_COUNT", EXPECTED_TRIAL_COUNT),
+                    ("HELD_OUT_RULE", HELD_OUT_RULE),
+        ("REQUIRED_FILES", ",".join(REQUIRED_FILES)),
+                )
+            )
+        )

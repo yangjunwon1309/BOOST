@@ -11,6 +11,7 @@ import os
 import random
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -21,9 +22,11 @@ import cv2
 import numpy as np
 
 
-ROOT = Path("/home/yjw/BOOST")
-DATA_ROOT = Path("/media/yjw/Extreme SSD/box_parcel_orange")
-OUTPUT_ROOT = Path("/home/yjw/data/boost/derived/prep_v1")
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from boost.perception.dataset_config import DATA_ROOT, DERIVED_ROOT, EXPECTED_TRIAL_COUNT
+
+OUTPUT_ROOT = DERIVED_ROOT
 U0_PATH = OUTPUT_ROOT / "report/U0_preflight.json"
 CHECK_DIR = OUTPUT_ROOT / "report/head_rot_check"
 SUMMARY_PATH = OUTPUT_ROOT / "report/U1_rotation.json"
@@ -343,12 +346,12 @@ def main() -> None:
         raise RotationError("jpegtran is required")
     _mount_check()
     preflight = json.loads(U0_PATH.read_text(encoding="utf-8"))
-    if preflight.get("trial_count") != 101 or preflight.get("dimension_mismatch_count") != 0 or preflight.get("read_error_count") != 0:
+    if preflight.get("trial_count") != EXPECTED_TRIAL_COUNT or preflight.get("dimension_mismatch_count") != 0 or preflight.get("read_error_count") != 0:
         raise RotationError(f"U0 preflight did not pass: {U0_PATH}")
     if SUMMARY_PATH.exists():
         raise RotationError(f"refusing to overwrite completed U1 output: {SUMMARY_PATH}")
     trial_names = [item["trial"] for item in preflight["trials"]]
-    if len(trial_names) != 101:
+    if len(trial_names) != EXPECTED_TRIAL_COUNT:
         raise RotationError(f"U0 trial list length differs: {len(trial_names)}")
 
     prepared = _parallel(_prepare_trial, trial_names, stop_on_error=False)

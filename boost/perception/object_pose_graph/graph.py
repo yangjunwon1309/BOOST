@@ -22,6 +22,7 @@ from .geometry import (
     axial_normalize, quat_wxyz_to_matrix,
 )
 from .stages import configs
+from boost.perception.dataset_config import PARCEL_NAME
 
 
 COMPONENT_ORDER = (10, 2, 4, 6, 8, 0, 1, 11, 3, 5, 7, 9)
@@ -40,7 +41,7 @@ def component_features(
     hands: np.ndarray,
     objects: np.ndarray,
     grippers: np.ndarray,
-    object_names: tuple[str, ...] = ("box", "parcel_orange"),
+    object_names: tuple[str, ...] = ("box", PARCEL_NAME),
     symmetry: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return 47-D retrieval features and the 12 raw-distance components."""

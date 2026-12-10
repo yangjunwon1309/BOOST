@@ -12,14 +12,17 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from boost.perception.dataset_config import (
+    BOOST_DATASET, DATA_ROOT, DERIVED_ROOT, EXPECTED_TRIAL_COUNT, OBJECTS_CONFIG,
+    PARCEL_NAME, REQUIRED_FILES as DATASET_REQUIRED_FILES,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
-DATA_ROOT = Path("/media/yjw/Extreme SSD/box_parcel_orange")
-OUTPUT_ROOT = Path("/home/yjw/data/boost/derived/prep_v1")
+OUTPUT_ROOT = DERIVED_ROOT
 RAW_OFFLINE_TAG_FILE = "apriltag_head_offline.csv"
 OFFLINE_TAG_FILE = "apriltag_head_offline_upright.csv"
 LIVE_TAG_FILE = "apriltag.csv"
-REQUIRED_FILES = ("data.csv", "summary.json", RAW_OFFLINE_TAG_FILE, OFFLINE_TAG_FILE, LIVE_TAG_FILE, "images_index.csv", "images")
+REQUIRED_FILES = DATASET_REQUIRED_FILES
 MAX_WORKERS = 4
 
 
@@ -131,8 +134,15 @@ def discover_trials() -> list[dict]:
 
 
 def config_paths(objects: dict | None = None) -> list[Path]:
+    if BOOST_DATASET == "gray":
+        return [
+            OBJECTS_CONFIG,
+            ROOT / "configs/hands/dex1_1.yaml",
+            ROOT / "configs/sim/mujoco_dex1.yaml",
+            ROOT / "assets/robot/g1_29dof_with_dex1.urdf",
+        ]
     base = [
-        ROOT / "configs/perception/objects.yaml",
+        OBJECTS_CONFIG,
         ROOT / "configs/perception/camera_extrinsics.yaml",
         ROOT / "configs/perception/apriltag.yaml",
         ROOT / "configs/perception/head_camera_upright.yaml",
@@ -258,10 +268,14 @@ def percentiles(values, qs=(50, 90, 100)) -> list[float | None]:
 
 def current_manifest() -> dict:
     check_data_root()
-    objects = load_yaml(ROOT / "configs/perception/objects.yaml")
-    apriltag = load_yaml(ROOT / "configs/perception/apriltag.yaml")
-    tag_sizes = {str(key): float(value["size_m"]) for key, value in apriltag["tags"].items()}
-    expected_objects = {int(spec["tag_id"]): name for name, spec in objects["objects"].items()}
+    if BOOST_DATASET == "orange":
+        objects = load_yaml(OBJECTS_CONFIG)
+        apriltag = load_yaml(ROOT / "configs/perception/apriltag.yaml")
+        tag_sizes = {str(key): float(value["size_m"]) for key, value in apriltag["tags"].items()}
+        expected_objects = {int(spec["tag_id"]): name for name, spec in objects["objects"].items()}
+    else:
+        tag_sizes = {}
+        expected_objects = {}
     trials = discover_trials()
     if not trials:
         raise InputError("no schema_version 4 trials were found")
@@ -272,7 +286,7 @@ def current_manifest() -> dict:
         rel, path = trial["rel"], trial["path"]
         if trial["missing"]:
             incomplete.append({"trial": rel, "missing": trial["missing"]})
-        file_names = ("data.csv", "summary.json", RAW_OFFLINE_TAG_FILE, OFFLINE_TAG_FILE, LIVE_TAG_FILE, "images_index.csv")
+        file_names = tuple(name for name in REQUIRED_FILES if name != "images")
         hashes = {name: hash_file(path / name) for name in file_names if (path / name).is_file()}
         images = path / "images"
         image_count, image_bytes = 0, 0
@@ -305,11 +319,11 @@ def current_manifest() -> dict:
     return {
         "data_root": str(DATA_ROOT),
         "schema_version": 4,
-        "expected_trial_count": 101,
+        "expected_trial_count": EXPECTED_TRIAL_COUNT,
         "trial_count": len(trials),
         "top_level_items": top_level,
         "incomplete_trials": incomplete,
-        "tag_source": OFFLINE_TAG_FILE,
+        "tag_source": OFFLINE_TAG_FILE if BOOST_DATASET == "orange" else None,
         "trials": manifest_trials,
         "configuration_files_sha256": cad_hashes,
         "configuration_sha256": config_digest.hexdigest(),

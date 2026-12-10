@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from boost.perception.dataset_config import EXPECTED_TRIAL_COUNT, OBJECTS_CONFIG
 from boost.perception.object_pose_graph.common import DATA_ROOT, OUTPUT_ROOT, check_data_root, discover_trials
 from boost.perception.object_pose_graph.geometry import matrix_to_quat_wxyz, quat_wxyz_to_matrix, rotation_distance
 from boost.perception.object_pose_graph.stages import tag_corners
@@ -307,8 +308,8 @@ def main() -> int:
     started = time.monotonic()
     check_data_root()
     trials = discover_trials()
-    if len(trials) != 101:
-        raise UprightError(f"expected 101 trials, got {len(trials)}")
+    if len(trials) != EXPECTED_TRIAL_COUNT:
+        raise UprightError(f"expected {EXPECTED_TRIAL_COUNT} trials, got {len(trials)}")
     preflight = json.loads(U0_PATH.read_text(encoding="utf-8"))
     rotation = json.loads(U1_PATH.read_text(encoding="utf-8"))
     if preflight.get("trial_count") != len(trials) or rotation.get("image_count") != preflight.get("total_head_jpegs"):
@@ -316,7 +317,7 @@ def main() -> int:
     if SUMMARY_PATH.exists():
         raise UprightError(f"refusing to overwrite U2 result: {SUMMARY_PATH}")
 
-    objects = yaml.safe_load((ROOT / "configs/perception/objects.yaml").read_text(encoding="utf-8"))
+    objects = yaml.safe_load(OBJECTS_CONFIG.read_text(encoding="utf-8"))
     april = yaml.safe_load((ROOT / "configs/perception/apriltag.yaml").read_text(encoding="utf-8"))
     upright = yaml.safe_load((ROOT / "configs/perception/head_camera_upright.yaml").read_text(encoding="utf-8"))
     per_trial = [_transform_trial(trial) for trial in trials]

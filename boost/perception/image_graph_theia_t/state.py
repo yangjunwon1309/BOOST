@@ -10,10 +10,12 @@ import numpy as np
 import pandas as pd
 from scipy.spatial.transform import Rotation
 
-from boost.perception.object_pose_graph.common import configure_worker_threads
+from boost.perception.dataset_config import BOOST_DATASET
+from boost.perception.object_pose_graph.common import (
+    ROOT as BOOST_ROOT, configure_worker_threads, load_yaml,
+)
 from boost.perception.object_pose_graph.geometry import inverse, transform
 from boost.perception.object_pose_graph.kinematics import G1Dex1Kinematics
-from boost.perception.object_pose_graph.stages import configs
 
 from .common import (
     CAMERAS, MAX_WORKERS, OUTPUT_ROOT, ROOT, ImageGraphError, check_data_root,
@@ -208,7 +210,12 @@ def run_i2() -> dict:
     check_data_root()
     manifest, manifest_sha = load_inputs_manifest()
     config_hash = sha256_json({"p0_configuration_sha256": manifest["configuration_sha256"], "stage": "I2", "fk": "G1Dex1Kinematics.sample_row_full_measured_q29"})
-    _, _, _, sim_cfg = configs()
+    if BOOST_DATASET == "gray":
+        sim_cfg = load_yaml(BOOST_ROOT / "configs/sim/mujoco_dex1.yaml")
+    else:
+        from boost.perception.object_pose_graph.stages import configs
+
+        _, _, _, sim_cfg = configs()
     tasks = []
     event_hashes = {}
     for rel in sorted(manifest["trials"]):

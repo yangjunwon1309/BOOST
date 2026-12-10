@@ -13,6 +13,8 @@ from .common import (
     DATA_ROOT,
     LIVE_TAG_FILE,
     OFFLINE_TAG_FILE,
+    EXPECTED_TRIAL_COUNT,
+    OBJECTS_CONFIG,
     OUTPUT_ROOT,
     InputError,
     check_data_root,
@@ -216,7 +218,7 @@ def run_p0() -> dict:
     check_data_root()
     manifest = load_or_create_manifest()
     verify_manifest(manifest)
-    objects_cfg = load_yaml(Path(__file__).resolve().parents[3] / "configs/perception/objects.yaml")
+    objects_cfg = load_yaml(OBJECTS_CONFIG)
     april_cfg = load_yaml(Path(__file__).resolve().parents[3] / "configs/perception/apriltag.yaml")
     trials = discover_trials()
     results = {}
@@ -229,4 +231,4 @@ def run_p0() -> dict:
         result = _trial_p0(trial, objects_cfg["objects"], april_cfg)
         write_stage_done("P0", rel, manifest, result)
         results[rel] = result
-    return {"trial_count": len(trials), "expected_trial_count": 101, "results": results}
+    return {"trial_count": len(trials), "expected_trial_count": EXPECTED_TRIAL_COUNT, "results": results}

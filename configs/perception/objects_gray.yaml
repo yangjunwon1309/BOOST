@@ -1,0 +1,25 @@
+object_pairs:                          # 물체–물체 상대 component (§10.1 11–12). [기준 물체, 대상 물체]
+  - [box, parcel_gray]               # [기준 물체, 대상 물체]
+objects:
+  box:
+    tag_id: 0
+    tag_size_m: 0.050
+    cad_path: boost/sim/mujoco/assets/box_parcel_room/photo_texture/box_cardboard.obj
+    T_obj_tag:
+      xyz_m: [-0.006740448, 0.003598938, 0.023850000]
+      # Previous tag-frame convention value: [0.0, 1.0, 0.0, 0.0].
+      # Corrected to the tracker/IPPE_SQUARE convention by right-multiplying Rx(pi).
+      quat_wxyz: [1.0, 0.0, 0.0, 0.0]
+    symmetry: {type: none}
+  parcel_gray:
+    tag_id: 1
+    tag_size_m: 0.050
+    cad_path: "/media/yjw/Extreme SSD/parcel_gray/parcel_gray_rest.obj"
+    T_obj_tag:
+      xyz_m: [0.019, 0.0, 0.0285]
+      # From parcel_gray_adaptation/prepare_pairs.py Replay.calibrate_tag:
+      # Rz(-0.18875334834673918 deg), xyz=[0.019, 0, 0.0285] in parcel_gray_origin.
+      # Poses uses the same IPPE_SQUARE corner order as BOOST's tracker;
+      # the calibrated transform is already in that convention (no extra Rx(pi)).
+      quat_wxyz: [0.9999986433932336, 0.0, 0.0, -0.0016471829565469448]
+    symmetry: {type: none}

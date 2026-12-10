@@ -129,7 +129,7 @@ def named_tag(value: str) -> tuple[int, str]:
             raise ValueError
         return int(tag_id), name.strip()
     except ValueError as error:
-        raise argparse.ArgumentTypeError("expected ID=OBJECT, for example 1=parcel_orange") from error
+        raise argparse.ArgumentTypeError("expected ID=OBJECT, for example 1=parcel_name") from error
 
 
 def main() -> int:

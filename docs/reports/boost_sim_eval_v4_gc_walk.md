@@ -58,6 +58,7 @@
 | 자동 중단 | no | `[]` | no stop |
 | MemoryMax | — | 11523310796 bytes | client 55% MemAvailable |
 | 모델 signature | — | `09237f5632e6092b4106b5d8c779e9b08af33fffd12de0317dd06189d017513c` | client/server equal |
+| GC checkpoint | — | `/home/yjw/data/boost/derived/prep_v1/policy_v2/gc/ema_100000.pt` | selected client checkpoint |
 | C6 50-cycle smoke | pass | cycles=50; finite=True; monitor stop=False; files={"cycles": true, "decisions": true, "episode": true, "health": true, "run": true} | finite; run/episode/decisions/cycles/health; no stop |
 
 ## 접촉 설정

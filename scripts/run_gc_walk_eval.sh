@@ -51,6 +51,7 @@ case "${action}" in
       --controller dreamwaq --dreamwaq-device cpu --gc-eval-episode "${episode}" "${sim_args[@]}"
     ;;
   client)
+    client_args=("$@")
     memory_max_bytes="$((available_kib * 1024 * 55 / 100))"
     export MUJOCO_GL=egl
     export BOOST_SIM_EVAL_MEMORY_MAX_BYTES="${memory_max_bytes}"
@@ -66,7 +67,7 @@ case "${action}" in
       MUJOCO_GL=egl PYTHONUNBUFFERED=1 PYTHONPATH="${PYTHONPATH}" PATH="${PATH}" \
       BOOST_SIM_EVAL_MEMORY_MAX_BYTES="${memory_max_bytes}" \
       "${client_env[@]}" \
-      "${PYTHON}" -m boost.sim.mujoco.gc_walk_client
+      "${PYTHON}" -m boost.sim.mujoco.gc_walk_client "${client_args[@]}"
     ;;
   report)
     exec "${PYTHON}" -m boost.sim.mujoco.gc_walk_client report "$@"

@@ -117,11 +117,15 @@ def _contact_names(payload: dict, arrays: dict) -> list[dict[str, Any]]:
 
 
 class Client:
-    def __init__(self, endpoint: str, output_root: Path):
+    def __init__(self, endpoint: str, output_root: Path, checkpoint_path: Path = GC_CHECKPOINT):
         torch.set_num_threads(1)
         torch.set_num_interop_threads(1)
         if not torch.cuda.is_available():
             raise RuntimeError("GC walk inference requires CUDA")
+        checkpoint_path = checkpoint_path.expanduser().resolve()
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"GC checkpoint does not exist: {checkpoint_path}")
+        self.checkpoint_path = checkpoint_path
         self.device = torch.device("cuda", torch.cuda.current_device())
         torch.cuda.set_per_process_memory_fraction(0.5, device=self.device)
         self.gpu = preflight_gpu_and_kernel()
@@ -163,7 +167,7 @@ class Client:
         self.hand_config = load_yaml(HAND_CONFIG_PATH)
         self.sim_config = load_yaml(SIM_CONFIG_PATH)
         self.theia_model = load_theia_model()
-        self.gc_model = _load_gc_checkpoint(GC_CHECKPOINT, self.device)
+        self.gc_model = _load_gc_checkpoint(self.checkpoint_path, self.device)
         hello, _ = self.request("hello")
         self.episode_index = int(hello.get("episode", -1))
         if self.episode_index not in range(16):
@@ -182,7 +186,8 @@ class Client:
             raise RuntimeError(f"C2 input equality check failed: {self.input_equality}")
         self.run_record = {
             "stage": "gc_walk_v4", "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "checkpoint": str(GC_CHECKPOINT), "checkpoint_step": _checkpoint_step(GC_CHECKPOINT, None),
+            "checkpoint": str(self.checkpoint_path),
+            "checkpoint_step": _checkpoint_step(self.checkpoint_path, None),
             "calib_mode": "mean_shift", "epsilon": 0, "contact_profile": "soft",
             "endpoint": endpoint, "model_signature": self.signature,
             "gpu_preflight": {key: value for key, value in self.gpu.items()
@@ -195,11 +200,13 @@ class Client:
         run_path = self.run_dir / "run.json"
         if reuse_preflight_dir:
             saved = json.loads(run_path.read_text(encoding="utf-8"))
-            if saved.get("model_signature") != self.signature or saved.get("input_equality", {}).get("pass") is not True:
-                raise RuntimeError(f"existing C2 record cannot be reused: {run_path}")
+            if (saved.get("model_signature") != self.signature
+                    or saved.get("checkpoint") != str(self.checkpoint_path)
+                    or saved.get("input_equality", {}).get("pass") is not True):
+                raise RuntimeError(f"existing preflight record does not match checkpoint/model: {run_path}")
         else:
             write_json_atomic(run_path, self.run_record)
-        print(f"[GC walk client] run_dir={self.run_dir} checkpoint={GC_CHECKPOINT} C2=pass", flush=True)
+        print(f"[GC walk client] run_dir={self.run_dir} checkpoint={self.checkpoint_path} C2=pass", flush=True)
         self.last_snapshot: tuple[dict, dict] | None = None
         self.active = False
         self.closed = False
@@ -518,8 +525,8 @@ class Client:
             "stage": "GC_walk_v4", "status": episode_status,
             "episode_index": state_index, "trial": state.trial, "split": state.split,
             "pair_id": state.pair_id,
-            "policy": {"name": "GC v2", "checkpoint": str(GC_CHECKPOINT),
-                       "checkpoint_step": _checkpoint_step(GC_CHECKPOINT, None),
+            "policy": {"name": "GC v2", "checkpoint": str(self.checkpoint_path),
+                       "checkpoint_step": _checkpoint_step(self.checkpoint_path, None),
                        "calib_mode": "mean_shift", "epsilon": 0,
                        "decision_interval_cycles": GC_INTERVAL_CYCLES},
             "contact_profile": "soft", "cycles": len(cycles["sim_time"]),
@@ -749,6 +756,7 @@ def _report(root: Path, out: Path) -> None:
         f"| 자동 중단 | {'yes' if stop_rows else 'no'} | `{json.dumps(sorted({row.get('stop_reason', '') for row in stop_rows}), ensure_ascii=False)}` | no stop |",
         f"| MemoryMax | — | {record.get('memory_max_bytes', '—')} bytes | client 55% MemAvailable |",
         f"| 모델 signature | — | `{record.get('model_signature', '—')}` | client/server equal |",
+        f"| GC checkpoint | — | `{record.get('checkpoint', '—')}` | selected client checkpoint |",
     ]
     smoke_episode = next((item for item in episodes if int(item.get("cycles", -1)) == 50), None)
     if smoke_episode is not None:
@@ -800,10 +808,14 @@ def main() -> int:
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
+    parser.add_argument(
+        "--checkpoint", type=Path, default=GC_CHECKPOINT,
+        help=f"GC v2 checkpoint (default: {GC_CHECKPOINT})",
+    )
     args = parser.parse_args()
-    if not NORM_PATH.is_file() or not GC_CHECKPOINT.is_file():
-        raise FileNotFoundError("policy v2 norm/checkpoint is missing")
-    client = Client(args.endpoint, DEFAULT_OUTPUT_ROOT)
+    if not NORM_PATH.is_file():
+        raise FileNotFoundError(f"policy v2 norm is missing: {NORM_PATH}")
+    client = Client(args.endpoint, DEFAULT_OUTPUT_ROOT, args.checkpoint)
     try:
         print("Commands: check | run [--yes] [--max-cycles N] | release | quit", flush=True)
         while True:

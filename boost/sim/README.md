@@ -54,6 +54,44 @@ stop the current episode. Results are written to a timestamped subdirectory of
 evaluation outputs are not changed. The sim uses the soft contact profile,
 `mean_shift`, epsilon 0, and the selected GC checkpoint.
 
+## GC v2 walkable sim (v4)
+
+Start a walkable soft-contact simulator for one of the 16 `pairs.json`
+first-open trajectories:
+
+~~~bash
+bash scripts/run_gc_walk_eval.sh sim 0
+~~~
+
+Use W/S, A/D, and Q/R in the viewer to move; Space stops and returns DreamWaQ
+to stand. The startup line prints the selected trajectory's data pelvis x, y,
+and yaw for reference. F5 restores the parcel pose. In a second terminal start
+the inference client:
+
+~~~bash
+bash scripts/run_gc_walk_eval.sh client
+~~~
+
+Enter `check` to inspect pelvis alignment, Dex1-to-parcel distances, and
+robot-object contacts. Enter `run` to execute one lockstep GC episode; use
+`run --yes` to accept a starting pose that has penetrating robot-object
+contacts, or `run --max-cycles 50` to limit its duration. The policy is GC v2
+EMA 100k with `mean_shift`, epsilon 0, continuous clipped Dex1 motor commands,
+and 5-cycle decisions. Enter `release` after a run to move the arm back to the
+default pose over 3 seconds, then `quit` to close the client. Repeat runs with
+F5 in the simulator followed by a new `run`. Change the selected trajectory by
+restarting the simulator with another index from 0 through 15.
+
+Results are written under
+`/home/yjw/data/boost/derived/prep_v1/gc_walk/`. To aggregate saved episodes:
+
+~~~bash
+bash scripts/run_gc_walk_eval.sh report
+~~~
+
+The server advances physics only on a client step request while the client is
+running an episode. In NORMAL, HOLD, and RELEASE it advances in real time.
+
 Set MUJOCO_SIM_CONFIG=configs/sim/mujoco_revo2_vacant.yaml to select the
 vacant scene. The desktop sim Pixi environment evaluates the selected
 DreamWaQ policy and action compiler in-process at its configured control

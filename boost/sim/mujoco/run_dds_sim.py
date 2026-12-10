@@ -292,6 +292,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dreamwaq-export", type=Path, default=None,
                         help="DreamWaQ TorchScript export directory; defaults to the sim config.")
     parser.add_argument("--dreamwaq-device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument(
+        "--gc-eval-episode", type=int, choices=range(16), default=None,
+        help="run the v4 keyboard-walk simulator endpoint for one first-open trajectory",
+    )
+    parser.add_argument(
+        "--gc-endpoint", default="tcp://127.0.0.1:5591",
+        help="ZMQ REP endpoint used by the v4 GC walk client",
+    )
     parser.add_argument("--interface", default=None, help="DDS interface for the isolated simulator (normally lo).")
     parser.add_argument("--domain-id", type=int, default=None)
     parser.add_argument("--sim-dt", type=float, default=None)
@@ -320,6 +328,12 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.gc_eval_episode is not None:
+        if args.controller != "dreamwaq":
+            raise ValueError("--gc-eval-episode requires explicit --controller dreamwaq")
+        from boost.sim.mujoco.gc_walk_sim import run as run_gc_walk_sim
+
+        return run_gc_walk_sim(args, ROOT)
     if not np.isfinite(args.hold_start_delay_s) or args.hold_start_delay_s < 0.0:
         raise ValueError("--hold-start-delay-s must be finite and non-negative")
     with args.config.open("r", encoding="utf-8") as stream:

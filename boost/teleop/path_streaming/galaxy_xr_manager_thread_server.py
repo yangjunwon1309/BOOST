@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Galaxy XR/WebXR hand-tracking source for PATH.
-
-It publishes hand-tracked absolute waist-wrist targets consumed by PATH's
-state-machine bridge, with no headset-controller input runtime.
-"""
+"""Publish Galaxy XR controller or hand poses and grip input for PATH."""
 
 from __future__ import annotations
 
@@ -25,20 +21,23 @@ from boost.teleop.path_streaming.xr_source_v15 import (
 
 
 STREAM_MODE_TRACKING = 7
+XR_INPUT_HAND = 0
+XR_INPUT_CONTROLLER = 1
 HAND_LANDMARKS_SCHEMA_VERSION = 1
 HAND_LANDMARKS_FRAME_OPENXR_WORLD = 1
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--xr-input", choices=("hand", "controller"), default="hand")
     parser.add_argument("--vr-pose-debug-port", type=int, default=5566)
     parser.add_argument("--pose-hz", type=float, default=50.0)
     parser.add_argument("--source-poll-hz", type=float, default=120.0)
     parser.add_argument(
         "--inward-wrist-roll-deg",
         type=float,
-        default=90.0,
-        help="Mirror-signed local wrist-X roll applied to XR arm targets (degrees).",
+        default=None,
+        help="Mirror-signed local wrist roll. Defaults to 90° for hands and 0° for controllers.",
     )
     parser.add_argument(
         "--televuer-root",
@@ -75,6 +74,7 @@ def _send_wrist_targets(
     session_id: int,
     frame_index: int,
     inward_wrist_roll_rad: float,
+    use_controllers: bool = False,
 ) -> None:
     valid = bool(
         tracking
@@ -138,10 +138,23 @@ def _send_wrist_targets(
         "stream_mode": np.array([STREAM_MODE_TRACKING], dtype=np.int32),
         "session_id": np.array([session_id], dtype=np.int32),
         "arm_reference_mode": np.array([0], dtype=np.int32),
-        "left_trigger": np.array([0.0 if sample is None else sample.left_trigger], dtype=np.float32),
-        "right_trigger": np.array([0.0 if sample is None else sample.right_trigger], dtype=np.float32),
-        "left_grip": np.array([0.0 if sample is None else sample.left_grip], dtype=np.float32),
-        "right_grip": np.array([0.0 if sample is None else sample.right_grip], dtype=np.float32),
+        "left_trigger": np.array(
+            [sample.left_trigger if tracking and sample is not None and sample.left_valid else 0.0], dtype=np.float32
+        ),
+        "right_trigger": np.array(
+            [sample.right_trigger if tracking and sample is not None and sample.right_valid else 0.0], dtype=np.float32
+        ),
+        # PATH interprets either trigger or grip as CLOSE. In controller mode
+        # only the trigger controls Dex1; the side squeeze has no arm command.
+        "left_grip": np.array(
+            [sample.left_grip if not use_controllers and tracking and sample is not None and sample.left_valid else 0.0],
+            dtype=np.float32,
+        ),
+        "right_grip": np.array(
+            [sample.right_grip if not use_controllers and tracking and sample is not None and sample.right_valid else 0.0],
+            dtype=np.float32,
+        ),
+        "xr_input_mode": np.array([XR_INPUT_CONTROLLER if use_controllers else XR_INPUT_HAND], dtype=np.int32),
         "hand_landmarks_schema_version": np.array(
             [HAND_LANDMARKS_SCHEMA_VERSION], dtype=np.int32
         ),
@@ -164,27 +177,29 @@ def _send_wrist_targets(
 
 def main() -> int:
     args = parse_args()
-    if not np.isfinite(args.inward_wrist_roll_deg) or abs(args.inward_wrist_roll_deg) > 180.0:
+    use_controllers = args.xr_input == "controller"
+    roll_deg = args.inward_wrist_roll_deg
+    if roll_deg is None:
+        roll_deg = 0.0 if use_controllers else 90.0
+    if not np.isfinite(roll_deg) or abs(roll_deg) > 180.0:
         raise SystemExit("--inward-wrist-roll-deg must be finite and within [-180, 180]")
     basis_correction = parse_basis_correction(args.basis_correction)
     source = TeleVuerSource(
         cert_file=args.televuer_cert,
         key_file=args.televuer_key,
         televuer_root=args.televuer_root,
-        use_hand_tracking=True,
+        use_hand_tracking=not use_controllers,
         basis_correction=basis_correction,
     )
     reader = XrStreamReader(source, poll_hz=args.source_poll_hz)
     print(
-        "[GalaxyXR] raw WebXR hand tracking -> OpenXR SE(3) -> PATH; "
-        "terminal [r/s/q] controls motion and recording",
+        f"[GalaxyXR] WebXR {args.xr_input} -> PATH; terminal r/s/q controls motion and recording",
         flush=True,
     )
     print(
         f"[GalaxyXR] PUB tcp://*:{args.vr_pose_debug_port}/vr_pose_debug "
-        f"pose={args.pose_hz:.0f}Hz hand_tracking=on "
-        f"wrist_roll_inward=L:+{args.inward_wrist_roll_deg:.1f}/"
-        f"R:-{args.inward_wrist_roll_deg:.1f}deg",
+        f"pose={args.pose_hz:.0f}Hz input={args.xr_input} "
+        f"wrist_roll_inward=L:{roll_deg:+.1f}/R:{-roll_deg:+.1f}deg",
         flush=True,
     )
 
@@ -220,7 +235,8 @@ def main() -> int:
                     tracking=source.connected,
                     session_id=session_id,
                     frame_index=frame_index,
-                    inward_wrist_roll_rad=np.deg2rad(args.inward_wrist_roll_deg),
+                    inward_wrist_roll_rad=np.deg2rad(roll_deg),
+                    use_controllers=use_controllers,
                 )
                 next_pose += pose_period
                 if next_pose < now - pose_period:
@@ -248,11 +264,16 @@ def main() -> int:
                     f"R:{int(decoder_status.get('right_valid', False))} "
                     f"err:{decoder_status.get('error_count', 0)}"
                 )
+                controller_status = (
+                    f" trigger L/R={sample.left_trigger:.2f}/{sample.right_trigger:.2f}"
+                    if use_controllers and sample is not None
+                    else ""
+                )
                 print(
                     f"[GalaxyXR] connected={source.connected} "
-                    f"hand_tracking={source.connected} "
+                    f"input={args.xr_input} "
                     f"wrist_valid=({wrist_valid}) sample_hands=({hand_valid}) "
-                    f"vuer_hands=({decoder_valid}) {status}",
+                    f"vuer_hands=({decoder_valid}){controller_status} {status}",
                     flush=True,
                 )
                 next_report = now + 2.0

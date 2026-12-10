@@ -243,14 +243,19 @@ Pico의 XRoboToolkit 앱으로 Thor의 XRoboToolkit PC service에 연결한다.
 
 ```bash
 cd ~/BOOST
-PIXI_FROZEN=true pixi run -e thor-teleop path-teleop --xr-device galaxy
+PIXI_FROZEN=true pixi run -e thor-teleop path-teleop --xr-device galaxy --xr-input controller
 ```
 
-Galaxy XR 브라우저에서 Thor의 `https://<Thor Wi-Fi IP>:8012/`를 열고 XR 세션에서
-손 추적을 켠다. 엄지와 검지를 맞대면 해당 Dex1이 닫히고 떼면 열린다.
-이미 같은 기기의 XR manager를 따로 실행했다면 명령에 `--reuse-xr`를 붙인다.
-런처는 실제 손목 메시지를 확인한 뒤 PATH를 실행한다. 저장된 trial의 `summary.json`에는
-사용한 기기가 `xr_device`로 남는다.
+Galaxy XR 브라우저에서 Thor의 `https://<Thor Wi-Fi IP>:8012/`를 열고 XR 세션에
+들어간다. 양쪽 컨트롤러를 활성화한다. 컨트롤러 위치·자세가 팔 목표가 되고 왼쪽/오른쪽
+트리거를 0.5 이상 누르면 해당 Dex1이 닫힌다. 트리거를 놓으면 열린다.
+컨트롤러 모드는 별도 손목 roll 보정 없이 시작한다.
+
+Galaxy XR 손 추적을 선택하려면 `--xr-input hand`를 지정한다. 손 추적 모드에서는
+엄지와 검지를 맞대면 Dex1이 닫히고 떼면 열린다. 이미 같은 기기와 입력 방식의 XR manager를
+따로 실행했다면 명령에 `--reuse-xr`를 붙인다. 입력 방식을 바꿀 때는 실행 중인 trial을 저장하고
+PATH와 기존 XR manager를 종료한 뒤 새 모드로 시작한다. 저장된 trial의 `summary.json`에는
+`xr_device`와 `xr_input`이 남는다.
 
 Pico controller trigger 또는 grip을 누르는 동안 해당 Dex1 gripper가 닫히고,
 놓으면 열린다. grip bit는 PATH PDU1 packet을 거쳐 G1 C++ bridge에서 Dex1 DDS
@@ -259,8 +264,8 @@ command가 된다. 이 실행 중에는 같은 command topic을 쓰는 `dex1-pub
 읽기 전용으로 기록한다. recorder CSV schema는 바뀌지 않는다.
 
 PATH terminal에서 manager의 `targets_valid`, trigger/grip 상태와 최신 XR
-frame을 확인한다. Galaxy XR manager를 선택했다면 headset에서 Thor의 secure
-Televuer URL을 열고 유효한 좌우 wrist frame을 확인한다.
+frame을 확인한다. Galaxy XR 컨트롤러 모드에서는 `input=controller`와 양쪽
+`wrist_valid=1`을 확인한 뒤 각 트리거를 누를 때 그쪽 값이 바뀌는지 확인한다.
 
 **T-C의 PATH 터미널에서** 아래 순서로 한 trial을 기록한다.
 

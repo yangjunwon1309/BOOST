@@ -295,6 +295,13 @@ def _unit_interval(value: Any) -> float:
         return 0.0
 
 
+def _controller_trigger(raw: Any, side: str) -> float:
+    value = _unit_interval(getattr(raw, f"{side}_ctrl_triggerValue", 0.0))
+    if np.isfinite(value) and value > 0.0:
+        return value
+    return float(bool(getattr(raw, f"{side}_ctrl_trigger", False)))
+
+
 def _axis(value: Any) -> tuple[float, float]:
     try:
         raw = np.asarray(value, dtype=np.float64).reshape(-1)
@@ -572,8 +579,8 @@ class TeleVuerSource(_LatestSampleSource):
         else:
             left_hand_landmarks = right_hand_landmarks = None
             left_hand_landmarks_valid = right_hand_landmarks_valid = False
-            left_trigger = _unit_interval(getattr(raw, "left_ctrl_triggerValue", 0.0)) if ready else 0.0
-            right_trigger = _unit_interval(getattr(raw, "right_ctrl_triggerValue", 0.0)) if ready else 0.0
+            left_trigger = _controller_trigger(raw, "left") if ready and left_ok else 0.0
+            right_trigger = _controller_trigger(raw, "right") if ready and right_ok else 0.0
             left_grip = _unit_interval(getattr(raw, "left_ctrl_squeezeValue", 0.0)) if ready else 0.0
             right_grip = _unit_interval(getattr(raw, "right_ctrl_squeezeValue", 0.0)) if ready else 0.0
             buttons = {

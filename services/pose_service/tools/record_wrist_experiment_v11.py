@@ -721,6 +721,7 @@ class ExperimentRecorder:
         teleimager_relay_config: Path,
         task: str = "",
         xr_device: str | None = None,
+        xr_input: str | None = None,
         wrist_pose_frame: str = WRIST_POSE_FRAME,
         no_images: bool = False,
         apriltag_endpoint: str = "",
@@ -753,6 +754,7 @@ class ExperimentRecorder:
         self.dex1 = dex1
         self.task = str(task)
         self.xr_device = xr_device
+        self.xr_input = xr_input
         self.wrist_pose_frame = str(wrist_pose_frame)
         self.last_record_monotonic: float | None = None
         self.started_monotonic = time.monotonic()
@@ -1044,6 +1046,7 @@ class ExperimentRecorder:
             "end_effector": "dex1_1",
             "task": self.task,
             "xr_device": self.xr_device,
+            "xr_input": self.xr_input,
             "samples": self.samples,
             "elapsed_s": now - self.started_monotonic,
             "ee_distance_left_m": self.distance_m["left"],
@@ -1120,6 +1123,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--arm-command-max-age-ms", type=float, default=100.0)
     parser.add_argument("--task", default="", help="Language instruction stored in summary.json.")
     parser.add_argument("--xr-device", choices=("pico", "galaxy"), help="XR source stored in summary.json.")
+    parser.add_argument("--xr-input", choices=("controller", "hand"), help="XR input mode stored in summary.json.")
     parser.add_argument(
         "--hand-config",
         type=Path,
@@ -1299,6 +1303,7 @@ def main() -> int:
             teleimager_relay_config=args.teleimager_relay_config,
             task=args.task,
             xr_device=args.xr_device,
+            xr_input=args.xr_input,
             wrist_pose_frame=WRIST_POSE_FRAME,
             no_images=bool(args.no_images),
             apriltag_endpoint=args.apriltag_endpoint,

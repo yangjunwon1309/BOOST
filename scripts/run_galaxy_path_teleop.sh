@@ -5,16 +5,18 @@ BOOST_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
   cat <<'EOF'
-Usage: pixi run -e thor-teleop path-teleop [--xr-device pico|galaxy] [--reuse-xr] [-- PATH_ARGS]
+Usage: pixi run -e thor-teleop path-teleop [--xr-device pico|galaxy] [--xr-input controller|hand] [--reuse-xr] [-- PATH_ARGS]
 
-  --xr-device   Select Pico controllers or Galaxy XR hand tracking.
+  --xr-device   Select Pico or Galaxy XR.
                 Defaults to BOOST_XR_DEVICE, or pico when unset.
+  --xr-input    Galaxy XR uses controllers by default. Select hand for pinch input.
   --reuse-xr    Use an existing manager on PATH_XR_HAND_ENDPOINT.
   -h, --help    Show this help. Use -- --help for PATH bridge options.
 EOF
 }
 
 xr_device="${BOOST_XR_DEVICE:-pico}"
+xr_input=controller
 reuse_xr=0
 path_args=()
 while (( $# )); do
@@ -28,6 +30,15 @@ while (( $# )); do
       shift
       ;;
     --xr-device=*) xr_device="${1#*=}" ;;
+    --xr-input)
+      if (( $# < 2 )); then
+        echo "--xr-input requires controller or hand" >&2
+        exit 2
+      fi
+      xr_input="$2"
+      shift
+      ;;
+    --xr-input=*) xr_input="${1#*=}" ;;
     --reuse-xr) reuse_xr=1 ;;
     -h|--help) usage; exit 0 ;;
     --)
@@ -44,6 +55,13 @@ case "$xr_device" in
   galaxy) xr_manager=scripts/run_galaxy_xr_manager.sh ;;
   *)
     echo "XR device must be pico or galaxy (got '$xr_device')" >&2
+    exit 2
+    ;;
+esac
+case "$xr_device:$xr_input" in
+  galaxy:controller|galaxy:hand|pico:controller) ;;
+  *)
+    echo "Galaxy XR supports --xr-input controller or hand; Pico uses controller." >&2
     exit 2
     ;;
 esac
@@ -65,7 +83,7 @@ if [[ ! -t 0 ]]; then
 fi
 
 xr_heartbeat() {
-  "$PATH_PYTHON" - "$PATH_XR_HAND_ENDPOINT" "$xr_device" "$1" <<'PY'
+  "$PATH_PYTHON" - "$PATH_XR_HAND_ENDPOINT" "$xr_device" "$xr_input" "$1" <<'PY'
 import sys
 import time
 
@@ -73,7 +91,7 @@ import zmq
 
 from boost.io.path_transport.zmq_wire import unpack_pose_message
 
-endpoint, device, seconds = sys.argv[1:]
+endpoint, device, xr_input, seconds = sys.argv[1:]
 with zmq.Context() as context, context.socket(zmq.SUB) as sub:
     sub.setsockopt(zmq.LINGER, 0)
     sub.setsockopt(zmq.CONFLATE, 1)
@@ -91,7 +109,13 @@ with zmq.Context() as context, context.socket(zmq.SUB) as sub:
         detected = "galaxy" if "hand_landmarks_schema_version" in fields else "pico"
         if detected != device:
             raise SystemExit(f"{endpoint} is publishing {detected}, expected {device}.")
-        print(f"[XR] {device} pose stream available at {endpoint}.", flush=True)
+        mode = "controller" if detected == "pico" else {0: "hand", 1: "controller"}.get(
+            fields.get("xr_input_mode", [0])[0], "unknown"
+        )
+        if mode != xr_input:
+            raise SystemExit(f"{endpoint} is publishing {device} {mode}, expected {xr_input}. "
+                             "Exit the old XR manager and start the requested mode.")
+        print(f"[XR] {device} {mode} pose stream available at {endpoint}.", flush=True)
         break
     else:
         raise SystemExit(f"No {device} pose messages at {endpoint}. Check the XR manager before starting PATH.")
@@ -156,8 +180,12 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 if (( ! reuse_xr )); then
-  echo "Starting XR device manager: $xr_device"
-  bash "$xr_manager" --vr-pose-debug-port "$xr_port" &
+  echo "Starting XR device manager: $xr_device $xr_input"
+  xr_manager_args=(--vr-pose-debug-port "$xr_port")
+  if [[ "$xr_device" == galaxy ]]; then
+    xr_manager_args+=(--xr-input "$xr_input")
+  fi
+  bash "$xr_manager" "${xr_manager_args[@]}" &
   xr_pid=$!
   # Galaxy sends a pose heartbeat even before a headset joins. Pico waits for
   # the headset's first body sample before opening its publisher.
@@ -172,6 +200,7 @@ recorder_args=(
   --dex1-dds-interface "$DEX1_DDS_INTERFACE"
   --teleimager-relay-config "$BOOST_TELEIMAGER_RELAY_CONFIG"
   --xr-device "$xr_device"
+  --xr-input "$xr_input"
   --event-toggle
 )
 if [[ ${APRILTAG_ENDPOINT+x} ]]; then
@@ -184,7 +213,7 @@ fi
   "${recorder_args[@]}" &
 recorder_pid=$!
 
-echo "XR teleop stack ($xr_device) is starting. In this terminal: r=start/resume, s=record start/stop, q=stop and exit."
+echo "XR teleop stack ($xr_device $xr_input) is starting. In this terminal: r=start/resume, s=record start/stop, q=stop and exit."
 echo "Teleop experiment trials: $data_root/path_wrist_experiment_NNN/"
 echo "Dex1-1 is controlled by the G1 bridge from PDU1 grip bits. Do not run dex1-publish at the same time."
 

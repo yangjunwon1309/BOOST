@@ -54,6 +54,10 @@ def _describe(raw: bytes, topic: str) -> dict[str, object]:
     return {
         "session": int(_last_scalar(fields, "session_id", -1)),
         "frame": int(_last_scalar(fields, "frame_index", -1)),
+        "input": (
+            "pico/controller" if "hand_landmarks_schema_version" not in fields
+            else ("galaxy/controller" if _last_scalar(fields, "xr_input_mode", 0) == 1 else "galaxy/hand")
+        ),
         "source_age_ms": source_age_ms,
         "targets_valid": targets_valid,
         "left_wrist": _wrist(fields, "left", targets_valid),
@@ -129,7 +133,7 @@ def main() -> int:
                     age = latest["source_age_ms"]
                     age_text = "n/a" if age is None else f"{age:.1f}ms"
                     state = (
-                        f"session={latest['session']} frame={latest['frame']} "
+                        f"input={latest['input']} session={latest['session']} frame={latest['frame']} "
                         f"source_age={age_text} targets_valid={int(latest['targets_valid'])} "
                         f"wrist_L={latest['left_wrist']} wrist_R={latest['right_wrist']} "
                         f"trigger_L/R={latest['left_trigger']:.2f}/{latest['right_trigger']:.2f} "

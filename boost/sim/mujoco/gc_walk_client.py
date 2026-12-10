@@ -878,6 +878,17 @@ def _report(root: Path, out: Path) -> None:
 
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "report-gray":
+        from boost.perception.dataset_config import ANALYSIS_ROOT
+        from boost.sim.mujoco.gc_walk_gray_client import OUTPUT_ROOT, _report
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("report-gray")
+        parser.add_argument("--root", type=Path, default=OUTPUT_ROOT)
+        parser.add_argument("--out", type=Path, default=ANALYSIS_ROOT / "gc_walk_gray/report.md")
+        args = parser.parse_args()
+        _report(args.root.expanduser().resolve(), args.out.expanduser().resolve())
+        return 0
     if len(sys.argv) > 1 and sys.argv[1] == "report":
         parser = argparse.ArgumentParser()
         parser.add_argument("report")
@@ -888,8 +899,10 @@ def main() -> int:
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
-    parser.add_argument("--policy", choices=("gc", "bc"), default="gc",
+    parser.add_argument("--scene", choices=("orange", "gray"), default="orange")
+    parser.add_argument("--policy", choices=("gc", "bc", "gc_abs"), default=None,
                         help="policy family (default: gc)")
+    parser.add_argument("--calib", choices=("mean_shift", "raw", "hybrid"), default="mean_shift")
     parser.add_argument(
         "--checkpoint", type=Path, default=None,
         help="checkpoint path; defaults to GC EMA 100k or BC EMA 25k by policy",
@@ -897,11 +910,22 @@ def main() -> int:
     args = parser.parse_args()
     if not NORM_PATH.is_file():
         raise FileNotFoundError(f"policy v2 norm is missing: {NORM_PATH}")
+    if args.scene == "gray":
+        if args.policy not in ("bc", "gc_abs"):
+            parser.error("--scene gray requires --policy bc or --policy gc_abs")
+        from boost.sim.mujoco.gc_walk_gray_client import main as gray_main
+
+        return gray_main(args)
+    if args.policy == "gc_abs":
+        parser.error("--policy gc_abs is only available with --scene gray")
+    if args.calib != "mean_shift":
+        parser.error("--calib is only configurable with --scene gray")
+    policy = args.policy or "gc"
     checkpoint = args.checkpoint
     if checkpoint is None:
-        checkpoint = GC_CHECKPOINT if args.policy == "gc" else DEFAULT_BC_CHECKPOINT
+        checkpoint = GC_CHECKPOINT if policy == "gc" else DEFAULT_BC_CHECKPOINT
     client = Client(
-        args.endpoint, DEFAULT_OUTPUT_ROOT, policy=args.policy, checkpoint_path=checkpoint,
+        args.endpoint, DEFAULT_OUTPUT_ROOT, policy=policy, checkpoint_path=checkpoint,
     )
     try:
         print("Commands: check | run [--yes] | release | quit", flush=True)

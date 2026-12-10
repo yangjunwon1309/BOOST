@@ -71,7 +71,8 @@ def _is_task_object(model: mujoco.MjModel, geom_id: int) -> bool:
     return "parcel" in body_name or "box" in body_name or "sponge" in body_name
 
 
-def _contact_rows(model: mujoco.MjModel, data: mujoco.MjData, pelvis_id: int):
+def _contact_rows(model: mujoco.MjModel, data: mujoco.MjData, pelvis_id: int,
+                  gray_flex_id: int = -1):
     root_id = int(model.body_rootid[pelvis_id])
     rows, names = [], []
     force = np.zeros(6, dtype=np.float64)
@@ -89,7 +90,14 @@ def _contact_rows(model: mujoco.MjModel, data: mujoco.MjData, pelvis_id: int):
             continue
         mujoco.mj_contactForce(model, data, index, force)
         rows.append([geom1, geom2, float(contact.dist), abs(float(force[0]))])
-        names.append([_joint_name(model, geom1), _joint_name(model, geom2)])
+        flex_ids = set(int(value) for value in getattr(contact, "flex", ()) if int(value) >= 0)
+        if gray_flex_id >= 0 and gray_flex_id in flex_ids:
+            names.append([
+                "flex:parcel_gray" if geom1 < 0 else _joint_name(model, geom1),
+                "flex:parcel_gray" if geom2 < 0 else _joint_name(model, geom2),
+            ])
+        else:
+            names.append([_joint_name(model, geom1), _joint_name(model, geom2)])
     return np.asarray(rows, dtype=np.float64).reshape(-1, 4), names
 
 
@@ -125,13 +133,48 @@ def _contact_metrics(model: mujoco.MjModel, data: mujoco.MjData,
     return count, finger_force, other_force, other_names
 
 
-def _snapshot(model, data, mode, dreamwaq_mode_name, keyboard_cmd, pelvis_id):
-    contacts, contact_names = _contact_rows(model, data, pelvis_id)
+def _gray_contact_metrics(model: mujoco.MjModel, data: mujoco.MjData,
+                          pelvis_id: int, finger_ids: set[int], flex_id: int):
+    root_id = int(model.body_rootid[pelvis_id])
+    count, finger_force = 0, 0.0
+    other_force, other_names = 0.0, None
+    force = np.zeros(6, dtype=np.float64)
+    for index in range(data.ncon):
+        contact = data.contact[index]
+        flex_ids = {int(value) for value in getattr(contact, "flex", ()) if int(value) >= 0}
+        if flex_id not in flex_ids:
+            continue
+        bodies = [int(model.geom_bodyid[int(geom)]) if int(geom) >= 0 else -1
+                  for geom in (contact.geom1, contact.geom2)]
+        robot_bodies = [body for body in bodies if body >= 0
+                        and int(model.body_rootid[body]) == root_id]
+        if not robot_bodies:
+            continue
+        robot_body = robot_bodies[0]
+        mujoco.mj_contactForce(model, data, index, force)
+        normal = abs(float(force[0]))
+        names = [
+            "flex:parcel_gray" if int(geom) < 0 else _joint_name(model, int(geom))
+            for geom in (contact.geom1, contact.geom2)
+        ]
+        if robot_body in finger_ids:
+            count += 1
+            finger_force = max(finger_force, normal)
+        elif normal > other_force:
+            other_force = normal
+            other_names = names
+    return count, finger_force, other_force, other_names
+
+
+def _snapshot(model, data, mode, dreamwaq_mode_name, keyboard_cmd, pelvis_id, *,
+              scene="orange", gray_flex_id=-1):
+    contacts, contact_names = _contact_rows(model, data, pelvis_id, gray_flex_id)
     return encode_message(
         {
             "ok": True,
             "sim_time": float(data.time),
             "mode": mode,
+            "scene": scene,
             "dreamwaq_mode": dreamwaq_mode_name,
             "keyboard_cmd": np.asarray(keyboard_cmd, dtype=float).tolist(),
             "contact_names": contact_names,
@@ -143,8 +186,14 @@ def _snapshot(model, data, mode, dreamwaq_mode_name, keyboard_cmd, pelvis_id):
 def run(args, repo_root: Path) -> int:
     if args.controller != "dreamwaq":
         raise ValueError("--gc-eval-episode requires --controller dreamwaq")
-    if not 0 <= int(args.gc_eval_episode) < 16:
-        raise ValueError("--gc-eval-episode must be in [0, 15]")
+    scene = str(getattr(args, "gc_eval_scene", "orange"))
+    if scene not in ("orange", "gray"):
+        raise ValueError("--gc-eval-scene must be orange or gray")
+    seed = int(getattr(args, "gc_eval_seed", 0))
+    if scene == "orange" and (args.gc_eval_episode is None or not 0 <= int(args.gc_eval_episode) < 16):
+        raise ValueError("orange --gc-eval-episode must be in [0, 15]")
+    if scene == "gray" and args.gc_eval_episode is not None:
+        raise ValueError("--gc-eval-episode is not used with --gc-eval-scene gray")
     with args.config.open("r", encoding="utf-8") as stream:
         sim_config = yaml.safe_load(stream)
     hand_config_path = repo_root / sim_config["hand_config"]
@@ -176,9 +225,11 @@ def run(args, repo_root: Path) -> int:
     if receipt.get("backpack_enabled") is not True:
         raise ValueError("DreamWaQ export is not marked as backpack-trained")
 
-    states = load_initial_states()
-    state = states[int(args.gc_eval_episode)]
-    model, contact_record = compile_walk_model()
+    state = None
+    if scene == "orange":
+        states = load_initial_states()
+        state = states[int(args.gc_eval_episode)]
+    model, contact_record = compile_walk_model(scene=scene)
     model.opt.timestep = PHYSICS_DT
     data = mujoco.MjData(model)
     data.qpos[:7] = [0.0, 0.0, float(args.initial_height or sim_config.get("initial_height", .793)), 1, 0, 0, 0]
@@ -194,15 +245,26 @@ def run(args, repo_root: Path) -> int:
     _, left_qpos, left_dof = _joint_addresses(model, ("left_dex1_finger_joint_1", "left_dex1_finger_joint_2"))
     _, right_qpos, right_dof = _joint_addresses(model, ("right_dex1_finger_joint_1", "right_dex1_finger_joint_2"))
     data.qpos[np.r_[left_qpos, right_qpos]] = stroke.open_m
-    parcel_joint = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "parcel_orange_free"))
-    if parcel_joint < 0:
-        raise RuntimeError("walk model has no parcel_orange_free joint")
-    parcel_qpos = int(model.jnt_qposadr[parcel_joint])
-    parcel_quat = np.zeros(4, dtype=np.float64)
-    mujoco.mju_mat2Quat(parcel_quat, state.T_world_parcel[:3, :3].flatten())
-    data.qpos[parcel_qpos:parcel_qpos + 7] = np.r_[state.T_world_parcel[:3, 3], parcel_quat]
-    mujoco.mj_forward(model, data)
-    scene_objects = EpisodeObjects.from_current(model, data)
+    gray_flex_id = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_FLEX, "parcel_gray"))
+    if scene == "gray":
+        if gray_flex_id < 0:
+            raise RuntimeError("gray walk model has no parcel_gray flex")
+        EpisodeObjects(model, data, None, gray_flex_id=gray_flex_id,
+                       gray_rng=np.random.default_rng(seed))
+        mujoco.mj_forward(model, data)
+        scene_objects = EpisodeObjects.from_current(model, data)
+        parcel_joint = -1
+        parcel_qpos = -1
+    else:
+        parcel_joint = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "parcel_orange_free"))
+        if parcel_joint < 0:
+            raise RuntimeError("walk model has no parcel_orange_free joint")
+        parcel_qpos = int(model.jnt_qposadr[parcel_joint])
+        parcel_quat = np.zeros(4, dtype=np.float64)
+        mujoco.mju_mat2Quat(parcel_quat, state.T_world_parcel[:3, :3].flatten())
+        data.qpos[parcel_qpos:parcel_qpos + 7] = np.r_[state.T_world_parcel[:3, 3], parcel_quat]
+        mujoco.mj_forward(model, data)
+        scene_objects = EpisodeObjects.from_current(model, data)
     actuator_map = _actuator_by_joint(model)
     body_ids, _, _ = _joint_addresses(model, BODY_JOINTS)
     body_actuators = np.asarray([actuator_map[int(joint)] for joint in body_ids], dtype=int)
@@ -214,7 +276,8 @@ def run(args, repo_root: Path) -> int:
     right_actuator = actuator_map[right_ids[0]]
     torso_id = _id(model, mujoco.mjtObj.mjOBJ_BODY, "torso_link")
     pelvis_id = _id(model, mujoco.mjtObj.mjOBJ_BODY, "pelvis")
-    parcel_id = _id(model, mujoco.mjtObj.mjOBJ_BODY, "parcel_orange")
+    parcel_id = _id(model, mujoco.mjtObj.mjOBJ_BODY,
+                    "parcel_gray_origin" if scene == "gray" else "parcel_orange")
     finger_ids = {
         _id(model, mujoco.mjtObj.mjOBJ_BODY, name)
         for name in ("right_dex1_finger_link_1", "right_dex1_finger_link_2")
@@ -268,15 +331,32 @@ def run(args, repo_root: Path) -> int:
     release_start_time = None
     release_duration = 3.0
     start_wall = time.monotonic()
-    reference = state.T_world_base
-    reference_yaw = math.atan2(reference[1, 0], reference[0, 0])
-    print(
-        f"[GC walk sim] K={args.gc_eval_episode} trial={state.trial} split={state.split} "
-        f"data_pelvis_xy_yaw=({reference[0,3]:.4f},{reference[1,3]:.4f},{reference_yaw:.4f}) "
-        f"model_signature={model_signature(model)} endpoint={endpoint}", flush=True,
-    )
+    if scene == "orange":
+        reference = state.T_world_base
+        reference_yaw = math.atan2(reference[1, 0], reference[0, 0])
+        print(
+            f"[GC walk sim] K={args.gc_eval_episode} trial={state.trial} split={state.split} "
+            f"data_pelvis_xy_yaw=({reference[0,3]:.4f},{reference[1,3]:.4f},{reference_yaw:.4f}) "
+            f"model_signature={model_signature(model)} endpoint={endpoint}", flush=True,
+        )
+    else:
+        print(
+            f"[GC walk sim] scene=gray seed={seed} start=origin "
+            f"model_signature={model_signature(model)} endpoint={endpoint}", flush=True,
+        )
     print("[GC walk sim] starting in HOLD with all 14 arm joints at 0 rad; run from the client to infer, or release to enable keyboard teleop.", flush=True)
-    print(f"[GC walk sim] soft_contact={contact_record['profile']} changed_geoms={len(contact_record['changed_geoms'])}", flush=True)
+    if scene == "gray":
+        print(
+            "[GC walk sim] native gray contact settings unchanged; "
+            f"recorded finger pads={len(contact_record['right_finger_pad_values'])} "
+            "and parcel flex properties.",
+            flush=True,
+        )
+    else:
+        print(
+            f"[GC walk sim] soft_contact={contact_record['profile']} "
+            f"changed_geoms={len(contact_record['changed_geoms'])}", flush=True,
+        )
 
     viewer = None
     if not args.headless:
@@ -379,8 +459,15 @@ def run(args, repo_root: Path) -> int:
 
     def snapshot():
         cmd, _, _ = keyboard.command() if mode == "NORMAL" else (np.zeros(3), 0.5, 0)
-        payload, arrays = decode_message(_snapshot(model, data, mode, dreamwaq_mode_name, cmd, pelvis_id))
-        payload.update({"episode": int(args.gc_eval_episode), "trial": state.trial, "split": state.split})
+        payload, arrays = decode_message(_snapshot(
+            model, data, mode, dreamwaq_mode_name, cmd, pelvis_id,
+            scene=scene, gray_flex_id=gray_flex_id,
+        ))
+        if scene == "gray":
+            payload.update({"episode": seed, "scene": "gray"})
+        else:
+            payload.update({"episode": int(args.gc_eval_episode), "trial": state.trial,
+                            "split": state.split, "scene": "orange"})
         return encode_message(payload, arrays)
 
     def handle_request(frames: list[bytes]) -> list[bytes]:
@@ -389,9 +476,12 @@ def run(args, repo_root: Path) -> int:
         request, arrays = decode_message(frames)
         op = request.get("command")
         if op == "hello":
-            reply = {"ok": True, "episode": args.gc_eval_episode, "trial": state.trial,
-                     "split": state.split, "model_signature": model_signature(model),
-                     "timestep": float(model.opt.timestep), "mode": mode}
+            reply = {"ok": True, "episode": seed if scene == "gray" else args.gc_eval_episode,
+                     "scene": scene, "model_signature": model_signature(model),
+                     "timestep": float(model.opt.timestep), "mode": mode,
+                     "contact_configuration": contact_record}
+            if scene == "orange":
+                reply.update({"trial": state.trial, "split": state.split})
             return encode_message(reply)
         if op == "snapshot":
             return snapshot()
@@ -432,7 +522,12 @@ def run(args, repo_root: Path) -> int:
                 advance_one()
                 z_min = min(z_min, float(data.qpos[2]))
                 z_max = max(z_max, float(data.qpos[2]))
-                n, nf, no, names = _contact_metrics(model, data, pelvis_id, finger_ids, parcel_id)
+                if scene == "gray":
+                    n, nf, no, names = _gray_contact_metrics(
+                        model, data, pelvis_id, finger_ids, gray_flex_id,
+                    )
+                else:
+                    n, nf, no, names = _contact_metrics(model, data, pelvis_id, finger_ids, parcel_id)
                 finger_n = max(finger_n, n)
                 finger_force = max(finger_force, nf)
                 if no > other_force:

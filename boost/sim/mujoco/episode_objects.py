@@ -7,11 +7,11 @@ import numpy as np
 class EpisodeObjects:
     def __init__(
         self, model: mujoco.MjModel, data: mujoco.MjData, spawn: dict | None,
-        *, gray_flex_id: int = -1,
+        *, gray_flex_id: int = -1, gray_rng: np.random.Generator | None = None,
     ):
         mujoco.mj_kinematics(model, data)
         if gray_flex_id >= 0:
-            self._spawn_gray(model, data, gray_flex_id)
+            self._spawn_gray(model, data, gray_flex_id, gray_rng)
         elif spawn is not None:
             self._spawn_orange(model, data, spawn)
 
@@ -61,7 +61,10 @@ class EpisodeObjects:
         )
 
     @staticmethod
-    def _spawn_gray(model: mujoco.MjModel, data: mujoco.MjData, flex_id: int) -> None:
+    def _spawn_gray(
+        model: mujoco.MjModel, data: mujoco.MjData, flex_id: int,
+        rng: np.random.Generator | None = None,
+    ) -> None:
         start = int(model.flex_vertadr[flex_id])
         stop = start + int(model.flex_vertnum[flex_id])
         node_bodies = model.flex_vertbodyid[start:stop]
@@ -77,7 +80,8 @@ class EpisodeObjects:
         wall_right = wall.xpos[1] - wall_half_width
         table = data.geom("tabletop")
         table_top = table.xpos[2] + table.xmat.reshape(3, 3)[2, 2] * model.geom("tabletop").size[2]
-        gap = np.random.default_rng().uniform(0.10, 0.25)
+        rng = rng or np.random.default_rng()
+        gap = rng.uniform(0.10, 0.25)
         shift = np.array([
             box[0] - origin[0],
             wall_right - gap - vertices[:, 1].max(),

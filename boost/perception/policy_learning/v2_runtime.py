@@ -217,7 +217,9 @@ def gc_act(obs: Mapping[str, object], state: Mapping[str, object],
 
 
 def gc_abs_act(obs: Mapping[str, object], state: Mapping[str, object],
-               calibration: str | Mapping[str, object] | None = None) -> dict:
+               calibration: str | Mapping[str, object] | None = None, *,
+               policy_model: ConditionalFlowVectorField | None = None,
+               device: torch.device | None = None) -> dict:
     """Return five interpolated arm commands for an absolute pose+grip target."""
     if calibration is None:
         calib_mode = "mean_shift"
@@ -244,8 +246,12 @@ def gc_abs_act(obs: Mapping[str, object], state: Mapping[str, object],
                        else np.zeros(7, dtype=np.float32))
     condition = np.concatenate((state_normalized, mprev * zhat_normalized,
                                 np.asarray([mprev], dtype=np.float32))).astype(np.float32)
-    model, device = _load_policy("gc_abs")
-    normalized_goal = _sample(model, condition, device)
+    if policy_model is None:
+        model, selected_device = _load_policy("gc_abs")
+    else:
+        model = policy_model
+        selected_device = device or next(model.parameters()).device
+    normalized_goal = _sample(model, condition, selected_device)
     goal = normalized_goal * norm["abs_std"] + norm["abs_mean"]
     from .v2_absolute import transform_from_absolute
 
@@ -266,6 +272,8 @@ def gc_abs_act(obs: Mapping[str, object], state: Mapping[str, object],
         "commands": commands, "absolute_goal": goal.astype(np.float32),
         "target_transform": target_transform, "T_goal": target_transform,
         "ik_failed": bool(solution.failed), "ik_iterations": int(solution.iterations),
+        "ik_position_error_m": float(solution.position_error_m),
+        "ik_rotation_error_rad": float(solution.rotation_error_rad),
     }
 
 

@@ -7,7 +7,7 @@ EXTRA_PYTHON="/home/yjw/.cache/boost-sim-eval-v3/site-packages"
 PIXI_ENV="/home/yjw/.cache/boost-sim-eval-v3/.pixi/envs/default/bin"
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]}" >&2
+  echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--camera-preview]|client-gray --policy {bc,gc_abs} [options]|report-gray}" >&2
   exit 2
 fi
 action="$1"
@@ -80,8 +80,79 @@ case "${action}" in
   report)
     exec "${PYTHON}" -m boost.sim.mujoco.gc_walk_client report "$@"
     ;;
+  sim-gray)
+    seed=0
+    sim_args=()
+    while (($#)); do
+      case "$1" in
+        --seed)
+          if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
+            echo "usage: $0 sim-gray [--seed N] [--camera-preview]" >&2
+            exit 2
+          fi
+          seed="$2"
+          shift 2
+          ;;
+        --camera-preview)
+          sim_args+=(--camera-preview)
+          shift
+          ;;
+        *)
+          echo "usage: $0 sim-gray [--seed N] [--camera-preview]" >&2
+          exit 2
+          ;;
+      esac
+    done
+    if [[ "${BOOST_GC_WALK_HEADLESS:-0}" == "1" ]]; then
+      sim_args+=(--headless)
+    fi
+    unset MUJOCO_GL
+    memory_max_bytes="$((available_kib * 1024 * 25 / 100))"
+    systemd-run --user --scope \
+      --unit="boost-gc-walk-gray-sim-$(date +%s)" \
+      -p "MemoryMax=${memory_max_bytes}" \
+      -p "CPUQuota=200%" \
+      env BOOST_DATASET=gray OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
+      PYTHONUNBUFFERED=1 PYTHONPATH="${PYTHONPATH}" PATH="${PATH}" \
+      "${PYTHON}" -m boost.sim.mujoco.run_dds_sim \
+      --controller dreamwaq --dreamwaq-device cpu \
+      --gc-eval-scene gray --gc-eval-seed "${seed}" "${sim_args[@]}"
+    ;;
+  client-gray)
+    client_args=(--scene gray "$@")
+    policy_set=0
+    for value in "$@"; do
+      if [[ "${value}" == "--policy" ]]; then
+        policy_set=1
+        break
+      fi
+    done
+    if (( ! policy_set )); then
+      echo "usage: $0 client-gray --policy {bc,gc_abs} [--checkpoint P] [--calib M]" >&2
+      exit 2
+    fi
+    memory_max_bytes="$((available_kib * 1024 * 55 / 100))"
+    export MUJOCO_GL=egl
+    export BOOST_SIM_EVAL_MEMORY_MAX_BYTES="${memory_max_bytes}"
+    client_env=("BOOST_DATASET=gray")
+    if [[ -n "${BOOST_GC_WALK_OUTPUT_DIR:-}" ]]; then
+      client_env+=("BOOST_GC_WALK_OUTPUT_DIR=${BOOST_GC_WALK_OUTPUT_DIR}")
+    fi
+    systemd-run --user --scope \
+      --unit="boost-gc-walk-gray-client-$(date +%s)" \
+      -p "MemoryMax=${memory_max_bytes}" \
+      -p "CPUQuota=200%" \
+      env OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
+      MUJOCO_GL=egl PYTHONUNBUFFERED=1 PYTHONPATH="${PYTHONPATH}" PATH="${PATH}" \
+      BOOST_SIM_EVAL_MEMORY_MAX_BYTES="${memory_max_bytes}" \
+      "${client_env[@]}" \
+      "${PYTHON}" -m boost.sim.mujoco.gc_walk_client "${client_args[@]}"
+    ;;
+  report-gray)
+    exec env BOOST_DATASET=gray "${PYTHON}" -m boost.sim.mujoco.gc_walk_client report-gray "$@"
+    ;;
   *)
-    echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]}" >&2
+    echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--camera-preview]|client-gray --policy {bc,gc_abs} [options]|report-gray}" >&2
     exit 2
     ;;
 esac

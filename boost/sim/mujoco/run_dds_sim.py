@@ -297,6 +297,14 @@ def parse_args() -> argparse.Namespace:
         help="run the v4 keyboard-walk simulator endpoint for one first-open trajectory",
     )
     parser.add_argument(
+        "--gc-eval-scene", choices=("orange", "gray"), default="orange",
+        help="walk evaluation scene (gray uses a seeded parcel spawn and no recorded episode)",
+    )
+    parser.add_argument(
+        "--gc-eval-seed", type=int, default=0,
+        help="gray walk scene parcel spawn seed",
+    )
+    parser.add_argument(
         "--gc-endpoint", default="tcp://127.0.0.1:5591",
         help="ZMQ REP endpoint used by the v4 GC walk client",
     )
@@ -335,9 +343,9 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    if args.gc_eval_episode is not None:
+    if args.gc_eval_scene == "gray" or args.gc_eval_episode is not None:
         if args.controller != "dreamwaq":
-            raise ValueError("--gc-eval-episode requires explicit --controller dreamwaq")
+            raise ValueError("GC walk evaluation requires explicit --controller dreamwaq")
         from boost.sim.mujoco.gc_walk_sim import run as run_gc_walk_sim
 
         return run_gc_walk_sim(args, ROOT)

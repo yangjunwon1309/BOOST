@@ -29,6 +29,7 @@ SIM_EVAL_ROOT = PREP_ROOT / "sim_eval_v2"
 ADAPTATION_ROOT = Path("/home/yjw/data/boost/sim_real_check/adaptation")
 PAIRS_PATH = ADAPTATION_ROOT / "pairs.json"
 SCENE_PATH = REPO / "boost/sim/mujoco/scene_29dof_with_dex1_box_parcel.xml"
+GRAY_SCENE_PATH = REPO / "boost/sim/mujoco/scene_29dof_with_dex1_box_parcel_gray.xml"
 ROBOT_XML_PATH = REPO / "boost/sim/mujoco/g1_29dof_with_dex1.xml"
 ROBOT_URDF_PATH = REPO / "assets/robot/g1_29dof_with_dex1.urdf"
 OBJECTS_PATH = REPO / "configs/perception/objects.yaml"
@@ -302,7 +303,9 @@ def load_initial_states() -> list[InitialState]:
     ]
 
 
-def _write_compile_xml(freeze_body: bool = True) -> tuple[Path, Path, list[str]]:
+def _write_compile_xml(
+    freeze_body: bool = True, *, scene_path: Path = SCENE_PATH,
+) -> tuple[Path, Path, list[str]]:
     robot_tree = ET.parse(ROBOT_XML_PATH)
     robot_root = robot_tree.getroot()
     # Older worktrees do not have these policy cameras in the tracked robot XML;
@@ -380,14 +383,15 @@ def _write_compile_xml(freeze_body: bool = True) -> tuple[Path, Path, list[str]]
             "relpose": "0 0 0 1 0 0 0",
         })
 
-    scene_tree = ET.parse(SCENE_PATH)
+    scene_path = Path(scene_path).resolve()
+    scene_tree = ET.parse(scene_path)
     scene_root = scene_tree.getroot()
     robot_temp = None
     scene_temp = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="wb", suffix=".xml", prefix="sim_eval_v2_robot_",
-            dir=SCENE_PATH.parent, delete=False,
+            dir=scene_path.parent, delete=False,
         ) as stream:
             robot_temp = Path(stream.name)
             robot_tree.write(stream, encoding="utf-8", xml_declaration=True)
@@ -399,7 +403,7 @@ def _write_compile_xml(freeze_body: bool = True) -> tuple[Path, Path, list[str]]
             raise RuntimeError("scene XML does not include the expected G1 Dex1 model")
         with tempfile.NamedTemporaryFile(
             mode="wb", suffix=".xml", prefix="sim_eval_v2_scene_",
-            dir=SCENE_PATH.parent, delete=False,
+            dir=scene_path.parent, delete=False,
         ) as stream:
             scene_temp = Path(stream.name)
             scene_tree.write(stream, encoding="utf-8", xml_declaration=True)
@@ -413,6 +417,41 @@ def _write_compile_xml(freeze_body: bool = True) -> tuple[Path, Path, list[str]]
 
 
 def configure_contact_model(model: mj.MjModel, profile: str) -> dict:
+    if profile == "gray_native":
+        finger_pad_names = ("right_dex1_finger_pad_1", "right_dex1_finger_pad_2")
+        finger_pads = []
+        for name in finger_pad_names:
+            geom_id = int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, name))
+            if geom_id < 0:
+                raise RuntimeError(f"gray-native model is missing contact geom {name}")
+            finger_pads.append({
+                "name": name,
+                "condim": int(model.geom_condim[geom_id]),
+                "friction": model.geom_friction[geom_id].astype(float).tolist(),
+                "solref": model.geom_solref[geom_id].astype(float).tolist(),
+                "solimp": model.geom_solimp[geom_id].astype(float).tolist(),
+                "margin": float(model.geom_margin[geom_id]),
+                "radius": None,
+            })
+        flex_id = int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_FLEX, "parcel_gray"))
+        if flex_id < 0:
+            raise RuntimeError("gray-native model has no parcel_gray flex")
+        flex_values = {}
+        for name, values in (
+            ("condim", model.flex_condim), ("friction", model.flex_friction),
+            ("solref", model.flex_solref), ("solimp", model.flex_solimp),
+            ("margin", model.flex_margin), ("radius", model.flex_radius),
+        ):
+            value = np.asarray(values[flex_id])
+            flex_values[name] = value.astype(float).tolist() if value.ndim else float(value)
+        return {
+            "profile": "gray_native", "mutated": False,
+            "cone": "elliptic" if model.opt.cone == mj.mjtCone.mjCONE_ELLIPTIC else "pyramidal",
+            "noslip_iterations": int(model.opt.noslip_iterations),
+            "right_finger_pad_values": finger_pads,
+            "parcel_gray_flex_id": flex_id,
+            "parcel_gray_flex_values": flex_values,
+        }
     if profile not in ("v0", "soft"):
         raise ValueError(f"unknown contact profile: {profile}")
     changed = []
@@ -465,8 +504,13 @@ def configure_contact_model(model: mj.MjModel, profile: str) -> dict:
             "cone": cone, "noslip_iterations": int(model.opt.noslip_iterations)}
 
 
-def compile_model(profile: str, freeze_body: bool = True) -> tuple[mj.MjModel, dict, list[str]]:
-    scene_temp, robot_temp, locked_joints = _write_compile_xml(freeze_body=freeze_body)
+def compile_model(
+    profile: str, freeze_body: bool = True, *, scene_path: Path = SCENE_PATH,
+) -> tuple[mj.MjModel, dict, list[str]]:
+    scene_path = Path(scene_path).resolve()
+    scene_temp, robot_temp, locked_joints = _write_compile_xml(
+        freeze_body=freeze_body, scene_path=scene_path,
+    )
     try:
         model = mj.MjModel.from_xml_path(str(scene_temp))
     finally:
@@ -487,9 +531,15 @@ def compile_model(profile: str, freeze_body: bool = True) -> tuple[mj.MjModel, d
     return model, contact, locked_joints
 
 
-def compile_walk_model() -> tuple[mj.MjModel, dict]:
-    """Compile the v4 soft-contact scene without the v3 evaluation weld/locks."""
-    model, contact, locked_joints = compile_model("soft", freeze_body=False)
+def compile_walk_model(scene: str = "orange") -> tuple[mj.MjModel, dict]:
+    """Compile an orange soft-contact or gray native-contact walk scene."""
+    if scene not in ("orange", "gray"):
+        raise ValueError("scene must be orange or gray")
+    scene_path = SCENE_PATH if scene == "orange" else GRAY_SCENE_PATH
+    profile = "soft" if scene == "orange" else "gray_native"
+    model, contact, locked_joints = compile_model(
+        profile, freeze_body=False, scene_path=scene_path,
+    )
     if locked_joints:
         raise RuntimeError("walk model unexpectedly contains body-lock joints")
     equality_names = [
@@ -499,6 +549,12 @@ def compile_walk_model() -> tuple[mj.MjModel, dict]:
     if any(name.startswith("sim_eval_lock_") or name == "sim_eval_pelvis_weld"
            for name in equality_names):
         raise RuntimeError("walk model unexpectedly contains v3 evaluation equalities")
+    if scene == "gray":
+        if int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_FLEX, "parcel_gray")) < 0:
+            raise RuntimeError("gray walk model has no parcel_gray flex")
+        if any(int(model.eq_type[index]) == int(mj.mjtEq.mjEQ_WELD)
+               for index in range(model.neq)):
+            raise RuntimeError("gray walk model unexpectedly contains a weld")
     return model, contact
 
 

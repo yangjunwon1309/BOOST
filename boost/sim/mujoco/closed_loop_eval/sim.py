@@ -17,6 +17,14 @@ CLOSED_M, OPEN_M = -.020, .0245
 STROKE = (OPEN_M - CLOSED_M) / 5.4
 GRIP_EDGE_RAD = 2.7
 LOCKED_COUNT = 22
+CONTACT_SOFT = {
+    'condim': 6,
+    'friction': [1.5, 0.02, 0.002],
+    'solref': [0.02, 1.0],
+    'solimp': [0.8, 0.95, 0.003, 0.5, 2.0],
+    'margin': 0.002,
+}
+RIGHT_FINGER_GEOMS = {'right_dex1_finger_pad_1', 'right_dex1_finger_pad_2'}
 
 
 def hand_transform(data):
@@ -98,9 +106,85 @@ def make_spec(base):
     return spec
 
 
+def _geom_contact_values(model, geom_id):
+    return {
+        'condim': int(model.geom_condim[geom_id]),
+        'friction': model.geom_friction[geom_id].tolist(),
+        'solref': model.geom_solref[geom_id].tolist(),
+        'solimp': model.geom_solimp[geom_id].tolist(),
+        'margin': float(model.geom_margin[geom_id]),
+    }
+
+
+def configure_contact(model, contact):
+    if contact not in ('v0', 'soft'):
+        raise ValueError(f'Unknown contact mode: {contact}')
+    cone_before = int(model.opt.cone)
+    noslip_before = int(model.opt.noslip_iterations)
+    integrator_before = int(model.opt.integrator)
+    enableflags_before = int(model.opt.enableflags)
+    parcel_body = model.body('parcel_orange').id
+    parcel_geoms = [i for i in range(model.ngeom) if model.geom_bodyid[i] == parcel_body
+                    and model.geom(i).name.startswith('parcel_orange_col')]
+    finger_geoms = [model.geom(name).id for name in sorted(RIGHT_FINGER_GEOMS)]
+    if len(parcel_geoms) != 24 or len(finger_geoms) != 2:
+        raise RuntimeError(f'Expected 24 parcel and two right Dex1 finger collision geoms; '
+                           f'found {len(parcel_geoms)} and {len(finger_geoms)}')
+    changed = []
+    for geom_id in (*parcel_geoms, *finger_geoms):
+        name = model.geom(geom_id).name
+        before = _geom_contact_values(model, geom_id)
+        if contact == 'soft':
+            model.geom_condim[geom_id] = CONTACT_SOFT['condim']
+            model.geom_friction[geom_id] = CONTACT_SOFT['friction']
+            model.geom_solref[geom_id] = CONTACT_SOFT['solref']
+            model.geom_solimp[geom_id] = CONTACT_SOFT['solimp']
+            model.geom_margin[geom_id] = CONTACT_SOFT['margin']
+        after = _geom_contact_values(model, geom_id)
+        changed.append({'name': name, 'before': before, 'after': after})
+    if contact == 'soft':
+        model.opt.cone = mj.mjtCone.mjCONE_ELLIPTIC
+        model.opt.noslip_iterations = 3
+        primal_flag = getattr(mj.mjtEnableBit, 'mjENBL_PRIMALNOSLIP', None)
+        if primal_flag is None:
+            raise RuntimeError('Soft contact with the box sponge flex requires MuJoCo 4.1+ '
+                               'for primal NoSlip under the discrete integrator')
+        if model.opt.solver not in (mj.mjtSolver.mjSOL_NEWTON, mj.mjtSolver.mjSOL_CG):
+            model.opt.solver = mj.mjtSolver.mjSOL_NEWTON
+        model.opt.enableflags |= int(primal_flag)
+    jaw = model.actuator('right_dex1_motor').id
+    parcel = model.body('parcel_orange').id
+    return {
+        'mode': contact,
+        'global': {
+            'cone_before': cone_before,
+            'cone_after': int(model.opt.cone),
+            'noslip_iterations_before': noslip_before,
+            'noslip_iterations_after': int(model.opt.noslip_iterations),
+            'integrator_before': integrator_before,
+            'integrator_after': int(model.opt.integrator),
+            'solver': int(model.opt.solver),
+            'enableflags_before': enableflags_before,
+            'enableflags_after': int(model.opt.enableflags),
+            'primal_noslip': bool(contact == 'soft'),
+        },
+        'parcel_mass_kg': float(model.body_mass[parcel]),
+        'parcel_inertia_kg_m2': model.body_inertia[parcel].tolist(),
+        'parcel_inertial_pos_m': model.body_ipos[parcel].tolist(),
+        'right_dex1_actuator': {
+            'name': 'right_dex1_motor',
+            'kp': float(model.actuator_gainprm[jaw, 0]),
+            'forcerange': model.actuator_forcerange[jaw].tolist(),
+            'ctrlrange': model.actuator_ctrlrange[jaw].tolist(),
+        },
+        'changed_geoms': changed,
+    }
+
+
 class Scene:
-    def __init__(self, base):
+    def __init__(self, base, contact='v0'):
         self.model = make_spec(base).compile()
+        self.contact_report = configure_contact(self.model, contact)
         self.data = mj.MjData(self.model)
         self.renderer = None
         self.substeps = round(DT/self.model.opt.timestep)

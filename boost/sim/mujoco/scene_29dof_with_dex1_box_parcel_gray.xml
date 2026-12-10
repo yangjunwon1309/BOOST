@@ -1,0 +1,13 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mujoco model="g1_29dof_dex1_box_parcel_gray">
+  <include file="g1_29dof_with_dex1.xml" />
+  <option timestep="0.002" integrator="discrete" gravity="0 0 -9.81" />
+  <statistic center="0.62 0 0.67" extent="1.7" />
+  <visual>
+    <global azimuth="136" elevation="-22" offwidth="960" offheight="960" />
+    <headlight ambient="0.45 0.45 0.45" diffuse="0.55 0.55 0.55" specular="0 0 0" />
+  </visual>
+  <include file="assets/box_parcel_room/world.xml" />
+  <include file="assets/parcel_gray/parcel_gray.xml" />
+  <include file="assets/parcel_gray/parcel_gray_film.xml" />
+</mujoco>

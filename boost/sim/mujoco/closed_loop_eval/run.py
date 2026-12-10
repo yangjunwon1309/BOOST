@@ -44,14 +44,14 @@ class Video:
             self.temp.replace(self.path)
 
 
-def worker(conn,base):
+def worker(conn,base,contact):
     try:
         import cv2
         from scipy.spatial.transform import Rotation
         from boost.perception.policy_learning.ik import G1Dex1Model
         from .sim import GRIP_EDGE_RAD,Scene
         cv2.setNumThreads(1)
-        scene=Scene(base)
+        scene=Scene(base,contact)
         kin=G1Dex1Model()
         plan=None
         while True:
@@ -119,7 +119,7 @@ def worker(conn,base):
                 if video:
                     video.close(save=True)
                     video=None
-                result={k:job[k] for k in ('policy','checkpoint','mode','video','signature')}
+                result={k:job[k] for k in ('policy','checkpoint','mode','video','signature','contact')}
                 result.update(trial=job['initial']['trial'],split=job['initial']['split'],
                               pair_id=job['initial']['pair_id'],status=status,steps=len(q_delta),
                               duration_s=len(q_delta)*DT,grasp=scene.grasp,transport=scene.transport,
@@ -154,7 +154,7 @@ def pss_mib(pids):
 
 
 def configurations(steps):
-    return [(kind,step,'mean_shift') for kind in ('bc','gc') for step in steps]+[
+    return [(kind,step,'mean_shift') for step in steps for kind in ('bc','gc')]+[
         ('bc',25_000,'raw'),('gc',100_000,'raw')
     ]
 
@@ -164,7 +164,7 @@ def case_paths(folder,kind,step,mode,trial):
     return folder/'episodes'/f'{name}.json',folder/'videos'/f'{name}.mp4'
 
 
-def run(workers,limit=None):
+def run(workers,limit=None,contact='v0'):
     from .inputs import HardCheckError, INPUT, OUTPUT, POLICY, STEPS, preflight_files
     from .policy import Policy
     from .sim import fk_check
@@ -173,6 +173,8 @@ def run(workers,limit=None):
     identity=json.loads((OUTPUT/'identity.json').read_text())
     if not identity['passed']:
         raise HardCheckError('The four-row v2 identity gate has not passed')
+    if contact not in ('v0','soft'):
+        raise ValueError(f'Unknown contact mode: {contact}')
     initials=json.loads((OUTPUT/'initial_conditions.json').read_text())
     base=json.loads((INPUT/'live_base.json').read_text())
     fk=fk_check(initials[0]['q29'])
@@ -180,11 +182,15 @@ def run(workers,limit=None):
     if not fk['passed']:
         raise HardCheckError(f'MuJoCo to Pinocchio FK exceeds the limits: {fk}')
     print('Hard FK gate',fk,flush=True)
+    contact_probe=Scene(base,contact)
+    contact_settings=contact_probe.contact_report
+    del contact_probe
+    write_json(OUTPUT/'contact_settings.json',contact_settings)
     for part in ('episodes','videos'):
         (OUTPUT/part).mkdir(exist_ok=True)
     video_ids={next(i['trial'] for i in initials if i['split']==split) for split in ('train','held_out')}
     signature=hashlib.sha256(json.dumps(
-        dict(hashes=hashes,base=base,initials=initials,dt=DT,max_ticks=MAX_TICKS),
+        dict(hashes=hashes,base=base,initials=initials,dt=DT,max_ticks=MAX_TICKS,contact=contact),
         sort_keys=True,
     ).encode()).hexdigest()
     pending=[]
@@ -201,13 +207,14 @@ def run(workers,limit=None):
                     skipped+=1
                     continue
             group.append((dst,dict(policy=kind,checkpoint=step,mode=mode,initial=initial,signature=signature,
+                                   contact=contact,
                                    video=str(video) if mode=='mean_shift' and initial['trial'] in video_ids else None)))
         if group:
             pending.append(((kind,step,mode),group))
     print(f'Completed {skipped}/160 on disk; running {160-skipped}.',flush=True)
     if not pending:
         return
-    Path(OUTPUT/'run_config.json').write_text(json.dumps(dict(base=base,fk=fk,signature=signature,
+    Path(OUTPUT/'run_config.json').write_text(json.dumps(dict(base=base,fk=fk,signature=signature,contact=contact,
                                                             nominal_count=160,timestep_s=DT,max_ticks=MAX_TICKS),indent=2)+'\n')
     policy=Policy()
     context=mp.get_context('spawn')
@@ -217,7 +224,7 @@ def run(workers,limit=None):
     try:
         for _ in range(workers):
             parent,child=context.Pipe()
-            process=context.Process(target=worker,args=(child,base))
+            process=context.Process(target=worker,args=(child,base,contact))
             process.start()
             child.close()
             pool.append((parent,process))

@@ -269,7 +269,7 @@ def run_sim_proxy_evaluation() -> dict:
     input_hashes, input_sha = stage_hash(input_paths)
     metrics = _read_json(context["paths"]["metrics.json"])
     config = {
-        "pair_count": 90, "folds": metrics["folds"], "modes": list(MODES),
+        "pair_count": len(pairs), "folds": metrics["folds"], "modes": list(MODES),
         "image_feature": "sim paired pooled tokens calibrated before saved PCA; real reference is matched cached policy row",
         "policy": "v2 BC and GC ema_100000; Euler 10; paired real row state and proprio reused",
         "candidate": "dual_nolw alpha=1.5; align N64; D query nearest16; v2 valid successor and fallback",
@@ -320,8 +320,9 @@ def run_sim_proxy_evaluation() -> dict:
     node_cost = np.load(DUAL_ROOT / "a1.5/graph/node_cost.npy", allow_pickle=False).astype(np.float64)
     with np.load(GRAPH_NODES_PATH, allow_pickle=False) as saved:
         nodes = {key: saved[key].copy() for key in saved.files}
-    if len(nodes["row"]) != 6402 or a_nodes.shape != (6402, 128) or p_nodes.shape != (6402, 128):
-        raise PolicyLearningError("dual′ graph node/feature shapes differ from 6402×128")
+    expected_nodes = len(nodes["row"])
+    if a_nodes.shape != (expected_nodes, 128) or p_nodes.shape != (expected_nodes, 128):
+        raise PolicyLearningError(f"dual′ graph node/feature shapes differ from graph_train/nodes.npz: {expected_nodes}×128")
     source_global = nodes["source_global_node_id"].astype(np.int64)
     node_z_valid = node_z_valid_all[source_global].astype(bool)
     valid_nodes, _ = _successors(nodes, node_cost, node_z_valid)
@@ -509,7 +510,7 @@ def run_sim_proxy_evaluation() -> dict:
     gpu_reserved = int(torch.cuda.max_memory_reserved(device)) if device.type == "cuda" else 0
     SIM_EVAL_DIR.mkdir(parents=True, exist_ok=False)
     result = {
-        "stage": "sim_eval", "pair_count": 90, "folds": fold_ids_json,
+        "stage": "sim_eval", "pair_count": len(pairs), "folds": fold_ids_json,
         "mode_aggregate": aggregate, "fold_metrics": fold_results,
         "real_reference": "cached v2 policy row state, PCA features, and aligned features at the matched data.csv elapsed_s row",
         "gpu_device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",

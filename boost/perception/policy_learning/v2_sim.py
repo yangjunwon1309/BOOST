@@ -6,8 +6,10 @@ from pathlib import Path
 
 import numpy as np
 
+from boost.perception.dataset_config import BOOST_DATASET
+
 from .common import PolicyLearningError, read_json, sha256_file, sha256_json, write_json_once
-from .v2_common import SIM_ROOT, V2_ROOT, finish_stage, stage_hash, validate_stage
+from .v2_common import SIM_ROOT, V1_ROOT, V2_ROOT, finish_stage, stage_hash, validate_stage
 from .v2_sim_data import (
     CAMERAS, MEAN_SHIFT_TOLERANCE, POOLED_PATH, SIM_DATA_DIR,
     SIM_DATA_SUMMARY, SIM_INPUTS, _pair_input_paths, _read_json,
@@ -42,6 +44,8 @@ def _assert_sim_data_current() -> dict:
 
 
 def run_sim_calibration() -> dict:
+    if BOOST_DATASET == "gray":
+        return _run_gray_sim_calibration()
     started = time.perf_counter()
     context = _assert_sim_data_current()
     input_paths = [
@@ -104,6 +108,124 @@ def run_sim_calibration() -> dict:
         "desktop_mean_shift_tolerance": MEAN_SHIFT_TOLERANCE,
         "hard_check_mean_shift_match": all(value <= MEAN_SHIFT_TOLERANCE for value in match_diff.values()),
         "input_hashes": input_hashes, "seconds": time.perf_counter() - started,
+    }
+    write_json_once(CALIB_SUMMARY_PATH, result)
+    return finish_stage("sim_calib", input_sha, config_sha, outputs, result)
+
+
+def _cosine_distance_rows(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    left = np.asarray(left, dtype=np.float64)
+    right = np.asarray(right, dtype=np.float64)
+    denominator = np.linalg.norm(left, axis=1) * np.linalg.norm(right, axis=1)
+    if np.any(denominator <= 0.0) or not np.all(np.isfinite(denominator)):
+        raise PolicyLearningError("sim-real cosine distance received a zero or non-finite vector")
+    return 1.0 - np.sum(left * right, axis=1) / denominator
+
+
+def _apply_calibration_values(value: np.ndarray, camera: str, mode: str,
+                              params: dict[str, np.ndarray]) -> np.ndarray:
+    x = np.asarray(value, dtype=np.float32)
+    if mode == "raw":
+        return x.copy()
+    shift = params["mu_real"] - params["mu_sim"]
+    if mode == "mean_shift" or camera == "head":
+        return (x + shift).astype(np.float32)
+    e = float(params["e"][0])
+    ratio = np.clip(np.maximum(params["sigma_real"], e) /
+                    np.maximum(params["sigma_sim"], e), 0.5, 2.0)
+    matched = params["mu_real"] + ratio * (x - params["mu_sim"])
+    return (x + 0.5 * (matched - x)).astype(np.float32)
+
+
+def _run_gray_sim_calibration() -> dict:
+    started = time.perf_counter()
+    context = _assert_sim_data_current()
+    input_paths = [
+        *context["input_paths"], context["data_marker"], POOLED_PATH,
+        SIM_DATA_SUMMARY, V2_ROOT / "sim_data/pair_map.npz",
+        V1_ROOT / "split.json",
+    ]
+    input_hashes, input_sha = stage_hash(input_paths)
+    pairs = context["pairs"]
+    split = read_json(V1_ROOT / "split.json")
+    train_trials = set(map(str, split["train_trials"]))
+    with np.load(POOLED_PATH, allow_pickle=False) as saved:
+        pooled_real = saved["pooled_real"].astype(np.float32, copy=True)
+        pooled_sim = saved["pooled_sim"].astype(np.float32, copy=True)
+        static_real = saved["pooled_static_real"].astype(np.float32, copy=True)
+        static_sim = saved["pooled_static_sim"].astype(np.float32, copy=True)
+    with np.load(V2_ROOT / "sim_data/pair_map.npz", allow_pickle=False) as saved:
+        pair_trials = saved["trial_names"].astype(str)
+    if pooled_real.ndim != 3 or pooled_real.shape[1:] != (len(CAMERAS), 768) or pooled_sim.shape != pooled_real.shape:
+        raise PolicyLearningError(f"gray pair pooled feature shape mismatch: {pooled_real.shape}, {pooled_sim.shape}")
+    if static_real.ndim != 3 or static_real.shape[1:] != (len(CAMERAS), 768) or static_sim.shape != static_real.shape:
+        raise PolicyLearningError(f"gray static pooled feature shape mismatch: {static_real.shape}, {static_sim.shape}")
+    if len(pair_trials) != len(pairs) or len(pair_trials) != len(pooled_real):
+        raise PolicyLearningError("gray sim_data pair maps and pooled arrays have different counts")
+    train_mask = np.isin(pair_trials, np.asarray(sorted(train_trials)))
+    if not np.any(train_mask) or np.all(train_mask):
+        raise PolicyLearningError("gray sim calibration requires both train and held-out paired frames")
+    config = {
+        "fit_rows": "paired trials present in policy_v1 split train_trials only",
+        "fit_pair_count": int(train_mask.sum()), "held_out_pair_count": int((~train_mask).sum()),
+        "cameras": list(CAMERAS), "calibration_modes": ["raw", "mean_shift", "hybrid"],
+        "fit": "per-camera population mu/sigma on pooled float32 features",
+        "sigma_floor_e": "max(1e-5, 0.1*median(concat(sigma_real,sigma_sim)))",
+        "cosine_distance": "1 - dot(real, transformed_sim)/(norm(real)*norm(transformed_sim)); report median",
+    }
+    config_sha = sha256_json(config)
+    outputs = [PARAMS_PATH, CALIB_SUMMARY_PATH]
+    done = validate_stage("sim_calib", input_sha, config_sha, outputs)
+    if done is not None:
+        return {"stage": "sim_calib", "skipped": True, **done["result"]}
+
+    payload: dict[str, np.ndarray] = {
+        "input_sha256": np.asarray(input_sha),
+        "input_hashes_json": np.asarray(json.dumps(input_hashes, sort_keys=True)),
+        "fit_pair_count": np.asarray(int(train_mask.sum()), dtype=np.int32),
+        "fit_trial_names_json": np.asarray(json.dumps(sorted(train_trials), ensure_ascii=False)),
+    }
+    camera_summary = {}
+    for index, camera in enumerate(CAMERAS):
+        fitted = fit_pooled_calibration(pooled_real[train_mask, index], pooled_sim[train_mask, index])
+        for name in ("mu_real", "mu_sim", "sigma_real", "sigma_sim", "e"):
+            payload[f"{camera}_{name}"] = fitted[name]
+        group_masks = {
+            "train_pairs": train_mask,
+            "held_out_pairs": ~train_mask,
+        }
+        cosine = {}
+        for group, mask in group_masks.items():
+            cosine[group] = {}
+            for mode in ("raw", "mean_shift", "hybrid"):
+                transformed = _apply_calibration_values(pooled_sim[mask, index], camera, mode, fitted)
+                distances = _cosine_distance_rows(pooled_real[mask, index], transformed)
+                cosine[group][mode] = float(np.median(distances))
+        cosine["static_pairs"] = {}
+        for mode in ("raw", "mean_shift", "hybrid"):
+            transformed = _apply_calibration_values(static_sim[:, index], camera, mode, fitted)
+            distances = _cosine_distance_rows(static_real[:, index], transformed)
+            cosine["static_pairs"][mode] = float(np.median(distances))
+        e = float(fitted["e"][0])
+        sigma_ratio = np.maximum(fitted["sigma_real"], e) / np.maximum(fitted["sigma_sim"], e)
+        camera_summary[camera] = {
+            "fit_pair_count": int(train_mask.sum()),
+            "held_out_pair_count": int((~train_mask).sum()),
+            "mean_shift_l2": float(np.linalg.norm(fitted["mean_shift"].astype(np.float64))),
+            "sigma_ratio_clamped_p10_p50_p90": [float(value) for value in np.percentile(sigma_ratio, [10, 50, 90])],
+            "e": e,
+            "sim_real_cosine_distance_median": cosine,
+        }
+
+    CALIB_DIR.mkdir(parents=True, exist_ok=False)
+    with PARAMS_PATH.open("xb") as stream:
+        np.savez_compressed(stream, **payload)
+    result = {
+        "stage": "sim_calib", "fit_pair_count": int(train_mask.sum()),
+        "held_out_pair_count": int((~train_mask).sum()),
+        "static_pair_count": int(len(static_real)), "camera_summary": camera_summary,
+        "fit_trial_names": sorted(train_trials), "input_hashes": input_hashes,
+        "seconds": time.perf_counter() - started,
     }
     write_json_once(CALIB_SUMMARY_PATH, result)
     return finish_stage("sim_calib", input_sha, config_sha, outputs, result)

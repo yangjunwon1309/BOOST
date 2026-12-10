@@ -271,15 +271,15 @@ def build_report() -> str:
     commit_rows = [[line] for line in commits]
     raw = evaluation["raw_mode_equivalence"]
     hard_rows = [
-        ["state/action shape", "35082×156 / 35082×8", "pass"],
+        ["state/action shape", f"{data['row_count']}×{data['state_dim']} / {data['row_count']}×{data['action_dim']}", "pass"],
         ["label weights sum to 1", "max row tolerance 1e-6", "pass" if labels["hard_checks"]["weights_sum_to_one_1e-6"] else "fail"],
-        ["label goals finite", "31464×65×7", "pass" if labels["hard_checks"]["goals_finite"] else "fail"],
+        ["label goals finite", "×".join(map(str, labels["goal_shape"])), "pass" if labels["hard_checks"]["goals_finite"] else "fail"],
         ["BC/GC finite loss", f"NaN count 0 / 0", "pass" if all(np.isfinite(v) for v in train_losses.values()) and all(np.isfinite(v) for v in gc_losses.values()) else "fail"],
         ["raw mode equality", f"{raw['rows_checked']} max_abs_diff={raw['max_abs_diff']}", "pass" if raw["max_abs_diff"] <= raw["tolerance"] else "fail"],
         ["sim input checks", sim_status_text, "pass" if present == 4 else "fail"],
         ["sim pair/data mapping", f"{sim_data['pair_count']} pairs; mapped={sim_data['all_pair_rows_mapped']}", "pass" if sim_data["all_pair_rows_mapped"] else "fail"],
         ["sim desktop mean_shift", sim_calib["desktop_mean_shift_max_abs_difference"], "pass" if sim_calib["hard_check_mean_shift_match"] else "fail"],
-        ["sim proxy evaluation", f"{sim_eval['pair_count']} pairs; 3 modes × 4 folds", "pass" if sim_eval["pair_count"] == 90 else "fail"],
+        ["sim proxy evaluation", f"{sim_eval['pair_count']} pairs; {len(sim_eval['mode_aggregate'])} modes × {len(sim_eval['folds'])} folds", "pass" if sim_eval["pair_count"] == sim_data["pair_count"] else "fail"],
     ]
     parts = [
         "# BOOST policy learning v2",

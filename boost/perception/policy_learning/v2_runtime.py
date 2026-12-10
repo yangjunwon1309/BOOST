@@ -11,7 +11,7 @@ from boost.perception.image_graph_theia_t.common import DATA_ROOT as TRIAL_ROOT,
 from boost.perception.image_graph_theia_t.embedding import _read_image_index
 from boost.perception.image_graph_theia_t.graph_right import _link_rows, _project_pca
 
-from .common import GRAPH_ROOT, PolicyLearningError
+from .common import GRAPH_ROOT, ROOT, PolicyLearningError
 from .flow_model import ConditionalFlowVectorField, flow_sample
 from .ik import G1Dex1Model
 from .v2_common import V2_ROOT
@@ -147,12 +147,14 @@ def _load_norm() -> dict[str, np.ndarray]:
         return {key: saved[key].copy() for key in saved.files}
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=3)
 def _load_policy(policy: str) -> tuple[ConditionalFlowVectorField, torch.device]:
     if policy == "bc":
         condition_dim, action_dim = 156, 8
     elif policy == "gc":
         condition_dim, action_dim = 164, 7
+    elif policy == "gc_abs":
+        condition_dim, action_dim = 164, 10
     else:
         raise ValueError(f"unknown v2 policy: {policy}")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -212,6 +214,59 @@ def gc_act(obs: Mapping[str, object], state: Mapping[str, object],
     command = np.r_[solution.q_arm7, float(z[6])].astype(np.float32)
     return {"commands": command[None, :], "ik_failed": bool(solution.failed),
             "ik_iterations": int(solution.iterations), "target_transform": target_transform}
+
+
+def gc_abs_act(obs: Mapping[str, object], state: Mapping[str, object],
+               calibration: str | Mapping[str, object] | None = None) -> dict:
+    """Return five interpolated arm commands for an absolute pose+grip target."""
+    if calibration is None:
+        calib_mode = "mean_shift"
+    elif isinstance(calibration, str):
+        calib_mode = calibration
+    elif isinstance(calibration, Mapping):
+        calib_mode = str(calibration.get("mode", "mean_shift"))
+    else:
+        raise ValueError("calibration must be a mode string, mapping with mode, or None")
+    norm = _load_norm()
+    if norm.get("abs_mean", np.empty(0)).shape != (10,) or norm.get("abs_std", np.empty(0)).shape != (10,):
+        raise PolicyLearningError("v2 norm.npz is missing absolute goal statistics")
+    state_normalized = _state_from_pooled(obs, norm, calib_mode)
+    q_now29 = np.asarray(state["q_now29"], dtype=np.float64)
+    zhat_raw = np.asarray(state["zhat_raw"], dtype=np.float32)
+    current_command_arm = np.asarray(state["current_command_arm"], dtype=np.float64)
+    mprev = int(bool(state["mprev"]))
+    if q_now29.shape != (29,) or zhat_raw.shape != (7,) or current_command_arm.shape != (7,):
+        raise ValueError("GC abs state requires q_now29(29), zhat_raw(7), current_command_arm(7), and mprev")
+    if not (np.all(np.isfinite(q_now29)) and np.all(np.isfinite(zhat_raw))
+            and np.all(np.isfinite(current_command_arm))):
+        raise ValueError("GC abs state values must be finite")
+    zhat_normalized = ((zhat_raw - norm["z_mean"]) / norm["z_std"] if mprev
+                       else np.zeros(7, dtype=np.float32))
+    condition = np.concatenate((state_normalized, mprev * zhat_normalized,
+                                np.asarray([mprev], dtype=np.float32))).astype(np.float32)
+    model, device = _load_policy("gc_abs")
+    normalized_goal = _sample(model, condition, device)
+    goal = normalized_goal * norm["abs_std"] + norm["abs_mean"]
+    from .v2_absolute import transform_from_absolute
+
+    target_transform = transform_from_absolute(goal)
+    kinematics = G1Dex1Model()
+    solution = kinematics.ik_right_arm(q_now29, target_transform)
+    with (ROOT / "configs/hands/dex1_1.yaml").open(encoding="utf-8") as stream:
+        import yaml
+
+        hand = yaml.safe_load(stream)
+    q_closed = float(hand["mapping"]["q_closed"])
+    q_open = float(hand["mapping"]["q_open"])
+    grip = float(np.clip(goal[9], min(q_closed, q_open), max(q_closed, q_open)))
+    fractions = np.arange(1, 6, dtype=np.float64)[:, None] / 5.0
+    arm_commands = current_command_arm[None, :] + fractions * (solution.q_arm7 - current_command_arm)[None, :]
+    commands = np.column_stack((arm_commands, np.full(5, grip, dtype=np.float64))).astype(np.float32)
+    return {
+        "commands": commands, "absolute_goal": goal.astype(np.float32),
+        "target_transform": target_transform, "T_goal": target_transform,
+        "ik_failed": bool(solution.failed), "ik_iterations": int(solution.iterations),
+    }
 
 
 def _raw_mode_equivalence_check() -> dict:

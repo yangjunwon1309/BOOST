@@ -44,7 +44,7 @@ def run_v2_gc_training() -> dict:
     stage_name = "gc_training"
     done = validate_stage(stage_name, input_sha, config_sha, outputs)
     if done is not None:
-        return {"stage": stage_name, "skipped": True, **done["result"]}
+        return {**done["result"], "stage": stage_name, "skipped": True}
     if not torch.cuda.is_available():
         raise PolicyLearningError("GC v2 flow training requires CUDA")
     torch.set_num_threads(1)

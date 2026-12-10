@@ -6,7 +6,7 @@ import numpy as np
 import torch
 from scipy.spatial.distance import cdist
 
-from .common import OUTPUT_ROOT as V1_ROOT, PolicyLearningError, read_json, sha256_file, sha256_json
+from .common import EXPECTED_TRIAL_COUNT, OUTPUT_ROOT as V1_ROOT, PolicyLearningError, read_json, sha256_file, sha256_json
 from .dual import _row_tolerances, _physical_candidate_distances
 from .graph_train import GRAPH_TRAIN_DIR
 from .labels import EPSILON, RHO, SOLVE_ITERATIONS, SOLVE_SIGMA
@@ -200,7 +200,8 @@ def _v2_targets(query_a: np.ndarray, query_p: np.ndarray, query_trial: np.ndarra
                 z_mean: np.ndarray, z_std: np.ndarray, kappa: float, kappa_z: float,
                 device: torch.device) -> dict:
     n_rows, n_nodes = len(query_a), len(a_nodes)
-    if a_nodes.shape != (6402, 128) or p_nodes.shape != (6402, 128):
+    expected_nodes = len(nodes["row"])
+    if a_nodes.shape != (expected_nodes, 128) or p_nodes.shape != (expected_nodes, 128):
         raise PolicyLearningError(f"dual′ node feature shape differs: {a_nodes.shape}, {p_nodes.shape}")
     node_trial = nodes["trial"].astype(np.int32, copy=False)
     node_row = nodes["row"].astype(np.int64, copy=False)
@@ -261,6 +262,7 @@ def _v2_targets(query_a: np.ndarray, query_p: np.ndarray, query_trial: np.ndarra
     weights = np.zeros((n_rows, LABEL_SLOTS), dtype=np.float32)
     energy = np.full((n_rows, LABEL_SLOTS), np.inf, dtype=np.float32)
     map_target = np.zeros((n_rows, 7), dtype=np.float32)
+    map_weights = np.zeros((n_rows, CANDIDATES), dtype=np.float32)
     map_slot = np.zeros(n_rows, dtype=bool)
     solver_fallback = 0
     solver_not_converged = 0
@@ -299,6 +301,7 @@ def _v2_targets(query_a: np.ndarray, query_p: np.ndarray, query_trial: np.ndarra
         include_map = np.max(lam, axis=1) < 0.999
         map_slot[lo:hi] = include_map
         map_target[lo:hi] = np.einsum("bi,bid->bd", lam, candidate_z).astype(np.float32)
+        map_weights[lo:hi] = lam.astype(np.float32)
         logits = np.full((hi - lo, LABEL_SLOTS), -np.inf, dtype=np.float64)
         logits[:, :CANDIDATES] = np.where(active, -node_energy, -np.inf)
         logits[include_map, CANDIDATES] = -map_e[include_map]
@@ -329,7 +332,7 @@ def _v2_targets(query_a: np.ndarray, query_p: np.ndarray, query_trial: np.ndarra
         "fallback_grip_nearest_count": fallback_grip,
         "fallback_closest_count": fallback_closest,
         "goals": goals, "weights": weights, "energy": energy,
-        "map_target": map_target, "map_slot": map_slot,
+        "map_target": map_target, "map_weights": map_weights, "map_slot": map_slot,
         "solver_fallback_count": solver_fallback,
         "solver_not_converged_count": solver_not_converged,
         "other_candidate_fraction": other_candidate_count / max(1, int(candidate_count.sum())),
@@ -438,8 +441,10 @@ def run_v2_labels() -> dict:
         V1_ROOT / "dual_nolw/a1.5/graph/node_cost.npy",
     ]
     input_hashes, input_sha = stage_hash(input_paths)
+    with np.load(V1_ROOT / "graph_train/nodes.npz", allow_pickle=False) as saved:
+        graph_node_count = len(saved["row"])
     config = {
-        "graph": "dual_nolw/a1.5/graph; 6402 nodes",
+        "graph": f"dual_nolw/a1.5/graph; {graph_node_count} nodes",
         "candidate_rule": "aligned N64; aligned strict d<min(Dq,Dj); physical strict d<1.5*min(Dq,Dj); measured grip strict abs(delta)<0.24; finite row+5 C",
         "candidate_fallback": "nearest aligned valid-successor node satisfying grip; else nearest aligned valid-successor node",
         "candidate_slots": CANDIDATES, "map_slot": CANDIDATES,
@@ -478,12 +483,12 @@ def run_v2_labels() -> dict:
     kappa_z = float(v1_label_summary["kappa_z"])
     z_mean = np.asarray(norm["z_mean"], dtype=np.float64)
     z_std = np.asarray(norm["z_std"], dtype=np.float64)
-    if len(split["train_trials"]) != 91 or len(split["held_out_trials"]) != 10:
-        raise PolicyLearningError("v2 labels require the existing 91/10 split")
+    if len(split["train_trials"]) + len(split["held_out_trials"]) != EXPECTED_TRIAL_COUNT:
+        raise PolicyLearningError("v2 labels split counts differ from EXPECTED_TRIAL_COUNT")
     names = rows["trial_names"].astype(str).tolist()
     train_names = nodes["trial_names"].astype(str).tolist()
-    if len(nodes["row"]) != 6402 or set(train_names) != set(split["train_trials"]):
-        raise PolicyLearningError("v2 labels graph nodes differ from the dual′ 91-trial graph")
+    if len(nodes["row"]) != len(train_names) or set(train_names) != set(split["train_trials"]):
+        raise PolicyLearningError("v2 labels graph nodes differ from graph_train/nodes.npz or split.json")
     train_local = {name: index for index, name in enumerate(train_names)}
     train_mask = rows["train_mask"].astype(bool)
     train_rows = np.flatnonzero(train_mask)

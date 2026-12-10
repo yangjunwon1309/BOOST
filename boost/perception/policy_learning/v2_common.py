@@ -2,12 +2,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from boost.perception.dataset_config import DERIVED_ROOT, SIM_ROOT
 from .common import PolicyLearningError, read_json, sha256_file, sha256_json, write_json_once
 
 
-V1_ROOT = Path("/home/yjw/data/boost/derived/prep_v1/policy_v1")
-V2_ROOT = Path("/home/yjw/data/boost/derived/prep_v1/policy_v2")
-SIM_ROOT = Path("/home/yjw/data/boost/sim_real_check/adaptation")
+V1_ROOT = DERIVED_ROOT / "policy_v1"
+V2_ROOT = DERIVED_ROOT / "policy_v2"
+
+
+def _output_key(path: Path) -> str:
+    try:
+        return str(path.relative_to(V2_ROOT))
+    except ValueError:
+        return str(path)
 
 
 def stage_hash(paths: list[Path]) -> tuple[dict[str, str], str]:
@@ -33,9 +40,9 @@ def validate_stage(stage: str, input_sha: str, config_sha: str,
     for path in outputs:
         if not path.is_file():
             return None
-        rel = str(path.relative_to(V2_ROOT))
-        if recorded.get(rel) != sha256_file(path):
-            raise PolicyLearningError(f"{stage} output hash mismatch: {rel}")
+        key = _output_key(path)
+        if recorded.get(key) != sha256_file(path):
+            raise PolicyLearningError(f"{stage} output hash mismatch: {key}")
     return saved
 
 
@@ -44,7 +51,7 @@ def finish_stage(stage: str, input_sha: str, config_sha: str,
     V2_ROOT.mkdir(parents=True, exist_ok=True)
     write_json_once(V2_ROOT / f"{stage}.done.json", {
         "stage": stage, "input_sha256": input_sha, "config_sha256": config_sha,
-        "outputs": {str(path.relative_to(V2_ROOT)): sha256_file(path) for path in outputs},
+        "outputs": {_output_key(path): sha256_file(path) for path in outputs},
         "result": result,
     })
     return result

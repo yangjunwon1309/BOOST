@@ -12,9 +12,12 @@ sys.path.insert(0, str(ROOT))
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("stage", choices=("state", "bc", "labels", "gc", "eval_real",
+    parser.add_argument("stage", choices=("state", "bc", "labels", "gc", "labels_abs", "gc_abs", "eval_real",
                                            "sim_data", "sim_calib", "sim_eval", "report"))
     args = parser.parse_args()
+    from boost.perception.dataset_config import BOOST_DATASET
+    if BOOST_DATASET == "gray" and args.stage in ("labels", "gc", "sim_eval"):
+        parser.error(f"stage {args.stage!r} is not part of the gray absolute campaign")
     if args.stage == "state":
         from boost.perception.policy_learning.v2_dataset import run_v2_state
         result = run_v2_state()
@@ -24,12 +27,22 @@ def main() -> int:
     elif args.stage == "gc":
         from boost.perception.policy_learning.v2_gc_training import run_v2_gc_training
         result = run_v2_gc_training()
+    elif args.stage == "labels_abs":
+        from boost.perception.policy_learning.v2_labels_abs import run_v2_labels_abs
+        result = run_v2_labels_abs()
+    elif args.stage == "gc_abs":
+        from boost.perception.policy_learning.v2_gc_abs_training import run_v2_gc_abs_training
+        result = run_v2_gc_abs_training()
     elif args.stage == "labels":
         from boost.perception.policy_learning.v2_labels import run_v2_labels
         result = run_v2_labels()
     elif args.stage == "eval_real":
-        from boost.perception.policy_learning.v2_evaluate import run_v2_real_evaluation
-        result = run_v2_real_evaluation()
+        if BOOST_DATASET == "gray":
+            from boost.perception.policy_learning.v2_evaluate_abs import run_v2_real_evaluation_abs
+            result = run_v2_real_evaluation_abs()
+        else:
+            from boost.perception.policy_learning.v2_evaluate import run_v2_real_evaluation
+            result = run_v2_real_evaluation()
     elif args.stage in ("sim_data", "sim_calib", "sim_eval"):
         if args.stage == "sim_data":
             from boost.perception.policy_learning.v2_sim_data import run_sim_data_validation
@@ -41,8 +54,12 @@ def main() -> int:
             from boost.perception.policy_learning.v2_sim_eval import run_sim_proxy_evaluation
             result = run_sim_proxy_evaluation()
     else:
-        from boost.perception.policy_learning.v2_report import run_v2_report
-        result = run_v2_report()
+        if BOOST_DATASET == "gray":
+            from boost.perception.policy_learning.v2_report_abs import run_gray_report
+            result = run_gray_report()
+        else:
+            from boost.perception.policy_learning.v2_report import run_v2_report
+            result = run_v2_report()
     print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
     return 0
 

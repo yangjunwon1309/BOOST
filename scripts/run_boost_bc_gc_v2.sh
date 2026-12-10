@@ -2,12 +2,17 @@
 set -euo pipefail
 
 ROOT="/home/yjw/BOOST"
-OUTPUT_ROOT="/home/yjw/data/boost/derived/prep_v1/policy_v2"
 EMB_PYTHON="$ROOT/boost/perception/object_pose_graph/.pixi/envs/emb/bin/python"
 MONITOR_PYTHON="$ROOT/.pixi/envs/sim/bin/python"
 MONITOR="$ROOT/scripts/boost_prep_monitor.py"
 ENTRY="$ROOT/scripts/boost_bc_gc_v2.py"
-STAGES=(state bc labels gc eval_real sim_data sim_calib sim_eval report)
+eval "$("$EMB_PYTHON" "$ROOT/boost/perception/dataset_config.py" --shell)"
+OUTPUT_ROOT="$DERIVED_ROOT/policy_v2"
+if [[ "$BOOST_DATASET" == "gray" ]]; then
+  STAGES=(state bc labels_abs gc_abs eval_real sim_data sim_calib report)
+else
+  STAGES=(state bc labels gc eval_real sim_data sim_calib sim_eval report)
+fi
 
 if [[ "${BOOST_BC_GC_V2_INHIBITED:-0}" != "1" ]]; then
   export BOOST_BC_GC_V2_INHIBITED=1

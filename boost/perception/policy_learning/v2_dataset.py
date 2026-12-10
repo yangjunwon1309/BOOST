@@ -6,8 +6,10 @@ from pathlib import Path
 
 import numpy as np
 
-from .common import OUTPUT_ROOT as V1_ROOT, PolicyLearningError, read_json, sha256_file, sha256_json
+from boost.perception.dataset_config import BOOST_DATASET
+from .common import EXPECTED_TRIAL_COUNT, OUTPUT_ROOT as V1_ROOT, PolicyLearningError, read_json, sha256_file, sha256_json
 from .dataset import ACTION_COLUMNS, STATE_COLUMNS, _stats
+from .v2_absolute import training_absolute_stats
 from .v2_common import V2_ROOT, finish_stage, stage_hash, validate_stage
 
 
@@ -39,6 +41,11 @@ def run_v2_state() -> dict:
         "action_dim": 8, "z_dim": 7, "state_columns": list(V2_STATE_COLUMNS),
         "action_columns": list(ACTION_COLUMNS),
     }
+    if BOOST_DATASET == "gray":
+        config["absolute_target_normalization"] = (
+            "train linked rows with exact same-trial row+5; p, column-stacked R6, dex1 command; "
+            "population mean/std; std below 1e-6 set to 1"
+        )
     config_sha = sha256_json(config)
     outputs = [ROWS_PATH, NORM_PATH, SUMMARY_PATH]
     done = validate_stage("state", input_sha, config_sha, outputs)
@@ -60,8 +67,8 @@ def run_v2_state() -> dict:
     expected_train = np.isin(names[row_trial], split["train_trials"])
     if train_mask.shape != expected_train.shape or not np.array_equal(train_mask, expected_train):
         raise PolicyLearningError("policy_v1 train mask differs from the saved split")
-    if len(split.get("train_trials", ())) != 91 or len(split.get("held_out_trials", ())) != 10:
-        raise PolicyLearningError("policy_v2 requires the existing 91/10 split")
+    if len(split.get("train_trials", ())) + len(split.get("held_out_trials", ())) != EXPECTED_TRIAL_COUNT:
+        raise PolicyLearningError("policy_v2 split counts differ from EXPECTED_TRIAL_COUNT")
 
     v1_mean = np.asarray(v1_norm["state_mean"], dtype=np.float32)
     v1_std = np.asarray(v1_norm["state_std"], dtype=np.float32)
@@ -99,6 +106,10 @@ def run_v2_state() -> dict:
         "image_features": np.concatenate((image[:, :64], image[:, 128:192]), axis=1).astype(np.float32),
         "actions": actions, "actions_normalized": actions_normalized,
     })
+    abs_mean = abs_std = None
+    absolute_stats = None
+    if BOOST_DATASET == "gray":
+        abs_mean, abs_std, absolute_stats = training_absolute_stats(payload)
 
     DATA_DIR.mkdir(parents=True, exist_ok=False)
     with ROWS_PATH.open("xb") as stream:
@@ -108,6 +119,7 @@ def run_v2_state() -> dict:
             stream, state_mean=state_mean, state_std=state_std,
             action_mean=action_mean, action_std=action_std,
             z_mean=v1_norm["z_mean"], z_std=v1_norm["z_std"],
+            **({"abs_mean": abs_mean, "abs_std": abs_std} if absolute_stats is not None else {}),
         )
     result = {
         "stage": "state", "row_count": int(len(states)),
@@ -117,6 +129,7 @@ def run_v2_state() -> dict:
         "state_raw_shape": list(state_raw.shape), "state_mean_shape": list(state_mean.shape),
         "state_std_shape": list(state_std.shape),
         "actions_reused": True, "z_normalization_reused": True,
+        "absolute_target_normalization": absolute_stats,
         "input_hashes": input_hashes, "seconds": time.perf_counter() - started,
     }
     with SUMMARY_PATH.open("x", encoding="utf-8") as stream:

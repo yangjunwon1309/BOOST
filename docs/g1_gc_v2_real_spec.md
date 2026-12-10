@@ -54,7 +54,7 @@ state156 = (raw156 − norm.state_mean) / norm.state_std
 - PDU1은 오른팔만 담는 패킷이 아니라 **양팔 14관절**(왼팔 7 → 오른팔 7)을 담는다. 왼팔 유지 참조와 오른팔 계획을 넣고 기존 송신 규약에 따라 `dq_arm=0`, `tau_arm`은 PATH의 중력 보상값을 사용한다. 기존 PATH가 중력 보상에 사용하는 설정은 유지하고 v2 Pinocchio 모델은 FK/IK에 쓴다. 실제 측정으로 명령 부호·인덱스·토크 경로를 대조한다.
 - 현재 G1 브리지는 grip bit에서 Dex1의 닫힘 0 rad 또는 열림 5.4 rad를 선택한다. Sim은 연속 `g`를 actuator 목표로 쓴다. 따라서 첫 실기 버전은 `g`를 [0, 5.4]로 제한하고, MuJoCo 판정의 2.7 rad를 기준으로 양쪽 히스테리시스와 연속 결정 확인을 설정해서 오른손 bit로 변환한다. 시작 예시는 **2.4 rad 이하에서 닫힘, 3.0 rad 이상에서 열림**, 중간에서는 이전 상태 유지다. Shadow 로그에 원본 g와 변환된 bit를 모두 남겨 잡기와 놓기 전환을 검토한다. 왼손 bit는 마지막으로 적용된 값을 유지한다.
 - 중간 폭이 실제 태스크에 필요하면 다음 단계에서 버전이 명시된 연속 위치 명령을 브리지에 추가한다. 기존 Dex1 writer의 ramp, 상태 유효성, 힘/토크 한계는 유지한다. 동시에 같은 DDS 명령 토픽을 쓰는 별도 publisher를 띄우지 않는다.
-- IK 후보와 보간 경로는 관절 위치·속도·가속도, 실측 추종 오차, 팔 작업 공간, 자기 충돌 및 테이블·박스 여유를 통과해야 한다. 초기 한계는 승인된 실기 PATH 제한과 작업 공간 실측치를 바탕으로 설정한다. 최종 발행 직전 최신 로봇 상태와 계획 만료도 다시 확인한다. 타임아웃이나 불량 IK 결과에서는 직전 이동 궤적을 중단하고 짧은 현재 자세 hold로 전환하거나 명령권을 회수한다. 그립은 마지막 유효 상태를 유지하고 수동으로 인계한다. 실기에서는 첫 실패부터 새 명령을 차단한다. 장애 상태는 수동 재활성화 전까지 유지한다.
+- IK 후보와 보간 경로는 관절 위치·속도·가속도, 실측 추종 오차, 자기 충돌 검사를 통과해야 한다. 작업 공간 범위나 외부 물체의 충돌 영역을 설정한 경우 그 조건도 적용한다. 기본 실행에서는 외부 물체의 충돌 검사가 없으므로 실제 팔의 이동 구간을 확보한 뒤 시작한다. 최종 발행 직전 최신 로봇 상태와 계획 만료도 다시 확인한다. 타임아웃이나 불량 IK 결과에서는 직전 이동 궤적을 중단하고 짧은 현재 자세 hold로 전환하거나 명령권을 회수한다. 그립은 마지막 유효 상태를 유지하고 수동으로 인계한다. 실기에서는 첫 실패부터 새 명령을 차단한다. 장애 상태는 수동 재활성화 전까지 유지한다.
 - 수동 정지 입력은 추론보다 우선하며 엔코더나 GPU가 멎어도 처리돼야 한다. 현재 G1 브리지의 **수신 150 ms watchdog**은 보조 경로다. Thor가 오래된 계획을 계속 재발행하면 이 watchdog이 감지하지 못하므로 PATH에서 관측/계획 만료를 독립 검사한다. G1의 arm-SDK 권한 해제와 Dex1 유지 동작은 실기 쓰기 전 절차에서 검증한다.
 
 ## 5. 구현 단위와 인터페이스
@@ -83,7 +83,7 @@ Thor 아티팩트는 `/home/url/data/boost/theia_sim_real_check/model`, `/home/u
 
 ## 7. 실기 실행 순서
 
-명령은 해당 서비스가 꺼져 있을 때만 실행한다. G1에서 Dex1 서버, wrist Teleimager, DreamWaQ/PATH adapter 순서로 준비한다. DreamWaQ는 standing으로 두고 먼저 수동 제어로 로봇을 학습과 비슷한 작업 위치에 둔다. 실기 준비 자세의 pelvis를 기준으로 workspace를 측정한다.
+명령은 해당 서비스가 꺼져 있을 때만 실행한다. G1에서 Dex1 서버, wrist Teleimager, DreamWaQ/PATH adapter 순서로 준비한다. DreamWaQ는 standing으로 두고 먼저 수동 제어로 로봇을 학습과 비슷한 작업 위치에 둔다. 로봇을 원하는 시작 위치로 옮긴 뒤 팔 자세를 잡는다. PATH는 `g`를 누른 시점의 실측 관절값을 시작 참조로 잡는다.
 
 1. **G1 PC2**에서 [기존 실기 구동 가이드의 G1-A~C](g1_thor_galaxy_xr_apriltag_runbook.md#3-g1-프로세스-시작) 순서로 Dex1, wrist TIM2, DreamWaQ를 준비한다. 오른손 TIM2는 기본 55560이고, G1 Teleimager의 60000에서 `GET_CLOCK`을 지원해야 한다. Thor에서 `ip route get 192.168.123.164`로 실제 G1 유선 인터페이스를 확인하고 필요하면 그 이름을 `DEX1_DDS_INTERFACE`로 설정한다.
 2. **Thor Head** 서버의 180° 회전을 켠 경우는 아래와 같다. 해당 서버가 원래 방향으로 실행 중이면 기존 서버의 영상을 그대로 구독하고 GC에 `--head-rotation 180`을 준다.
@@ -109,30 +109,12 @@ Thor 아티팩트는 `/home/url/data/boost/theia_sim_real_check/model`, `/home/u
      --verify-recorded /home/url/data/boost/contact_v0/identity.json
    ```
 
-4. **Thor workspace**는 `configs/teleop/gc_v2_real.yaml`을 별도 파일로 복사해 채운다. `ee_bounds_m`와 각 keepout은 인계 자세의 pelvis 좌표계에서 `[[xmin, ymin, zmin], [xmax, ymax, zmax]]`를 사용한다. 테이블 상판과 박스 바닥·벽은 실제 점유 부피를 측정한다. 박스 내부에 접근할 수 있도록 각각의 벽을 별도 부피로 적는다. 플랩도 경로 가까이에 있으면 별도 keepout을 추가한다. Shadow에 같은 파일을 주면 실제 발행 전에 geometry 검사 결과를 볼 수 있다. 초기 clearance(예시 0.01 m)는 오차를 포함해 실측으로 승인한다.
-
-   ```yaml
-   workspace:
-     ee_bounds_m: null
-     clearance_m: 0.01
-     keepouts:
-       table: null
-       box_floor: null
-       box_left: null
-       box_right: null
-       box_front: null
-       box_back: null
-   ```
-
-   이 런타임의 workspace는 pelvis 기준으로 고정되고 URDF geometry와 이산 경로 샘플을 사용한다. 위치를 다시 옮겼으면 좌표를 다시 맞춘다. 초기 5점 명령은 200 ms quintic으로 속도·가속도를 제한한다. IK의 원본 목표 및 제한 후 목표를 각각 로그에 저장한다.
-
-5. **Thor 정책 공급자**와 **PATH**를 별도 터미널에서 실행한다. 둘 다 똑같은 workspace 파일을 사용한다. 이전 PATH가 차지하는 명령권을 종료한 상태에서 새 PATH를 시작한다.
+4. **Thor 정책 공급자**와 **PATH**를 별도 터미널에서 실행한다. 기존 PATH 세션을 종료한 상태에서 새 PATH를 시작한다.
 
    ```bash
    # Thor 정책 터미널
    cd /home/url/BOOST
-   bash scripts/run_gc_v2_real.sh -ckpt 100000 --head-rotation 0 \
-     --config /home/url/data/boost/gc_v2_workspace.yaml --publish
+   bash scripts/run_gc_v2_real.sh -ckpt 100000 --head-rotation 0 --publish
    ```
 
    ```bash
@@ -141,7 +123,9 @@ Thor 아티팩트는 `/home/url/data/boost/theia_sim_real_check/model`, `/home/u
    BOOST_ALLOW_HARDWARE_CONTROL=1 PATH_END_EFFECTOR_MODEL=dex1 \
      PATH_ARM_IK_URDF=/home/url/BOOST/assets/robot/g1_29dof_with_dex1.urdf \
      PIXI_FROZEN=true pixi run -e thor-teleop bash scripts/run_state_machine_bridge.sh \
-       --gc-v2-config /home/url/data/boost/gc_v2_workspace.yaml
+       --gc-v2
    ```
 
-   PATH는 명령권을 해제한 상태로 시작한다. 초기에는 양쪽 Dex1을 열어 둔다. 준비가 확인되면 **PATH 터미널에서 `g`**를 눌러 정책을 활성화한다. `x`는 정책을 중단하고 팔 명령권을 회수한다. XR manager를 따로 실행한 경우 `x` 뒤 `r`로 수동 제어한다. `q`는 PATH를 종료한다. 상태가 끊기거나 IK가 거부되면 `[PATH-state] GC arm ownership released`가 나온다. 로그를 확인한 뒤 `g`로 새 세션을 시작한다.
+   PATH는 명령권을 해제한 상태로 시작한다. 기존 Dex1 열림·닫힘 상태는 인계 시 유지한다. 준비가 확인되면 **PATH 터미널에서 `g`**를 눌러 정책을 활성화한다. `x`는 정책을 중단하고 팔 명령권을 회수한다. XR manager를 따로 실행한 경우 `x` 뒤 `r`로 수동 제어한다. `q`는 PATH를 종료한다. 상태가 끊기거나 IK가 거부되면 `[PATH-state] GC arm ownership released`가 나온다. 로그를 확인한 뒤 `g`로 새 세션을 시작한다.
+
+선택적으로 동일한 사용자 YAML을 양쪽 런처에 `--config`와 `--gc-v2-config`로 전달할 수 있다. `workspace.ee_bounds_m`과 `workspace.keepouts`는 pelvis 좌표계에서 `[[xmin, ymin, zmin], [xmax, ymax, zmax]]`를 쓴다. 로봇 자체의 충돌 검사는 기본 실기 모드에서도 실행한다.

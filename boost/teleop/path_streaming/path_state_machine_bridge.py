@@ -64,6 +64,7 @@ from boost.io.path_transport.path_schema import (
     qp_none_reference,
     qp_sample_reference,
 )
+from boost.teleop.path_streaming.gc_v2_control import CONFIG as GC_CONFIG
 from boost.teleop.path_streaming.gc_v2_control import PolicyGate, load_config as load_gc_config
 from boost.io.path_transport.zmq_bus import pack_topic, unpack_topic
 from boost.control.arm.path_planning.unitree_arm_nonlinear_ik import UnitreeG1ArmNonlinearIK
@@ -133,8 +134,11 @@ def rotation_matrix_to_quaternion_wxyz(rotation: np.ndarray) -> np.ndarray:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", choices=sorted(VALID_STATES), default="teleop")
-    parser.add_argument("--gc-v2-config", type=Path,
-                        help="Enable GC mode with explicit terminal arming; start with command ownership released.")
+    gc_options = parser.add_mutually_exclusive_group()
+    gc_options.add_argument("--gc-v2", action="store_const", const=GC_CONFIG, dest="gc_v2_config",
+                            help="Enable GC mode with defaults and explicit terminal arming.")
+    gc_options.add_argument("--gc-v2-config", type=Path,
+                            help="Enable GC mode with a custom configuration.")
     parser.add_argument("--fps", type=float, default=50.0)
     parser.add_argument(
         "--reference-config",
@@ -1033,8 +1037,6 @@ def main() -> int:
         if not args.direct_lcm_state or args.auto_arm_xr_tracking or args.end_effector_model != "dex1":
             raise ValueError("GC PATH requires direct G1 telemetry, manual enable and the Dex1 model")
         gc_config = load_gc_config(args.gc_v2_config)
-        if not gc_config["workspace"]:
-            raise ValueError("GC PATH requires a surveyed workspace configuration")
     if not 0.0 <= float(args.shared_position_alpha) <= 1.0:
         raise ValueError("--shared-position-alpha must be within [0, 1]")
     hand_axis_local_override = args.hand_axis_local is not None

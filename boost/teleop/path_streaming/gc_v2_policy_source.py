@@ -238,13 +238,21 @@ def image_pair(frames, rotation):
     return prepared
 
 
-def hands_open(measurements, now_ns):
+def current_hand_grips(measurements, now_ns):
+    grips = []
     for side in ("left", "right"):
-        for topics in (measurements.hands, measurements.commands):
-            value = topics.get(side)
-            if value is None or not 0 <= now_ns - value[0] <= 40_000_000 or value[1][0] < 5.0:
-                return False
-    return True
+        hand = measurements.hands.get(side)
+        command = measurements.commands.get(side)
+        if any(item is None or not 0 <= now_ns - item[0] <= 40_000_000 for item in (hand, command)):
+            return None
+        position = command[1][0]
+        if abs(position) <= .05:
+            grips.append(True)
+        elif abs(position - 5.4) <= .05:
+            grips.append(False)
+        else:
+            return None
+    return grips
 
 
 def run_live(args, cfg, inference, kin, workspace, log, log_dir):
@@ -381,7 +389,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 if publisher is not None and session is None and time.monotonic_ns() <= ready_until_ns:
                     send(publisher, {
                         "ready": True, "config_id": config_id(cfg), "time_ns": obs,
-                        "hands_open": hands_open(measurements, time.monotonic_ns()),
+                        "hand_grips": current_hand_grips(measurements, time.monotonic_ns()),
                     })
             except (ValueError, RuntimeError, ArithmeticError) as exc:
                 ready_until_ns = 0
@@ -473,12 +481,10 @@ def main():
     if args.publish and (offline_mode or args.max_decisions):
         parser.error("--publish is for continuous live operation")
     cfg = load_config(args.config)
-    if args.publish and not cfg["workspace"]:
-        parser.error("--publish requires a config with a surveyed workspace")
     cv2.setNumThreads(1)
     inference = GCInference(args.input, args.encoder, args.ckpt)
     kin = G1Dex1Model()
-    workspace = Workspace(kin, cfg["workspace"]) if cfg["workspace"] else None
+    workspace = Workspace(kin, cfg["workspace"]) if args.publish or cfg["workspace"] else None
     log_dir = args.log_dir or DATA_ROOT / "gc_v2_real" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     log_dir.mkdir(parents=True, exist_ok=False)
     with URDF.open("rb") as stream:

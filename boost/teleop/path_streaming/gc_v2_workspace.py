@@ -1,4 +1,4 @@
-"""Sample the arm path against URDF collision geometry and surveyed keepouts."""
+"""Sample arm paths against robot geometry and optional scene constraints."""
 
 import numpy as np
 
@@ -6,22 +6,23 @@ from .gc_v2_control import LEFT, RIGHT, URDF
 
 
 class Workspace:
-    def __init__(self, kin, profile):
+    def __init__(self, kin, profile=None):
         import coal
 
         self.kin = kin
         self.coal = coal
-        self.min_m, self.max_m = np.asarray(profile["ee_bounds_m"], dtype=float)
-        self.clearance = float(profile["clearance_m"])
-        if (self.min_m.shape != (3,) or not np.isfinite([self.min_m, self.max_m]).all()
-                or np.any(self.min_m >= self.max_m) or not .005 <= self.clearance <= .05):
-            raise ValueError("review pelvis-frame EE bounds and 5–50 mm clearance")
-        keepouts = profile["keepouts"]
-        required = {"table", "box_floor", "box_left", "box_right", "box_front", "box_back"}
-        if not required <= keepouts.keys():
-            raise ValueError("live workspace requires table and individual box floor/wall keepouts")
+        profile = {} if profile is None else profile
+        self.ee_bounds = profile.get("ee_bounds_m")
+        if self.ee_bounds is not None:
+            lo, hi = np.asarray(self.ee_bounds, dtype=float)
+            if lo.shape != (3,) or not np.isfinite([lo, hi]).all() or np.any(lo >= hi):
+                raise ValueError("invalid pelvis-frame EE bounds")
+            self.ee_bounds = (lo, hi)
+        self.clearance = float(profile.get("clearance_m", .005))
+        if not .005 <= self.clearance <= .05:
+            raise ValueError("workspace clearance must be between 5 and 50 mm")
         self.obstacles = []
-        for name, bounds in keepouts.items():
+        for name, bounds in profile.get("keepouts", {}).items():
             lo, hi = np.asarray(bounds, dtype=float)
             if lo.shape != (3,) or not np.isfinite([lo, hi]).all() or np.any(lo >= hi):
                 raise ValueError(f"invalid keepout bounds: {name}")
@@ -84,8 +85,10 @@ class Workspace:
         for fraction in np.linspace(0, 1, 7):
             q[RIGHT] = start + fraction * (end - start)
             ee = self.kin.forward(q)[:3, 3]
-            if np.any(ee < self.min_m) or np.any(ee > self.max_m):
-                raise ValueError("right EE outside surveyed workspace")
+            if self.ee_bounds is not None:
+                lo, hi = self.ee_bounds
+                if np.any(ee < lo) or np.any(ee > hi):
+                    raise ValueError("right EE outside configured workspace")
             pin.updateGeometryPlacements(model, data, self.geometry, self.data)
             transforms = [self.coal.Transform3s(pose.rotation, pose.translation + pose.rotation @ center)
                           for pose, (_, center) in zip(self.data.oMg, self.shapes, strict=True)]

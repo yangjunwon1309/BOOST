@@ -130,9 +130,10 @@ class PolicyGate:
         if ready is None or not 0 <= now_ns - ready["time_ns"] <= 200_000_000:
             raise ValueError("GC publisher is not ready or its configuration differs")
         if current_grips is None:
-            if not ready.get("hands_open"):
-                raise ValueError("start with both Dex1 grippers open when PATH has no command history")
-            current_grips = (False, False)
+            current_grips = ready.get("hand_grips")
+            if (not isinstance(current_grips, list) or len(current_grips) != 2
+                    or any(type(bit) is not bool for bit in current_grips)):
+                raise ValueError("waiting for fresh Dex1 open/close commands")
         self.anchor = q[RIGHT].copy()
         self.left = q[LEFT].copy()
         self.base_q = q[:15].copy()

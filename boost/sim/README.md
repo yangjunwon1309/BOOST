@@ -30,6 +30,29 @@ Available launch tasks:
 - mujoco-hand-test: local JSON Revo2 pose and hand MPPI.
 - mujoco-hand-motion-test: generated repeating fist/open hand input.
 - mujoco-hand-xr: Galaxy XR hand tracking, contact query, and Revo2 MPPI.
+- gc-mujoco-interactive: GC v2 inference in the MuJoCo viewer.
+
+## Interactive GC v2 inference
+
+Run one of the first-open matched trajectories and inspect the live G1/Dex1
+motion in the MuJoCo viewer. The default checkpoint is GC v2 EMA 100k; pass a
+different checkpoint path with `--checkpoint`. Episode indices are 0–15 and
+can be selected in order with `--episodes`.
+
+~~~bash
+export PIXI_FROZEN=true
+pixi run -e sim python -m boost.sim.mujoco.gc_mujoco_interactive \\
+  --checkpoint /home/yjw/data/boost/derived/prep_v1/policy_v2/gc/ema_100000.pt \\
+  --episodes 0 8
+~~~
+
+The terminal prompts before each episode. Press Enter to start and Enter again
+at the next prompt to continue; enter `q` to quit. GC decisions, IK status, and
+open/closed grip commands print in the terminal. Close the MuJoCo viewer to
+stop the current episode. Results are written to a timestamped subdirectory of
+`/home/yjw/data/boost/derived/prep_v1/gc_interactive/`; the existing v3
+evaluation outputs are not changed. The sim uses the soft contact profile,
+`mean_shift`, epsilon 0, and the selected GC checkpoint.
 
 Set MUJOCO_SIM_CONFIG=configs/sim/mujoco_revo2_vacant.yaml to select the
 vacant scene. The desktop sim Pixi environment evaluates the selected

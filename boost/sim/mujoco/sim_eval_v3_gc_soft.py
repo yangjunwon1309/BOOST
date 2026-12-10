@@ -659,11 +659,19 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
                  renderer: mj.Renderer, theia_model, gc_model,
                  device: torch.device, norm: dict[str, np.ndarray],
                  kinematics: G1Dex1Model, policy_rows: dict[str, np.ndarray],
-                 control: dict[str, Any], monitor: GpuHealthMonitor,
-                 base_geoms: list[int], parcel_geoms: list[int]) -> dict[str, Any]:
+                 control: dict[str, Any], monitor: GpuHealthMonitor | None,
+                 base_geoms: list[int], parcel_geoms: list[int],
+                 data: mj.MjData | None = None, viewer=None,
+                 result_path: Path | None = None,
+                 checkpoint_path: Path | None = None,
+                 checkpoint_step: int = 100000,
+                 capture_video: bool | None = None,
+                 realtime: bool = False,
+                 log_decisions: bool = False) -> dict[str, Any]:
     payload = _initial_payload(state, index)
-    data = mj.MjData(model)
-    initialize_data(model, data, state, locked_joints)
+    if data is None:
+        data = mj.MjData(model)
+        initialize_data(model, data, state, locked_joints)
     mj.mj_forward(model, data)
     parcel_body_id = int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "parcel_orange"))
     hand_body_id = int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "right_dex1_base_link"))
@@ -688,7 +696,8 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
     zhat_raw = policy_rows["zhat_raw"][global_row].astype(np.float32, copy=True)
     mprev = int(bool(policy_rows["mprev"][global_row]))
 
-    is_video = index in VIDEO_EPISODE_INDICES
+    is_video = (index in VIDEO_EPISODE_INDICES if capture_video is None
+                else bool(capture_video))
     video_frames: list[np.ndarray] = []
     command_chunk = None
     event_times = {"grasp": None, "transport": None, "success": None}
@@ -710,10 +719,15 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
     started = time.perf_counter()
     interrupted = False
     simulation_failure = None
+    operator_stopped = False
 
     for cycle in range(MAX_CYCLES):
-        if monitor.stop_episode.is_set():
+        cycle_started = time.monotonic()
+        if monitor is not None and monitor.stop_episode.is_set():
             interrupted = True
+            break
+        if viewer is not None and not viewer.is_running():
+            operator_stopped = True
             break
         elapsed_s = float(data.time - start_sim_time)
         video_head = video_wrist = None
@@ -746,6 +760,14 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
             command_chunk = np.column_stack((arm_commands, np.full(GC_INTERVAL_CYCLES, float(prediction["z"][6]))))
             zhat_raw = prediction["z"].astype(np.float32, copy=True)
             mprev = 1
+            if log_decisions:
+                print(
+                    f"[GC] t={elapsed_s:.2f}s decision={decisions} "
+                    f"grip={_command_endpoint(float(prediction['z'][6]), control['hand_config'])} "
+                    f"IK_failed={bool(solution.failed)} "
+                    f"target_step_mm={target_movements_mm[-1]:.1f}",
+                    flush=True,
+                )
 
         if command_chunk is None:
             raise RuntimeError("GC did not produce an initial five-cycle command chunk")
@@ -770,7 +792,7 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
             slip_start_time = float(data.time)
 
         for _ in range(PHYSICS_STEPS_PER_CYCLE):
-            if monitor.stop_episode.is_set():
+            if monitor is not None and monitor.stop_episode.is_set():
                 interrupted = True
                 break
             _apply_control(model, data, command, control)
@@ -791,6 +813,12 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
                         closed_slip_max_m = max(closed_slip_max_m, float(np.linalg.norm(relative - slip_ref)))
         if interrupted or simulation_failure:
             break
+
+        if viewer is not None:
+            if not viewer.is_running():
+                operator_stopped = True
+                break
+            viewer.sync()
 
         cycle_surface = _surface_distance(model, data, base_geoms, parcel_geoms)
         min_surface_distance_m = min(min_surface_distance_m, cycle_surface)
@@ -813,6 +841,11 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
         else:
             success_open_cycles = 0
 
+        if realtime:
+            remaining = CONTROL_DT - (time.monotonic() - cycle_started)
+            if remaining > 0.0:
+                time.sleep(remaining)
+
         if is_video:
             # Frames are the two requested policy cameras, composed side by side.
             video_frames.append(np.concatenate((video_head, video_wrist), axis=1))
@@ -823,7 +856,16 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
         return {
             "status": "discarded", "episode_index": index,
             "trial": state.trial, "split": state.split,
-            "discard_reason": monitor.stop_reason,
+            "discard_reason": monitor.stop_reason if monitor is not None else None,
+            "simulated_seconds": float(data.time - start_sim_time),
+            "physics_steps": physics_steps,
+            "wall_time_s": float(time.perf_counter() - started),
+        }
+
+    if operator_stopped:
+        return {
+            "status": "operator_stopped", "episode_index": index,
+            "trial": state.trial, "split": state.split,
             "simulated_seconds": float(data.time - start_sim_time),
             "physics_steps": physics_steps,
             "wall_time_s": float(time.perf_counter() - started),
@@ -853,8 +895,8 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
         "stage": "S2_GC_v2", "status": "complete", "episode_index": int(index),
         "contact_profile": PROFILE,
         "initial_state": payload,
-        "policy": {"name": "GC v2", "checkpoint": str(GC_CHECKPOINT),
-                   "checkpoint_step": 100000, "calib_mode": "mean_shift", "epsilon": 0,
+        "policy": {"name": "GC v2", "checkpoint": str(checkpoint_path or GC_CHECKPOINT),
+                   "checkpoint_step": int(checkpoint_step), "calib_mode": "mean_shift", "epsilon": 0,
                    "decision_interval_cycles": GC_INTERVAL_CYCLES},
         "max_cycles": MAX_CYCLES, "control_hz": CONTROL_HZ,
         "simulated_seconds": float(data.time - start_sim_time),
@@ -877,7 +919,7 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
         "parcel_final_position_world_m": data.xpos[parcel_body_id].astype(float).tolist(),
         "episode_worker_count": 1, "gpu_process_count": 1,
     }
-    if monitor.stop_episode.is_set():
+    if monitor is not None and monitor.stop_episode.is_set():
         return {
             "status": "discarded", "episode_index": index,
             "trial": state.trial, "split": state.split,
@@ -886,7 +928,7 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
             "physics_steps": physics_steps,
             "wall_time_s": result["wall_time_s"],
         }
-    write_json_atomic(_episode_path(index), result)
+    write_json_atomic(result_path or _episode_path(index), result)
     return result
 
 

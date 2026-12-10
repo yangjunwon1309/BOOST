@@ -98,6 +98,7 @@ mujoco-hand-motion-test = { cmd = "bash scripts/run_mujoco_hand_test.sh --motion
 mujoco-hand-xr = { cmd = "bash scripts/run_galaxy_dreamwaq_mujoco.sh --hand-mppi-xr", description = "Run live Galaxy XR to Televuer/PATH to Revo2 MPPI in DreamWaQ MuJoCo" }
 mujoco-no-xr = { cmd = "bash scripts/run_galaxy_dreamwaq_mujoco.sh --no-xr", description = "Run DreamWaQ MuJoCo and PATH without Galaxy XR" }
 mujoco-headless = { cmd = "bash scripts/run_galaxy_dreamwaq_mujoco.sh --no-xr --headless", description = "Run the DreamWaQ/PATH MuJoCo stack without XR or a viewer" }
+gc-mujoco-interactive = { cmd = "python -m boost.sim.mujoco.gc_mujoco_interactive", description = "Run GC v2 inference in the MuJoCo viewer for selected first-open trajectories" }
 
 [environments.sim]
 features = ["sim"]

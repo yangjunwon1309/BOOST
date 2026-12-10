@@ -206,7 +206,7 @@ tracker는 `tcp://*:5568`에서 multipart topic `apriltag_poses`를 발행한다
 검출이 없는 프레임도 빈 `detections` 메시지로 발행한다. tracker는
 `path-teleop`과 별개로 실행되며 자동으로 시작되지 않는다.
 
-## 6. Pico control과 PATH recording
+## 6. XR 기기 선택과 PATH 기록
 
 ### T-C — Pico manager 단독 확인
 
@@ -235,12 +235,22 @@ PIXI_FROZEN=true pixi run -e thor-teleop inspect-xr-stream
 
 ```bash
 cd ~/BOOST
-BOOST_XR_DEVICE=pico PIXI_FROZEN=true pixi run -e thor-teleop path-teleop
+PIXI_FROZEN=true pixi run -e thor-teleop path-teleop --xr-device pico
 ```
 
 Pico의 XRoboToolkit 앱으로 Thor의 XRoboToolkit PC service에 연결한다.
-`path-teleop`은 기본으로 Pico manager를 선택한다. Galaxy XR을 쓸 때는
-`BOOST_XR_DEVICE=galaxy`를 설정한다.
+`path-teleop`은 기본으로 Pico manager를 선택한다. Galaxy XR은 이렇게 시작한다.
+
+```bash
+cd ~/BOOST
+PIXI_FROZEN=true pixi run -e thor-teleop path-teleop --xr-device galaxy
+```
+
+Galaxy XR 브라우저에서 Thor의 `https://<Thor Wi-Fi IP>:8012/`를 열고 XR 세션에서
+손 추적을 켠다. 엄지와 검지를 맞대면 해당 Dex1이 닫히고 떼면 열린다.
+이미 같은 기기의 XR manager를 따로 실행했다면 명령에 `--reuse-xr`를 붙인다.
+런처는 실제 손목 메시지를 확인한 뒤 PATH를 실행한다. 저장된 trial의 `summary.json`에는
+사용한 기기가 `xr_device`로 남는다.
 
 Pico controller trigger 또는 grip을 누르는 동안 해당 Dex1 gripper가 닫히고,
 놓으면 열린다. grip bit는 PATH PDU1 packet을 거쳐 G1 C++ bridge에서 Dex1 DDS

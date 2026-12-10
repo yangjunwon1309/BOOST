@@ -8,6 +8,7 @@ state-machine bridge, with no headset-controller input runtime.
 from __future__ import annotations
 
 import argparse
+import signal
 import time
 from pathlib import Path
 
@@ -174,12 +175,6 @@ def main() -> int:
         basis_correction=basis_correction,
     )
     reader = XrStreamReader(source, poll_hz=args.source_poll_hz)
-    context = zmq.Context()
-    wrist_socket = context.socket(zmq.PUB)
-    wrist_socket.setsockopt(zmq.SNDHWM, 4)
-    wrist_socket.setsockopt(zmq.LINGER, 0)
-    wrist_socket.bind(f"tcp://*:{args.vr_pose_debug_port}")
-
     print(
         "[GalaxyXR] raw WebXR hand tracking -> OpenXR SE(3) -> PATH; "
         "terminal [r/s/q] controls motion and recording",
@@ -193,12 +188,27 @@ def main() -> int:
         flush=True,
     )
 
-    reader.start()
     session_id = 1
     frame_index = 0
     pose_period = 1.0 / max(1.0, float(args.pose_hz))
     next_pose = next_report = time.monotonic()
+    reader_started = False
+    context = wrist_socket = None
+
+    def stop_on_sigterm(_signum, _frame):
+        raise KeyboardInterrupt
+
     try:
+        # TeleVuer starts a child process. Open the ZMQ listener afterwards so
+        # that child cannot keep the pose port open after the manager exits.
+        reader.start()
+        reader_started = True
+        signal.signal(signal.SIGTERM, stop_on_sigterm)
+        context = zmq.Context()
+        wrist_socket = context.socket(zmq.PUB)
+        wrist_socket.setsockopt(zmq.SNDHWM, 4)
+        wrist_socket.setsockopt(zmq.LINGER, 0)
+        wrist_socket.bind(f"tcp://*:{args.vr_pose_debug_port}")
         while True:
             now = time.monotonic()
             sample = reader.latest()
@@ -250,9 +260,16 @@ def main() -> int:
     except KeyboardInterrupt:
         return 0
     finally:
-        reader.stop()
-        wrist_socket.close()
-        context.term()
+        try:
+            if reader_started:
+                reader.stop()
+            else:
+                source.stop()
+        finally:
+            if wrist_socket is not None:
+                wrist_socket.close()
+            if context is not None:
+                context.term()
 
 
 if __name__ == "__main__":

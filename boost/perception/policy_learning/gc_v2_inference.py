@@ -1,4 +1,4 @@
-"""Frozen GC v2 feature and flow inference, independent of robot I/O."""
+"""Frozen GC and BC v2 feature and flow inference, independent of robot I/O."""
 
 import hashlib
 from pathlib import Path
@@ -40,8 +40,13 @@ def sample_flow(model, condition, norm, device, prefix="z"):
     return values
 
 
-class GCInference:
-    def __init__(self, input_dir, encoder_dir, checkpoint):
+class PolicyInference:
+    def __init__(self, input_dir, encoder_dir, checkpoint, policy="gc"):
+        if policy not in ("gc", "bc"):
+            raise ValueError(f"Unknown v2 policy: {policy}")
+        self.policy = policy
+        self.prefix = "z" if policy == "gc" else "action"
+        condition_width, action_width = (164, 7) if policy == "gc" else (156, 8)
         input_dir = Path(input_dir)
         encoder_dir = Path(encoder_dir).resolve()
         if not encoder_dir.is_dir():
@@ -49,7 +54,7 @@ class GCInference:
         policy_dir = input_dir / "policy_v2"
         checkpoint = Path(checkpoint)
         if str(checkpoint).isdigit():
-            checkpoint = policy_dir / "gc" / f"ema_{checkpoint}.pt"
+            checkpoint = policy_dir / policy / f"ema_{checkpoint}.pt"
         self.checkpoint = checkpoint.resolve()
         pca_dir = input_dir / "pca"
         norm_path = policy_dir / "norm.npz"
@@ -60,7 +65,7 @@ class GCInference:
         graph = load_arrays(centers_path)
         blocks = np.split(graph["mu"], np.cumsum(graph["component_dims"])[:-1])
         self.centers = [blocks[i].astype(np.float32) for i in (2, 4)]
-        for name, width in (("state", 156), ("z", 7)):
+        for name, width in (("state", 156), (self.prefix, action_width)):
             for key in ("mean", "std"):
                 values = self.norm[f"{name}_{key}"]
                 if values.shape != (width,) or not np.isfinite(values).all() or (key == "std" and np.any(values <= 0)):
@@ -83,7 +88,7 @@ class GCInference:
             raise RuntimeError("Thor CUDA is required")
         torch.set_num_threads(1)
         self.device = torch.device("cuda")
-        self.model = ConditionalFlowVectorField(164, 7).to(self.device)
+        self.model = ConditionalFlowVectorField(condition_width, action_width).to(self.device)
         self.model.load_state_dict(torch.load(self.checkpoint, map_location=self.device, weights_only=True), strict=True)
         self.model.eval()
         self.encoder = AutoModel.from_pretrained(
@@ -105,5 +110,7 @@ class GCInference:
         return (raw - self.norm["state_mean"]) / self.norm["state_std"]
 
     def predict(self, state, previous, valid):
-        condition = gc_condition(state[None], previous[None], [valid], self.norm)
-        return sample_flow(self.model, condition, self.norm, self.device)[0]
+        condition = state[None]
+        if self.policy == "gc":
+            condition = gc_condition(condition, previous[None], [valid], self.norm)
+        return sample_flow(self.model, condition, self.norm, self.device, self.prefix)[0]

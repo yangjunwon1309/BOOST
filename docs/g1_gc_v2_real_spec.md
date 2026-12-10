@@ -129,3 +129,16 @@ Thor 아티팩트는 `/home/url/data/boost/theia_sim_real_check/model`, `/home/u
    PATH는 명령권을 해제한 상태로 시작한다. 기존 Dex1 열림·닫힘 상태는 인계 시 유지한다. 준비가 확인되면 **PATH 터미널에서 `g`**를 눌러 정책을 활성화한다. `x`는 정책을 중단하고 팔 명령권을 회수한다. XR manager를 따로 실행한 경우 `x` 뒤 `r`로 수동 제어한다. `q`는 PATH를 종료한다. 상태가 끊기거나 IK가 거부되면 `[PATH-state] GC arm ownership released`가 나온다. 로그를 확인한 뒤 `g`로 새 세션을 시작한다.
 
 선택적으로 동일한 사용자 YAML을 양쪽 런처에 `--config`와 `--gc-v2-config`로 전달할 수 있다. `workspace.ee_bounds_m`과 `workspace.keepouts`는 pelvis 좌표계에서 `[[xmin, ymin, zmin], [xmax, ymax, zmax]]`를 쓴다. 로봇 자체의 충돌 검사는 기본 실기 모드에서도 실행한다.
+
+## 8. BC v2 비교 및 실기 속도 설정
+
+GC는 5 Hz로 손끝 목표를 만들고 IK를 푼다. BC는 같은 영상과 실측 상태로 최대 25 Hz로 관절 목표 7개와 Dex1 목표 1개를 바로 예측한다. PATH는 양쪽 모두 200 ms 보간 구간과 관절·추종·자기 충돌 검사를 사용한다. BC는 매 보간 구간에 도착한 유효 후보 중 최신 후보를 이어서 사용한다. MuJoCo 평가의 BC는 25 Hz마다 actuator 목표를 바로 갱신하므로 실기 BC와 명령 속도가 다를 수 있다.
+
+```bash
+# BC shadow
+bash scripts/run_gc_v2_real.sh --policy bc -ckpt 100000 --head-rotation 180
+```
+
+실기에서 BC를 선택하려면 추론 명령에 `--publish`를 붙인다. PATH 명령의 `--gc-v2`는 이 정책 입력을 켜는 기존 옵션 이름이다. 실행 중인 정책의 종류는 공급자가 전달하며 PATH 로그의 `source=bc_v2` 또는 `source=gc_v2`로 확인한다.
+
+실기 기본 `conservative` 프로필은 속도 0.35 rad/s와 가속도 2.0 rad/s²로 200 ms당 관절별 최대 목표 변화를 약 0.014 rad로 제한한다. `--motion-profile responsive`는 각각 0.60 rad/s와 6.0 rad/s²를 적용하여 한 구간에서 약 0.042 rad까지 허용한다. 프로필을 선택할 때는 같은 옵션을 추론 서버와 PATH에 준다. 실제 정책이 작게 예측한 목표는 그대로 작다. 로그의 `target_q`, `limited_q`, `motion_scale`로 모델 출력과 후처리 후 지령을 대조한다.

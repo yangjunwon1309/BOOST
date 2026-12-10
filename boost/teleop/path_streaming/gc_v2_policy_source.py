@@ -21,10 +21,10 @@ import zmq
 from boost.io.path_transport.g1_direct_protocol import ROBOT_STATE_CHANNEL, unpack_robot_state
 from boost.io.teleimager_config import load_teleimager_config
 from boost.perception.image_graph_theia_t.embedding import _prepare_image
-from boost.perception.policy_learning.gc_v2_inference import GCInference
+from boost.perception.policy_learning.gc_v2_inference import PolicyInference
 from boost.perception.policy_learning.ik import G1Dex1Model
 from .gc_v2_control import (
-    CONFIG, LEFT, PLAN_SCHEMA, RIGHT, ROOT, URDF, config_id, load_config,
+    CONFIG, LEFT, MOTION_PROFILES, PLAN_SCHEMA, RIGHT, ROOT, URDF, config_id, load_config,
     make_points, max_move, receive, right_limits, send, socket_latest,
 )
 from .gc_v2_workspace import Workspace
@@ -303,6 +303,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
     from teleop.utils.recording_image_client import RecordingImageClient
 
     context = zmq.Context.instance()
+    gc = inference.policy == "gc"
+    decision_period_ns = TICK_NS * (5 if gc else 1)
     camera_cfg, hosts, _, _ = load_teleimager_config(args.relay_config, CAMERAS)
     for camera in CAMERAS:
         if not camera_cfg.get(camera, {}).get("enable_recording_zmq"):
@@ -326,7 +328,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
             stack.callback(publisher.close)
             feedback_socket = socket_latest(context, zmq.SUB, cfg["feedback_endpoint"])
             stack.callback(feedback_socket.close)
-        print(f"[GC] {'PATH proposal' if args.publish else 'shadow'}; {inference.checkpoint}; cameras={hosts}", flush=True)
+        print(f"[{inference.policy.upper()}] {'PATH proposal' if args.publish else 'shadow'}; "
+              f"{inference.checkpoint}; cameras={hosts}", flush=True)
         # Warm CUDA before collecting deadlines.
         inference.encode([np.zeros((224, 224, 3), np.uint8)] * 2)
         inference.predict(np.zeros(156, np.float32), np.zeros(7, np.float32), False)
@@ -368,6 +371,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 session_began_ns = now
                 next_decision_ns = 0
             try:
+                if session and feedback.get("policy", "gc") != inference.policy:
+                    raise ValueError("PATH policy differs from the running inference server")
                 history, sensor_error, last_invalid_ns = observations.latest()
                 if session and last_invalid_ns >= session_began_ns:
                     raise ValueError(str(sensor_error or "an observation was lost during GC control"))
@@ -378,7 +383,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     raise ValueError("observation collector stalled")
                 sequences = [frame.sequence for frame in frames]
                 if obs >= next_decision_ns and (not session or obs >= session_began_ns):
-                    next_decision_ns = obs + 5 * TICK_NS - 2_000_000
+                    next_decision_ns = obs + decision_period_ns - 2_000_000
                     ee = kin.forward(robot.q)
                     ik_started = time.monotonic_ns()
                     feature_key = tuple((frame.sequence, frame.capture_monotonic_time_ns) for frame in frames)
@@ -391,39 +396,46 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         encoded_key = feature_key
                     encode_ms = (time.monotonic_ns() - ik_started) / 1e6
                     previous = np.zeros(7, dtype=np.float32)
-                    valid = len(history) == 6 and (not session or history[0][0] >= session_began_ns)
+                    valid = gc and len(history) == 6 and (not session or history[0][0] >= session_began_ns)
                     if valid:
                         delta = np.linalg.inv(kin.forward(history[0][1].q)) @ ee
                         previous[:] = np.r_[delta[:3, 3], Rotation.from_matrix(delta[:3, :3]).as_rotvec(), applied_grip]
                     state = inference.state(encoded, proprio(robot, hand, ee))
-                    z = inference.predict(state, previous, valid)
-                    delta = np.eye(4)
-                    delta[:3, :3] = Rotation.from_rotvec(z[3:6]).as_matrix()
-                    delta[:3, 3] = z[:3]
-                    target = ee @ delta
-                    solution = kin.ik_right_arm(robot.q, target)
+                    action = inference.predict(state, previous, valid)
+                    solution = None
+                    if gc:
+                        delta = np.eye(4)
+                        delta[:3, :3] = Rotation.from_rotvec(action[3:6]).as_matrix()
+                        delta[:3, 3] = action[:3]
+                        solution = kin.ik_right_arm(robot.q, ee @ delta)
+                    target_q = solution.q_arm7 if solution is not None else action[:7]
+                    ik_failed = bool(solution.failed) if solution is not None else None
                     if session is not None:
                         start = np.asarray(feedback["anchor"])
                         left = np.asarray(feedback["left"])
                     else:
                         start, left = robot.q[RIGHT], robot.q[LEFT]
                     limit = max_move(cfg)
-                    change = solution.q_arm7 - start
+                    change = target_q - start
                     factor = min(1., limit / max(np.max(np.abs(change)), 1e-8))
                     end = np.clip(start + factor * change, lo, hi)
                     points = make_points(start, end)
                     if workspace is not None:
                         workspace.check(robot.q, left, start, end)
                     elapsed_ms = (time.monotonic_ns() - obs) / 1e6
-                    eligible = (not solution.failed and elapsed_ms <= cfg["decision_deadline_ms"]
+                    eligible = (not ik_failed and elapsed_ms <= cfg["decision_deadline_ms"]
                                 and np.all(start >= lo) and np.all(start <= hi))
+                    ik_fields = {
+                        "ik_failed": ik_failed, "ik_position_m": solution.position_error_m,
+                        "ik_rotation_rad": solution.rotation_error_rad, "ik_q": target_q.tolist(),
+                    } if solution is not None else {}
                     log({
-                        "type": "decision", "obs_ns": obs, "session": session,
+                        "type": "decision", "obs_ns": obs, "session": session, "policy": inference.policy,
                         "sequences": sequences, "camera_age_ms": ages, "camera_skew_ms": skew,
                         "g1_q": robot.q.tolist(), "grip_q_dq": hand, "applied_grip_rad": applied_grip,
-                        "state": state.tolist(), "mprev": int(valid), "previous": previous.tolist(), "z": z.tolist(),
-                        "ik_failed": bool(solution.failed), "ik_position_m": solution.position_error_m,
-                        "ik_rotation_rad": solution.rotation_error_rad, "ik_q": solution.q_arm7.tolist(),
+                        "state": state.tolist(), "mprev": int(valid), "previous": previous.tolist(),
+                        "z" if gc else "action": action.tolist(),
+                        **ik_fields, "target_q": target_q.tolist(), "motion_scale": factor,
                         "limited_q": end.tolist(), "encoder_ms": encode_ms, "elapsed_ms": elapsed_ms,
                         "plan_q": points.tolist(), "path_grip": feedback["grip"] if feedback else None,
                         "eligible": bool(eligible),
@@ -443,15 +455,16 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                             raise sensor_error
                         seq += 1
                         send(publisher, {
-                            "schema": PLAN_SCHEMA, "session": session, "sequence": seq,
+                            "schema": PLAN_SCHEMA, "session": session, "sequence": seq, "policy": inference.policy,
+                            "anchor_sequence": feedback.get("anchor_sequence", -1),
                             "obs_ns": obs, "expires_ns": ready_until_ns, "start_q": start.tolist(),
-                            "q_right_rad": points.tolist(), "grip_rad": float(np.clip(z[6], 0, 5.4)),
-                            "ik_position_m": solution.position_error_m, "ik_rotation_rad": solution.rotation_error_rad,
+                            "q_right_rad": points.tolist(), "grip_rad": float(np.clip(action[-1], 0, 5.4)),
+                            **ik_fields,
                         })
                     latest_error = None
                 if publisher is not None and session is None and time.monotonic_ns() <= ready_until_ns:
                     send(publisher, {
-                        "ready": True, "config_id": config_id(cfg), "time_ns": obs,
+                        "ready": True, "config_id": config_id(cfg), "time_ns": obs, "policy": inference.policy,
                         "hand_grips": current_hand_grips(measurements, time.monotonic_ns()),
                     })
             except FramePairUnavailable as exc:
@@ -468,7 +481,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     latest_error = str(exc)
                     log({"type": "reject", "time_ns": now, "session": session, "reason": latest_error})
             if now - last_status >= 1_000_000_000:
-                print(f"[GC] decisions={attempts} session={session or '-'} status={latest_error or 'observing'}", flush=True)
+                print(f"[{inference.policy.upper()}] decisions={attempts} session={session or '-'} "
+                      f"status={latest_error or 'observing'}", flush=True)
                 last_status = now
             if args.max_decisions and attempts >= args.max_decisions:
                 return
@@ -507,16 +521,24 @@ def verify_recorded(args, inference, log_dir):
         pred = inference.predict(actual, previous[i], bool(valid[i]))
         reference = inference.predict(states[i], previous[i], bool(valid[i]))
         diff = np.abs(actual - states[i])
-        rotation = Rotation.from_rotvec(reference[3:6]).inv() * Rotation.from_rotvec(pred[3:6])
-        results.append({
+        result = {
             "pair": row["pair"], "max_state": float(diff.max()),
             "block_max": [float(x.max()) for x in (diff[:64], diff[64:128], diff[128:])],
-            "goal_position_mm": float(np.linalg.norm(reference[:3] - pred[:3]) * 1000),
-            "goal_rotation_deg": float(np.rad2deg(rotation.magnitude())),
-            "grip_delta_rad": float(abs(reference[6] - pred[6])),
-        })
-    passed = all(r["max_state"] <= .05 and r["goal_position_mm"] <= 1
-                 and r["goal_rotation_deg"] <= .5 for r in results)
+            "grip_delta_rad": float(abs(reference[-1] - pred[-1])),
+        }
+        if inference.policy == "gc":
+            rotation = Rotation.from_rotvec(reference[3:6]).inv() * Rotation.from_rotvec(pred[3:6])
+            result.update(goal_position_mm=float(np.linalg.norm(reference[:3] - pred[:3]) * 1000),
+                          goal_rotation_deg=float(np.rad2deg(rotation.magnitude())))
+        else:
+            result["arm_delta_rad"] = float(np.max(np.abs(reference[:7] - pred[:7])))
+        results.append(result)
+    limits = {"max_state": .05}
+    if inference.policy == "gc":
+        limits.update(goal_position_mm=1., goal_rotation_deg=.5)
+    else:
+        limits.update(arm_delta_rad=.005, grip_delta_rad=.01)
+    passed = all(all(r[key] <= limit for key, limit in limits.items()) for r in results)
     report = {"passed": passed, "rows": results}
     (log_dir / "recorded_check.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
@@ -526,7 +548,10 @@ def verify_recorded(args, inference, log_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-ckpt", "--ckpt", default="100000", help="GC EMA training step or checkpoint .pt path")
+    parser.add_argument("--policy", choices=("gc", "bc"), default="gc")
+    parser.add_argument("-ckpt", "--ckpt", default="100000", help="EMA training step or checkpoint .pt path")
+    parser.add_argument("--motion-profile", choices=MOTION_PROFILES, default="conservative",
+                        help="Real motion limits. Must match PATH when publishing.")
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--input", type=Path, default=DATA_ROOT / "boost_eval_in")
     parser.add_argument("--encoder", type=Path, default=DATA_ROOT / "theia_sim_real_check/model")
@@ -549,9 +574,9 @@ def main():
         parser.error("set --head-rotation 0 for already upright TIM2 or 180 for the original orientation")
     if args.publish and (offline_mode or args.max_decisions):
         parser.error("--publish is for continuous live operation")
-    cfg = load_config(args.config)
+    cfg = load_config(args.config, args.motion_profile)
     cv2.setNumThreads(1)
-    inference = GCInference(args.input, args.encoder, args.ckpt)
+    inference = PolicyInference(args.input, args.encoder, args.ckpt, args.policy)
     kin = G1Dex1Model()
     workspace = Workspace(kin, cfg["workspace"]) if args.publish or cfg["workspace"] else None
     log_dir = args.log_dir or DATA_ROOT / "gc_v2_real" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -559,6 +584,7 @@ def main():
     with URDF.open("rb") as stream:
         inference.hashes[str(URDF)] = hashlib.file_digest(stream, "sha256").hexdigest()
     (log_dir / "run.json").write_text(json.dumps({
+        "policy": args.policy, "motion_profile": args.motion_profile,
         "checkpoint": str(inference.checkpoint), "hashes": inference.hashes, "config": cfg,
         "head_rotation": args.head_rotation, "publish": args.publish, "calib_mode": "raw",
     }, indent=2) + "\n")
@@ -569,7 +595,7 @@ def main():
     if args.check_artifacts:
         features = inference.encode([np.zeros((224, 224, 3), np.uint8)] * 2)
         result = inference.predict(inference.state(features, np.zeros(28)), np.zeros(7), False)
-        print(f"[GC] camera features={features.shape}, GC output={result.shape}, finite={np.isfinite(result).all()}")
+        print(f"[{args.policy.upper()}] camera features={features.shape}, output={result.shape}, finite={np.isfinite(result).all()}")
         return
     with (log_dir / "decisions.jsonl").open("w", buffering=1) as out:
         def log(record):

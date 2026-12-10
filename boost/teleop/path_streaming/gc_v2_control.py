@@ -18,19 +18,28 @@ HANDOFF_NS = 90_000_000
 RIGHT = slice(22, 29)
 LEFT = slice(15, 22)
 PLAN_SCHEMA = "path.gc_v2.plan.v1"
+MOTION_PROFILES = ("conservative", "responsive")
 
 
-def load_config(path):
+def load_config(path, motion_profile="conservative"):
     config = yaml.safe_load(CONFIG.read_text())
+    overrides = {}
     if Path(path) != CONFIG:
-        config.update(yaml.safe_load(Path(path).read_text()))
+        overrides = yaml.safe_load(Path(path).read_text())
+        config.update(overrides)
+    if motion_profile == "responsive":
+        for key, limit in (("max_velocity_rad_s", .60), ("max_acceleration_rad_s2", 6.0)):
+            config[key] = overrides.get(key, limit)
+    elif motion_profile != "conservative":
+        raise ValueError(f"unknown motion profile: {motion_profile}")
     for key in ("plan_endpoint", "feedback_endpoint"):
         if not config[key].startswith("tcp://127.0.0.1:"):
             raise ValueError(f"{key} must bind to the Thor loopback interface")
     for key, limit in (("camera_max_age_ms", 100), ("camera_skew_ms", 60),
                        ("state_max_age_ms", 40), ("decision_deadline_ms", 200),
-                       ("max_tracking_error_rad", .12), ("max_velocity_rad_s", .35),
-                       ("max_acceleration_rad_s2", 2.)):
+                       ("max_tracking_error_rad", .12),
+                       ("max_velocity_rad_s", .60 if motion_profile == "responsive" else .35),
+                       ("max_acceleration_rad_s2", 6. if motion_profile == "responsive" else 2.)):
         if not 0 < config[key] <= limit:
             raise ValueError(f"{key} must be positive and at most {limit}")
     if not .01 <= config["joint_margin_rad"] <= .1:
@@ -103,7 +112,9 @@ class PolicyGate:
         self.hi -= margin
         self.mode = "idle"
         self.session = None
+        self.policy = None
         self.anchor = None
+        self.anchor_sequence = -1
         self.left = None
         self.base_q = None
         self.base_quat = None
@@ -122,6 +133,7 @@ class PolicyGate:
     def stop(self, reason):
         self.mode = "idle"
         self.session = None
+        self.policy = None
         self.plan = self.queued = None
         self.fault = reason
 
@@ -129,12 +141,16 @@ class PolicyGate:
         ready = self.ready
         if ready is None or not 0 <= now_ns - ready["time_ns"] <= 200_000_000:
             raise ValueError("GC publisher is not ready or its configuration differs")
+        policy = ready.get("policy", "gc")
+        if policy not in ("gc", "bc"):
+            raise ValueError("unsupported policy for PATH")
         if current_grips is None:
             current_grips = ready.get("hand_grips")
             if (not isinstance(current_grips, list) or len(current_grips) != 2
                     or any(type(bit) is not bool for bit in current_grips)):
                 raise ValueError("waiting for fresh Dex1 open/close commands")
         self.anchor = q[RIGHT].copy()
+        self.anchor_sequence = -1
         self.left = q[LEFT].copy()
         self.base_q = q[:15].copy()
         self.base_quat = np.asarray(base_quat).copy()
@@ -146,6 +162,7 @@ class PolicyGate:
         self.grip_count = 0
         self.armed_ns = now_ns
         self.session = uuid.uuid4().hex
+        self.policy = policy
         self.mode = "policy"
         self.fault = None
 
@@ -154,12 +171,19 @@ class PolicyGate:
             return None
         if msg.get("fault"):
             raise ValueError(str(msg["fault"])[:150])
+        if msg.get("policy", "gc") != self.policy:
+            raise ValueError("unexpected policy for this PATH session")
         seq = msg["sequence"]
         obs = msg["obs_ns"]
         expires = msg["expires_ns"]
         if msg.get("schema") != PLAN_SCHEMA or any(type(x) is not int for x in (seq, obs, expires)):
             raise ValueError("invalid plan schema")
         if seq <= self.sequence:
+            return None
+        anchor_sequence = self.plan["sequence"] if self.plan else self.anchor_sequence
+        if msg.get("anchor_sequence", anchor_sequence) != anchor_sequence:
+            # A new segment can begin while the next inference is running.
+            # A proposal built from the previous endpoint cannot be applied.
             return None
         deadline = int(self.config["decision_deadline_ms"] * 1e6)
         if not self.armed_ns <= obs <= now_ns <= obs + deadline or expires != obs + deadline:
@@ -176,14 +200,15 @@ class PolicyGate:
             raise ValueError("plan exceeds velocity or acceleration limit")
         if not np.allclose(points, make_points(start, end), atol=1e-8, rtol=0):
             raise ValueError("unexpected interpolation")
-        if not (0 <= float(msg["ik_position_m"]) <= .001
-                and 0 <= float(msg["ik_rotation_rad"]) <= np.deg2rad(.5)):
+        if self.policy == "gc" and not (0 <= float(msg["ik_position_m"]) <= .001
+                                       and 0 <= float(msg["ik_rotation_rad"]) <= np.deg2rad(.5)):
             raise ValueError("IK residual exceeds tolerance")
         reference = self.plan["end"] if self.plan else self.anchor
         if not np.allclose(reference, start, atol=1e-5, rtol=0):
             raise ValueError("plan does not match the PATH reference")
         self.sequence = seq
-        return {"start": start, "end": end, "expires": expires, "grip": grip, "accepted_ns": now_ns}
+        return {"start": start, "end": end, "expires": expires, "grip": grip,
+                "accepted_ns": now_ns, "sequence": seq}
 
     def _update_grip(self, grip):
         proposed = self.right_grip
@@ -225,6 +250,7 @@ class PolicyGate:
                     self.queued = candidate
                 if self.plan and now_ns >= self.plan["start_ns"] + PERIOD_NS:
                     self.anchor = self.plan["end"]
+                    self.anchor_sequence = self.plan["sequence"]
                     self.last_publish_ns = self.plan["start_ns"] + PERIOD_NS
                     self.plan = None
                 if self.plan is None and self.queued is not None:
@@ -260,10 +286,12 @@ class PolicyGate:
                 self.stop(str(exc))
         send(self.outbox, {
             "mode": self.mode, "session": self.session, "fault": self.fault,
+            "policy": self.policy,
             "time_ns": now_ns,
             "anchor": None if self.mode != "policy" else (
                 self.plan["end"] if self.plan else self.anchor
             ).tolist(),
+            "anchor_sequence": self.plan["sequence"] if self.plan else self.anchor_sequence,
             "left": self.left.tolist() if self.mode == "policy" else None,
             "moves_after_ns": self.plan["start_ns"] + PERIOD_NS if self.plan else now_ns,
             "grip": [self.left_grip, self.right_grip],

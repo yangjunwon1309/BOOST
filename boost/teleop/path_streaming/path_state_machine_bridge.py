@@ -65,7 +65,7 @@ from boost.io.path_transport.path_schema import (
     qp_sample_reference,
 )
 from boost.teleop.path_streaming.gc_v2_control import CONFIG as GC_CONFIG
-from boost.teleop.path_streaming.gc_v2_control import PolicyGate, load_config as load_gc_config
+from boost.teleop.path_streaming.gc_v2_control import MOTION_PROFILES, PolicyGate, load_config as load_gc_config
 from boost.io.path_transport.zmq_bus import pack_topic, unpack_topic
 from boost.control.arm.path_planning.unitree_arm_nonlinear_ik import UnitreeG1ArmNonlinearIK
 from boost.teleop.path_core.references.damped_se3 import DampedSE3Reference, so3_log
@@ -139,6 +139,8 @@ def parse_args() -> argparse.Namespace:
                             help="Enable GC mode with defaults and explicit terminal arming.")
     gc_options.add_argument("--gc-v2-config", type=Path,
                             help="Enable GC mode with a custom configuration.")
+    parser.add_argument("--motion-profile", choices=MOTION_PROFILES, default="conservative",
+                        help="Real policy motion limits. Must match the policy source.")
     parser.add_argument("--fps", type=float, default=50.0)
     parser.add_argument(
         "--reference-config",
@@ -1036,7 +1038,7 @@ def main() -> int:
             raise ValueError("GC PATH requires an interactive terminal and BOOST_ALLOW_HARDWARE_CONTROL=1")
         if not args.direct_lcm_state or args.auto_arm_xr_tracking or args.end_effector_model != "dex1":
             raise ValueError("GC PATH requires direct G1 telemetry, manual enable and the Dex1 model")
-        gc_config = load_gc_config(args.gc_v2_config)
+        gc_config = load_gc_config(args.gc_v2_config, args.motion_profile)
     if not 0.0 <= float(args.shared_position_alpha) <= 1.0:
         raise ValueError("--shared-position-alpha must be within [0, 1]")
     hand_axis_local_override = args.hand_axis_local is not None
@@ -2043,7 +2045,7 @@ def main() -> int:
                             raise ValueError("G1 joint state stale")
                         gc_gate.arm(latest_robot_q, latest_robot_base_quat, time.monotonic_ns(), last_sent_grips)
                         set_pico_tracking_armed(False, "terminal g")
-                        log("GC policy enabled")
+                        log(f"{gc_gate.policy.upper()} v2 policy enabled")
                     except ValueError as exc:
                         log(f"GC enable rejected: {exc}")
             elif gc_gate is not None and keyboard_command in {"x", TerminalKeyInput.QUIT}:
@@ -2184,8 +2186,9 @@ def main() -> int:
                 if before == "policy" and gc_gate.mode == "idle":
                     log(f"GC arm ownership released: {gc_gate.fault}")
             if gc_q is not None:
+                policy_mode = f"{gc_gate.policy}_v2"
                 qp_payload = qp_sample_reference(
-                    gc_q, state=current_state, source="gc_v2", control_mode="gc_v2",
+                    gc_q, state=current_state, source=policy_mode, control_mode=policy_mode,
                     feasible=True, timestamp_us=tick_us,
                 )
             elif (gc_gate is None or gc_gate.mode == "manual") and latest_robot_q is not None and current_state in {"teleop", "intention"}:

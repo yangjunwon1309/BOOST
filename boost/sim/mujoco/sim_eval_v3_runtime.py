@@ -19,7 +19,11 @@ GPU_QUERY = (
     "nvidia-smi", "--query-gpu=temperature.gpu,utilization.gpu,memory.used",
     "--format=csv,noheader,nounits",
 )
-KERNEL_ERROR = re.compile(r"NVRM|Xid|nvidia-modeset:\s*ERROR", re.IGNORECASE)
+KERNEL_ERROR = re.compile(
+    r"(?:NVRM:.*(?:\bXid\b|\b(?:error|failed|timeout)\b|fallen off the bus|API mismatch)"
+    r"|nvidia-modeset:\s*ERROR)",
+    re.IGNORECASE,
+)
 HEALTH_FIELDS = (
     "timestamp", "nvidia_smi_status", "gpu_temperature_c", "gpu_utilization_pct",
     "gpu_memory_used_mib", "rss_bytes", "kernel_log_source", "kernel_error_lines",

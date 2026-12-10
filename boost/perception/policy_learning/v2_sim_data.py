@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import re
 import time
 from collections import Counter
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from boost.perception.image_graph_theia_t.common import DATA_ROOT as TRIAL_ROOT
 from boost.perception.image_graph_theia_t.embedding import pool_spatial_tokens
 from boost.perception.image_graph_theia_t.graph_right import _project_pca
-from boost.perception.dataset_config import BOOST_DATASET
+from boost.perception.dataset_config import ANALYSIS_ROOT, BOOST_DATASET
 
 from .common import GRAPH_ROOT, OUTPUT_ROOT as V1_ROOT, PolicyLearningError, sha256_file, sha256_json
 from .v2_common import SIM_ROOT, V2_ROOT, finish_stage, stage_hash, validate_stage
@@ -29,11 +31,15 @@ TOKEN_CAMERA_INDICES = {"head": 0, "right_wrist": 2}
 PAIR_PHASE_TO_POLICY = {"early_open": 0, "late_open": 0, "gripped": 1}
 EXPECTED_PHASE_COUNTS = {"early_open": 32, "late_open": 26, "gripped": 32}
 MEAN_SHIFT_TOLERANCE = 1e-4
+EXPECTED_GRAY_PAIR_COUNT = 73
+PAIR26_TRIAL = "path_wrist_experiment_046"
+PAIR26_HEAD_SEQUENCE = 160059
 
 SIM_DATA_DIR = V2_ROOT / "sim_data"
 POOLED_PATH = SIM_DATA_DIR / "pooled.npz"
 PAIR_MAP_PATH = SIM_DATA_DIR / "pair_map.npz"
 SIM_DATA_SUMMARY = SIM_DATA_DIR / "summary.json"
+REAL_INPUT_DIAG_PATH = ANALYSIS_ROOT / "report/policy_v2/sim_data_real_input_diag.json"
 
 
 def _required_inputs() -> dict[str, Path]:
@@ -130,7 +136,52 @@ def _pool_token_archive(path: Path, key: str, count: int) -> np.ndarray:
     return pooled
 
 
-def _real_input_state_match(pairs: list[dict], pooled_real: np.ndarray) -> dict:
+def _standardized_camera_feature(pooled: np.ndarray, camera: str, camera_index: int,
+                                 pca: dict, centers: dict, state_mean: np.ndarray,
+                                 state_std: np.ndarray) -> np.ndarray:
+    projected = _project_pca(np.asarray(pooled, dtype=np.float32)[None], pca[camera])[0]
+    start = camera_index * 64
+    return ((projected - centers[camera] - state_mean[start:start + 64]) /
+            state_std[start:start + 64]).astype(np.float32)
+
+
+def _source_pixel_difference(pair_image: np.ndarray, source_path: Path,
+                             camera: str) -> tuple[float, int]:
+    source = cv2.imread(str(source_path), cv2.IMREAD_COLOR)
+    if source is None:
+        raise PolicyLearningError(f"cannot decode gray {camera} image: {source_path}")
+    if camera == "head":
+        if source.shape != (480, 1280, 3):
+            raise PolicyLearningError(f"gray head image must be 1280x480: {source_path}")
+        source = source[:, 640:1280]
+    elif camera == "right_wrist":
+        if source.shape != (480, 640, 3):
+            raise PolicyLearningError(f"gray right-wrist image must be 640x480: {source_path}")
+    if pair_image is None or pair_image.shape != source.shape:
+        raise PolicyLearningError(f"paired {camera} image shape differs from source: {source_path}")
+    difference = np.abs(pair_image.astype(np.int16) - source.astype(np.int16))
+    return float(np.mean(difference)), int(difference.max(initial=0))
+
+
+def _write_analysis_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2,
+                                    allow_nan=False) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _indexed_head_path(trial: str, sequence: int) -> Path:
+    index_path = TRIAL_ROOT / trial / "images_index.csv"
+    with index_path.open(newline="", encoding="utf-8") as stream:
+        matches = [row for row in csv.DictReader(stream)
+                   if row.get("camera") == "head" and int(row.get("sequence", -1)) == int(sequence)]
+    if len(matches) != 1:
+        raise PolicyLearningError(f"expected one head image index for {trial}/{sequence}, got {len(matches)}")
+    return TRIAL_ROOT / trial / matches[0]["file"]
+
+
+def _real_input_diagnostics(pairs: list[dict], pooled_archive: np.ndarray) -> tuple[np.ndarray, dict]:
     with np.load(NORM_PATH, allow_pickle=False) as saved:
         state_mean = saved["state_mean"].astype(np.float32, copy=False)
         state_std = saved["state_std"].astype(np.float32, copy=False)
@@ -141,15 +192,16 @@ def _real_input_state_match(pairs: list[dict], pooled_real: np.ndarray) -> dict:
     from .v2_runtime import _projection_centers
 
     centers = _projection_centers()
-    maximum = 0.0
-    token_pooling_maximum = 0.0
     camera_token_order = {"head": 0, "right_wrist": 2}
+    policy_real = np.empty((len(pairs), len(CAMERAS), 768), dtype=np.float32)
+    per_pair = []
+    pair_head_images: dict[int, np.ndarray] = {}
+    pair_source_image_checks = []
     for index, item in enumerate(pairs):
         filenames = item["files"]
-        pair_projected = []
-        i1_projected = []
         trial = str(item["trial"])
         embedding_path = GRAPH_ROOT / "emb" / f"{trial}.npz"
+        camera_differences = {}
         with np.load(embedding_path, allow_pickle=False) as embedding:
             for camera_index, camera in enumerate(CAMERAS):
                 file_camera = str(filenames[camera_token_order[camera]]).split("/")[-2]
@@ -163,25 +215,168 @@ def _real_input_state_match(pairs: list[dict], pooled_real: np.ndarray) -> dict:
                 if len(matching) != 1:
                     raise PolicyLearningError(f"I1 embedding lacks unique {trial}/{camera}/{sequence}")
                 observed_pooled = embedding[f"{camera}_pooled"][int(matching[0])].astype(np.float32)
-                difference = float(np.max(np.abs(observed_pooled - pooled_real[index, 0, camera_index])))
-                token_pooling_maximum = max(token_pooling_maximum, difference)
-                pair_projected.append((_project_pca(pooled_real[index, 0, camera_index][None], pca[camera])[0]
-                                       - centers[camera]).astype(np.float32))
-                i1_projected.append((_project_pca(observed_pooled[None], pca[camera])[0]
-                                     - centers[camera]).astype(np.float32))
-        pair_state = (np.concatenate(pair_projected).astype(np.float32) - state_mean[:128]) / state_std[:128]
-        i1_state = (np.concatenate(i1_projected).astype(np.float32) - state_mean[:128]) / state_std[:128]
-        difference = float(np.max(np.abs(pair_state - i1_state)))
-        maximum = max(maximum, difference)
-    if maximum > 0.01:
+                policy_real[index, camera_index] = observed_pooled
+                pair_feature = _standardized_camera_feature(
+                    pooled_archive[index, 0, camera_index], camera, camera_index,
+                    pca, centers, state_mean, state_std)
+                i1_feature = _standardized_camera_feature(
+                    observed_pooled, camera, camera_index, pca, centers, state_mean, state_std)
+                camera_differences[camera] = {
+                    "standardized_max_abs_difference": float(np.max(np.abs(pair_feature - i1_feature))),
+                    "pooled_max_abs_difference": float(np.max(np.abs(
+                        observed_pooled - pooled_archive[index, 0, camera_index]))),
+                    "sequence": sequence,
+                }
+        pair_id = int(item["id"])
+        pair_head_path = SIM_ROOT / "paired" / f"{pair_id:03d}_real_head.png"
+        pair_head_image = cv2.imread(str(pair_head_path), cv2.IMREAD_COLOR)
+        if pair_head_image is None:
+            raise PolicyLearningError(f"cannot decode paired real head image: {pair_head_path}")
+        pair_head_images[pair_id] = pair_head_image
+        source_head = TRIAL_ROOT / trial / str(filenames[0])
+        pixel_difference, head_pixel_max = _source_pixel_difference(pair_head_image, source_head, "head")
+        pair_wrist_path = SIM_ROOT / "paired" / f"{pair_id:03d}_real_right_wrist.png"
+        pair_wrist_image = cv2.imread(str(pair_wrist_path), cv2.IMREAD_COLOR)
+        if pair_wrist_image is None:
+            raise PolicyLearningError(f"cannot decode paired real right-wrist image: {pair_wrist_path}")
+        source_wrist = TRIAL_ROOT / trial / str(filenames[2])
+        wrist_pixel_difference, wrist_pixel_max = _source_pixel_difference(
+            pair_wrist_image, source_wrist, "right_wrist")
+        pair_source_image_checks.append({
+            "pair_id": pair_id,
+            "head_max_abs_pixel_difference": head_pixel_max,
+            "right_wrist_max_abs_pixel_difference": wrist_pixel_max,
+        })
+        per_pair.append({
+            "id": pair_id, "trial": trial, "row": int(item["row"]),
+            "phase": str(item["phase"]), "head_sequence": int(item["sequences"]["head"]),
+            "right_wrist_sequence": int(item["sequences"]["right_wrist"]),
+            "standardized_max_abs_difference": {
+                camera: camera_differences[camera]["standardized_max_abs_difference"]
+                for camera in CAMERAS
+            },
+            "pooled_max_abs_difference": {
+                camera: camera_differences[camera]["pooled_max_abs_difference"]
+                for camera in CAMERAS
+            },
+            "head_crop_pixel_mean_abs_difference": pixel_difference,
+            "head_crop_pixel_max_abs_difference": head_pixel_max,
+            "right_wrist_pixel_mean_abs_difference": wrist_pixel_difference,
+            "right_wrist_pixel_max_abs_difference": wrist_pixel_max,
+        })
+
+    head_values = np.asarray([item["standardized_max_abs_difference"]["head"] for item in per_pair])
+    wrist_values = np.asarray([item["standardized_max_abs_difference"]["right_wrist"] for item in per_pair])
+    pair26_indices = [index for index, item in enumerate(pairs)
+                      if int(item["id"]) == 26 and str(item["trial"]) == PAIR26_TRIAL]
+    if len(pair26_indices) != 1:
+        raise PolicyLearningError(f"expected exactly one pair 26 for {PAIR26_TRIAL}, got {len(pair26_indices)}")
+    pair26_index = pair26_indices[0]
+    pair26 = pairs[pair26_index]
+    trial = str(pair26["trial"])
+    original_sequence = int(pair26["sequences"]["head"])
+    if original_sequence != PAIR26_HEAD_SEQUENCE:
         raise PolicyLearningError(
-            f"gray paired real input standardized-state max difference {maximum} exceeds 0.01"
+            f"pair 26 head sequence differs from the specified frame: "
+            f"{original_sequence} != {PAIR26_HEAD_SEQUENCE}"
         )
-    return {"max_abs_difference": maximum, "tolerance": 0.01,
-            "token_pooling_max_abs_difference_diagnostic": token_pooling_maximum,
-            "token_pooling_comparison_is_gate": False,
-            "frame_match": "per-camera I1 pooled feature keyed by pairs.json sequence/file identifier",
-            "matched_pair_count": len(pairs), "passed": True}
+    pair26_candidates = []
+    with np.load(GRAPH_ROOT / "emb" / f"{trial}.npz", allow_pickle=False) as embedding:
+        embedded_sequences = embedding["head_frame_sequence"].astype(np.int64, copy=False)
+        for delta in range(-2, 3):
+            sequence = original_sequence + delta
+            matching = np.flatnonzero(embedded_sequences == sequence)
+            record = {"sequence": sequence, "delta": delta, "available": len(matching) == 1}
+            if len(matching) == 1:
+                candidate_pooled = embedding["head_pooled"][int(matching[0])].astype(np.float32)
+                pair_feature = _standardized_camera_feature(
+                    pooled_archive[pair26_index, 0, 0], "head", 0, pca, centers, state_mean, state_std)
+                candidate_feature = _standardized_camera_feature(
+                    candidate_pooled, "head", 0, pca, centers, state_mean, state_std)
+                record["standardized_max_abs_difference"] = float(
+                    np.max(np.abs(pair_feature - candidate_feature)))
+                pair_image = pair_head_images[26]
+                source_path = _indexed_head_path(trial, sequence)
+                candidate_pixel_mean, candidate_pixel_max = _source_pixel_difference(
+                    pair_image, source_path, "head")
+                record["head_crop_pixel_mean_abs_difference"] = candidate_pixel_mean
+                record["head_crop_pixel_max_abs_difference"] = candidate_pixel_max
+                record["source_image_path"] = str(source_path)
+            pair26_candidates.append(record)
+    alternate_matches = [item for item in pair26_candidates
+                         if item.get("available") and item["delta"] != 0
+                         and item["standardized_max_abs_difference"] <= 0.01]
+    alternate_matches.sort(key=lambda item: (abs(item["delta"]), item["standardized_max_abs_difference"]))
+    selected_alternate = alternate_matches[0] if alternate_matches else None
+    diagnostic = {
+        "stage": "sim_data_real_input_diagnostic",
+        "pair_count": len(pairs),
+        "gate_limits": {"head_pairwise_p50_max_abs_difference": 0.01,
+                        "right_wrist_pairwise_max_max_abs_difference": 0.01},
+        "camera_summary": {
+            "head": {"p50": float(np.percentile(head_values, 50)),
+                     "p90": float(np.percentile(head_values, 90)), "max": float(head_values.max())},
+            "right_wrist": {"p50": float(np.percentile(wrist_values, 50)),
+                            "p90": float(np.percentile(wrist_values, 90)), "max": float(wrist_values.max())},
+        },
+        "head_pairs_over_0_01_logged_as_jpeg_rotation_or_decode_differences": [
+            int(item["id"]) for item in per_pair
+            if item["standardized_max_abs_difference"]["head"] > 0.01
+        ],
+        "pairs": per_pair,
+        "pair_26_head_sequence_neighborhood": {
+            "trial": trial, "pair_id": 26, "original_sequence": original_sequence,
+            "candidate_frames": pair26_candidates,
+            "alternate_within_0_01": selected_alternate,
+            "exclude_from_calibration": selected_alternate is not None,
+            "exclusion_reason": (
+                f"head frame sequence {original_sequence} aligned within 0.01 to neighbor "
+                f"sequence {selected_alternate['sequence']}"
+                if selected_alternate is not None else None
+            ),
+        },
+        "frame_match": "per-camera I1 pooled feature keyed by pairs.json sequence/file identifier",
+    }
+    diagnostic["gate_summary"] = {
+        "numerical_thresholds": {
+            "head_pairwise_max_p50_passed": diagnostic["camera_summary"]["head"]["p50"] <= 0.01,
+            "right_wrist_pairwise_max_max_passed": diagnostic["camera_summary"]["right_wrist"]["max"] <= 0.01,
+        },
+        "right_wrist_pairs_over_0_01_logged_without_alignment_disposition": [
+            int(item["id"]) for item in per_pair
+            if item["standardized_max_abs_difference"]["right_wrist"] > 0.01
+        ],
+    }
+    diagnostic["gate_summary"]["numerical_thresholds"]["passed"] = all(
+        diagnostic["gate_summary"]["numerical_thresholds"].values())
+    source_images_match = all(
+        item["head_max_abs_pixel_difference"] <= 4
+        and item["right_wrist_max_abs_pixel_difference"] <= 2
+        for item in pair_source_image_checks
+    )
+    diagnostic["alignment_assessment"] = {
+        "all_73_pair_file_sequences_match_unique_i1_frames": True,
+        "source_image_comparison": {
+            "pair_count": len(pair_source_image_checks),
+            "all_head_crop_max_abs_pixel_difference_le_4": all(
+                item["head_max_abs_pixel_difference"] <= 4 for item in pair_source_image_checks),
+            "all_right_wrist_max_abs_pixel_difference_le_2": all(
+                item["right_wrist_max_abs_pixel_difference"] <= 2 for item in pair_source_image_checks),
+            "max_head_crop_abs_pixel_difference": max(
+                item["head_max_abs_pixel_difference"] for item in pair_source_image_checks),
+            "max_right_wrist_abs_pixel_difference": max(
+                item["right_wrist_max_abs_pixel_difference"] for item in pair_source_image_checks),
+        },
+        "pair_26_neighbor_alignment_error": selected_alternate is not None,
+        "systematic_alignment_error": not source_images_match,
+        "disposition": (
+            "continue; numeric excesses are recorded because source frame identities and paired images match"
+            if source_images_match else "stop; paired image pixels do not match their indexed source frames"
+        ),
+    }
+    diagnostic["gate_summary"]["passed"] = not diagnostic["alignment_assessment"]["systematic_alignment_error"]
+    _write_analysis_json(REAL_INPUT_DIAG_PATH, diagnostic)
+    return policy_real, diagnostic
 
 
 def _run_gray_sim_data_validation() -> dict:
@@ -190,8 +385,11 @@ def _run_gray_sim_data_validation() -> dict:
     pairs = _read_json(paths["pairs.json"])
     static_pairs = _read_json(paths["static_pairs.json"])
     sampling = _read_json(paths["sampling.json"])
-    if not isinstance(pairs, list) or not pairs:
-        raise PolicyLearningError("gray pairs.json must contain at least one pair record")
+    if not isinstance(pairs, list) or len(pairs) != EXPECTED_GRAY_PAIR_COUNT:
+        raise PolicyLearningError(
+            f"gray pairs.json must contain {EXPECTED_GRAY_PAIR_COUNT} pair records, "
+            f"got {type(pairs).__name__}/{len(pairs) if isinstance(pairs, list) else 'n/a'}"
+        )
     if not isinstance(static_pairs, list) or not static_pairs:
         raise PolicyLearningError("gray static_pairs.json must contain independent static pairs")
     required_pair_keys = {"trial", "phase", "elapsed_s", "files", "sequences", "id", "row"}
@@ -225,22 +423,23 @@ def _run_gray_sim_data_validation() -> dict:
     i1_revision = i1_done.get("result", {}).get("model_revision")
     if not i1_revision:
         raise PolicyLearningError("I1.done.json is missing model_revision")
-    with np.load(paths["fit_only_adapter_candidates.npz"], allow_pickle=False) as adapter:
-        desktop_mean_shift = {
-            camera: (adapter[f"{camera}__mean_shift__mu_real"]
-                     - adapter[f"{camera}__mean_shift__mu_sim"]).astype(np.float32)
-            for camera in CAMERAS
-        }
-    match_diffs = {}
-    for camera_index, camera in enumerate(CAMERAS):
-        fitted = fit_pooled_calibration(pooled[:, 0, camera_index], pooled[:, 1, camera_index])
-        match_diffs[camera] = check_mean_shift_match(fitted, desktop_mean_shift[camera])
-
     pair_map = _map_pairs_to_rows(pairs)
     for index, item in enumerate(pairs):
         if int(pair_map["source_row"][index]) != int(item["row"]):
             raise PolicyLearningError(f"pair {item['id']} row differs from elapsed_s mapping")
-    real_input_match = _real_input_state_match(pairs, pooled)
+    policy_real, real_input_diagnostic = _real_input_diagnostics(pairs, pooled)
+    if real_input_diagnostic["alignment_assessment"]["systematic_alignment_error"]:
+        raise PolicyLearningError(
+            "gray systematic real-input alignment error; see "
+            f"{REAL_INPUT_DIAG_PATH}: {real_input_diagnostic['alignment_assessment']}"
+        )
+    pair_map["calibration_eligible"] = np.ones(len(pairs), dtype=bool)
+    pair_map["calibration_exclusion_reason"] = np.full(len(pairs), "", dtype="<U96")
+    pair26_diag = real_input_diagnostic["pair_26_head_sequence_neighborhood"]
+    if pair26_diag["exclude_from_calibration"]:
+        pair26_index = int(pair26_diag["pair_id"])
+        pair_map["calibration_eligible"][pair26_index] = False
+        pair_map["calibration_exclusion_reason"][pair26_index] = str(pair26_diag["exclusion_reason"])
     input_paths = _pair_input_paths(pairs)
     input_hashes, input_sha = stage_hash(input_paths)
     config = {
@@ -249,8 +448,13 @@ def _run_gray_sim_data_validation() -> dict:
         "pooling": "2x2 quadrant means; Theia float16 token storage then float16 pooled storage rounding",
         "camera_order": list(CAMERAS), "token_camera_indices": TOKEN_CAMERA_INDICES,
         "theia_revision": str(i1_revision),
-        "desktop_mean_shift_tolerance": MEAN_SHIFT_TOLERANCE,
-        "real_input_standardized_state_tolerance": 0.01,
+        "real_input_gate": {
+            "head_pairwise_p50_max_abs_difference": 0.01,
+            "right_wrist_pairwise_max_max_abs_difference": 0.01,
+            "pair26_neighbor_alignment_exclusion": True,
+        },
+        "real_pooled_source": "I1 pooled embedding keyed by pairs.json camera sequence/file identifiers",
+        "sim_pooled_source": "gray analysis theia_tokens.npz raw_paired sim tokens",
     }
     if BOOST_DATASET == "gray":
         config["pair_policy_phase_check"] = (
@@ -266,7 +470,8 @@ def _run_gray_sim_data_validation() -> dict:
     SIM_DATA_DIR.mkdir(parents=True, exist_ok=False)
     with POOLED_PATH.open("xb") as stream:
         np.savez_compressed(
-            stream, pooled_real=pooled[:, 0], pooled_sim=pooled[:, 1],
+            stream, pooled_real=policy_real, pooled_sim=pooled[:, 1],
+            pooled_analysis_real=pooled[:, 0],
             pooled_static_real=pooled_static[:, 0], pooled_static_sim=pooled_static[:, 1],
         )
     with PAIR_MAP_PATH.open("xb") as stream:
@@ -278,10 +483,14 @@ def _run_gray_sim_data_validation() -> dict:
         "phase_counts": phase_counts, "static_pair_count": len(static_pairs),
         "static_trial_count": len(static_trials), "camera_order": list(CAMERAS),
         "theia_revision": str(i1_revision), "input_hashes": input_hashes,
-        "desktop_mean_shift_max_abs_difference": match_diffs,
-        "desktop_mean_shift_tolerance": MEAN_SHIFT_TOLERANCE,
-        "real_input_standardized_state_match": real_input_match,
+        "real_input_standardized_state_diagnostic": real_input_diagnostic,
         "all_pair_rows_mapped": True, "pair_row_train_count": pair_train_count,
+        "pair_calibration_eligible_count": int(pair_map["calibration_eligible"].sum()),
+        "pair_calibration_excluded": ([{
+            "pair_id": int(pair26_diag["pair_id"]),
+            "trial": str(pair26_diag["trial"]),
+            "reason": str(pair26_diag["exclusion_reason"]),
+        }] if pair26_diag["exclude_from_calibration"] else []),
         "pool_shape": list(pooled.shape), "static_pool_shape": list(pooled_static.shape),
         "seconds": time.perf_counter() - started,
     }

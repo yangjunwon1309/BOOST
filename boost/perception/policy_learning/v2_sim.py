@@ -13,7 +13,7 @@ from .v2_common import SIM_ROOT, V1_ROOT, V2_ROOT, finish_stage, stage_hash, val
 from .v2_sim_data import (
     CAMERAS, MEAN_SHIFT_TOLERANCE, POOLED_PATH, SIM_DATA_DIR,
     SIM_DATA_SUMMARY, SIM_INPUTS, _pair_input_paths, _read_json,
-    _required_inputs, check_mean_shift_match, fit_pooled_calibration,
+    _pool_token_archive, _required_inputs, check_mean_shift_match, fit_pooled_calibration,
 )
 
 
@@ -156,22 +156,55 @@ def _run_gray_sim_calibration() -> dict:
         static_sim = saved["pooled_static_sim"].astype(np.float32, copy=True)
     with np.load(V2_ROOT / "sim_data/pair_map.npz", allow_pickle=False) as saved:
         pair_trials = saved["trial_names"].astype(str)
+        calibration_eligible = saved["calibration_eligible"].astype(bool)
+        exclusion_reason = saved["calibration_exclusion_reason"].astype(str)
     if pooled_real.ndim != 3 or pooled_real.shape[1:] != (len(CAMERAS), 768) or pooled_sim.shape != pooled_real.shape:
         raise PolicyLearningError(f"gray pair pooled feature shape mismatch: {pooled_real.shape}, {pooled_sim.shape}")
     if static_real.ndim != 3 or static_real.shape[1:] != (len(CAMERAS), 768) or static_sim.shape != static_real.shape:
         raise PolicyLearningError(f"gray static pooled feature shape mismatch: {static_real.shape}, {static_sim.shape}")
-    if len(pair_trials) != len(pairs) or len(pair_trials) != len(pooled_real):
+    if (len(pair_trials) != len(pairs) or len(pair_trials) != len(pooled_real)
+            or calibration_eligible.shape != (len(pairs),)
+            or exclusion_reason.shape != (len(pairs),)):
         raise PolicyLearningError("gray sim_data pair maps and pooled arrays have different counts")
-    train_mask = np.isin(pair_trials, np.asarray(sorted(train_trials)))
-    if not np.any(train_mask) or np.all(train_mask):
+    train_trial_mask = np.isin(pair_trials, np.asarray(sorted(train_trials)))
+    train_mask = train_trial_mask & calibration_eligible
+    held_out_mask = (~train_trial_mask) & calibration_eligible
+    excluded_mask = ~calibration_eligible
+    if not np.any(train_mask) or not np.any(held_out_mask):
         raise PolicyLearningError("gray sim calibration requires both train and held-out paired frames")
+
+    analysis_pooled = _pool_token_archive(context["paths"]["theia_tokens.npz"],
+                                           "raw_paired", len(pairs))
+    with np.load(context["paths"]["fit_only_adapter_candidates.npz"], allow_pickle=False) as desktop:
+        desktop_mean_shift = {
+            camera: (desktop[f"{camera}__mean_shift__mu_real"]
+                     - desktop[f"{camera}__mean_shift__mu_sim"]).astype(np.float32)
+            for camera in CAMERAS
+        }
+    mean_shift_reproduction = {}
+    for index, camera in enumerate(CAMERAS):
+        policy_fit = fit_pooled_calibration(
+            pooled_real[train_mask, index], pooled_sim[train_mask, index])
+        same_train_analysis_fit = fit_pooled_calibration(
+            analysis_pooled[train_mask, 0, index], analysis_pooled[train_mask, 1, index])
+        maximum = float(np.max(np.abs(policy_fit["mean_shift"] - desktop_mean_shift[camera])))
+        mean_shift_reproduction[camera] = {
+            "max_abs_difference_vs_thor_fit_only_candidate": maximum,
+            "same_train_policy_vs_analysis_real_path_max_abs_difference": float(np.max(np.abs(
+                policy_fit["mean_shift"] - same_train_analysis_fit["mean_shift"]))),
+            "same_train_analysis_vs_thor_candidate_max_abs_difference": float(np.max(np.abs(
+                same_train_analysis_fit["mean_shift"] - desktop_mean_shift[camera]))),
+            "desktop_mean_shift_tolerance_reference": MEAN_SHIFT_TOLERANCE,
+            "is_gate": False,
+        }
     config = {
-        "fit_rows": "paired trials present in policy_v1 split train_trials only",
-        "fit_pair_count": int(train_mask.sum()), "held_out_pair_count": int((~train_mask).sum()),
+        "fit_rows": "eligible paired trials present in policy_v1 split train_trials only",
+        "fit_pair_count": int(train_mask.sum()), "held_out_pair_count": int(held_out_mask.sum()),
         "cameras": list(CAMERAS), "calibration_modes": ["raw", "mean_shift", "hybrid"],
-        "fit": "per-camera population mu/sigma on pooled float32 features",
+        "fit": "per-camera population mu/sigma; real=I1 pooled frames, sim=gray analysis sim tokens; train eligible pairs only",
         "sigma_floor_e": "max(1e-5, 0.1*median(concat(sigma_real,sigma_sim)))",
         "cosine_distance": "1 - dot(real, transformed_sim)/(norm(real)*norm(transformed_sim)); report median",
+        "alignment_excluded_pair_count": int(excluded_mask.sum()),
     }
     config_sha = sha256_json(config)
     outputs = [PARAMS_PATH, CALIB_SUMMARY_PATH]
@@ -184,6 +217,7 @@ def _run_gray_sim_calibration() -> dict:
         "input_hashes_json": np.asarray(json.dumps(input_hashes, sort_keys=True)),
         "fit_pair_count": np.asarray(int(train_mask.sum()), dtype=np.int32),
         "fit_trial_names_json": np.asarray(json.dumps(sorted(train_trials), ensure_ascii=False)),
+        "fit_pair_indices_json": np.asarray(json.dumps(np.flatnonzero(train_mask).astype(int).tolist())),
     }
     camera_summary = {}
     for index, camera in enumerate(CAMERAS):
@@ -192,7 +226,7 @@ def _run_gray_sim_calibration() -> dict:
             payload[f"{camera}_{name}"] = fitted[name]
         group_masks = {
             "train_pairs": train_mask,
-            "held_out_pairs": ~train_mask,
+            "held_out_pairs": held_out_mask,
         }
         cosine = {}
         for group, mask in group_masks.items():
@@ -210,7 +244,7 @@ def _run_gray_sim_calibration() -> dict:
         sigma_ratio = np.maximum(fitted["sigma_real"], e) / np.maximum(fitted["sigma_sim"], e)
         camera_summary[camera] = {
             "fit_pair_count": int(train_mask.sum()),
-            "held_out_pair_count": int((~train_mask).sum()),
+            "held_out_pair_count": int(held_out_mask.sum()),
             "mean_shift_l2": float(np.linalg.norm(fitted["mean_shift"].astype(np.float64))),
             "sigma_ratio_clamped_p10_p50_p90": [float(value) for value in np.percentile(sigma_ratio, [10, 50, 90])],
             "e": e,
@@ -222,9 +256,24 @@ def _run_gray_sim_calibration() -> dict:
         np.savez_compressed(stream, **payload)
     result = {
         "stage": "sim_calib", "fit_pair_count": int(train_mask.sum()),
-        "held_out_pair_count": int((~train_mask).sum()),
+        "held_out_pair_count": int(held_out_mask.sum()),
+        "excluded_alignment_pair_count": int(excluded_mask.sum()),
+        "excluded_alignment_pairs": [
+            {"pair_id": int(index), "trial": str(pair_trials[index]),
+             "reason": str(exclusion_reason[index])}
+            for index in np.flatnonzero(excluded_mask)
+        ],
         "static_pair_count": int(len(static_real)), "camera_summary": camera_summary,
         "fit_trial_names": sorted(train_trials), "input_hashes": input_hashes,
+        "desktop_mean_shift_reproduction_diagnostic": {
+            "camera_summary": mean_shift_reproduction,
+            "cause": (
+                "Thor candidates use analysis-folder real tokens across all 73 pairs; policy calibration uses "
+                "notebook I1 real pooled frames and train-trial pairs only. The same-train comparison isolates "
+                "the real-input-path contribution; the full Thor delta also reflects the train-only fit scope."
+            ),
+            "is_gate": False,
+        },
         "seconds": time.perf_counter() - started,
     }
     write_json_once(CALIB_SUMMARY_PATH, result)

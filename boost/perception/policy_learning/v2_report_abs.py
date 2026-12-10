@@ -43,13 +43,14 @@ def _fmt(value, digits: int = 6) -> str:
 
 def _inputs() -> list[Path]:
     paths = [
-        TRIAL_GRADES_PATH, V1_ROOT / "split.json", V1_ROOT / "inputs_manifest.json",
+        TRIAL_GRADES_PATH, V1_ROOT / "split.json", DERIVED_ROOT / "inputs_manifest.json",
         U0_ANALYSIS_COPY, ANALYSIS_ROOT / "trial_eligibility.json",
         ANALYSIS_ROOT / "report/apriltag_failure_files.json",
         ANALYSIS_ROOT / "report/gray_manifest_summary.json",
         ANALYSIS_ROOT / "report/gray_grasp_segments_summary.json",
         ANALYSIS_ROOT / "report/orange_grasp_segments_validation.json",
         ANALYSIS_ROOT / "report/implementation_fix_notes.json",
+        ANALYSIS_ROOT / "report/policy_v2/sim_data_real_input_diag.json",
         U1_ANALYSIS_SUMMARY, GATE_IMAGE,
         DERIVED_ROOT / "img_graph_theia_t/I1.done.json",
         DERIVED_ROOT / "img_graph_theia_t/I2.done.json",
@@ -181,7 +182,16 @@ def _build_report() -> str:
     manifest_summary = read_json(ANALYSIS_ROOT / "report/gray_manifest_summary.json")
     grasp_summary = read_json(ANALYSIS_ROOT / "report/gray_grasp_segments_summary.json")
     failed_apriltag = read_json(ANALYSIS_ROOT / "report/apriltag_failure_files.json")
-    implementation_fix_notes = read_json(ANALYSIS_ROOT / "report/implementation_fix_notes.json")
+    implementation_fix_notes_path = ANALYSIS_ROOT / "report/implementation_fix_notes.json"
+    try:
+        with implementation_fix_notes_path.open(encoding="utf-8") as stream:
+            implementation_fix_notes = json.load(stream)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PolicyLearningError(
+            f"cannot read implementation-fix appendix {implementation_fix_notes_path}: {exc}"
+        ) from exc
+    if not isinstance(implementation_fix_notes, list):
+        raise PolicyLearningError("implementation_fix_notes.json must contain a JSON list")
     grade_order = ("Best", "Okay", "Worse")
     split = read_json(V1_ROOT / "split.json")
     eligible_trials = set(split["trial_order"])
@@ -196,7 +206,6 @@ def _build_report() -> str:
     ]
     u0 = read_json(U0_ANALYSIS_COPY)
     u1 = read_json(U1_ANALYSIS_SUMMARY)
-    manifest = read_json(V1_ROOT / "inputs_manifest.json")
     i1 = read_json(DERIVED_ROOT / "img_graph_theia_t/I1.done.json")["result"]
     i2 = read_json(DERIVED_ROOT / "img_graph_theia_t/I2.done.json")["result"]
     i3 = read_json(DERIVED_ROOT / "img_graph_theia_t/I3.done.json")["result"]
@@ -226,6 +235,11 @@ def _build_report() -> str:
     candidate_error = labels["absolute_error_summary"]
     asset_link = f"<{GATE_IMAGE}>"
     resource_rows = _resource_rows()
+    real_input_diag = sim_data["real_input_standardized_state_diagnostic"]
+    head_pixel_mae = np.asarray(
+        [item["head_crop_pixel_mean_abs_difference"] for item in real_input_diag["pairs"]],
+        dtype=np.float64,
+    )
     orange_rows = [
         ["101 trials", "EXPECTED_TRIAL_COUNT from dataset_config; orange remains 101; gray uses present trials with at least 120 data.csv frames"],
         ["91/10", "split.json train/held-out lengths; orange rule random10_seed0"],
@@ -321,7 +335,7 @@ def _build_report() -> str:
         "",
         "## Sim paired-frame 보정",
         "",
-        f"Input: {sim_data['pair_count']} paired frames across {sim_data['trajectory_count']} trajectories; {sim_data['static_pair_count']} independent static pairs. Full-set desktop mean-shift max abs differences={sim_data['desktop_mean_shift_max_abs_difference']} (limit 1e-4). Real input standardized state max difference={sim_data['real_input_standardized_state_match']['max_abs_difference']:.8g} (limit 0.01); pooled token difference diagnostic max={sim_data['real_input_standardized_state_match']['token_pooling_max_abs_difference_diagnostic']:.8g}. Pair sampling phase vs command-stable P4 phase is diagnostic only: {sim_data['pair_policy_phase_diagnostic']['match_count']} matches, {sim_data['pair_policy_phase_diagnostic']['mismatch_count']} differences. Calibration fit pairs={sim_calib['fit_pair_count']} train-only; held-out pairs={sim_calib['held_out_pair_count']}.",
+        f"Input: {sim_data['pair_count']} paired frames across {sim_data['trajectory_count']} trajectories; {sim_data['static_pair_count']} independent static pairs. Standardized real-input differences (thresholds head p50 <= 0.01 and right-wrist max <= 0.01): head p50/p90/max={real_input_diag['camera_summary']['head']['p50']:.8g}/{real_input_diag['camera_summary']['head']['p90']:.8g}/{real_input_diag['camera_summary']['head']['max']:.8g}; right-wrist p50/p90/max={real_input_diag['camera_summary']['right_wrist']['p50']:.8g}/{real_input_diag['camera_summary']['right_wrist']['p90']:.8g}/{real_input_diag['camera_summary']['right_wrist']['max']:.8g}. Numeric thresholds={real_input_diag['gate_summary']['numerical_thresholds']}; alignment assessment={real_input_diag['alignment_assessment']}. Head crop pixel MAE p50/p90/max={np.percentile(head_pixel_mae, 50):.8g}/{np.percentile(head_pixel_mae, 90):.8g}/{head_pixel_mae.max():.8g}. Pair 26 neighbor check={real_input_diag['pair_26_head_sequence_neighborhood']['alternate_within_0_01']}; calibration-excluded={sim_data['pair_calibration_excluded']}. Pair/P4 phase comparison is diagnostic only: {sim_data['pair_policy_phase_diagnostic']['match_count']} matches, {sim_data['pair_policy_phase_diagnostic']['mismatch_count']} differences. Calibration uses {sim_calib['fit_pair_count']} train pairs and {sim_calib['held_out_pair_count']} held-out pairs; aligned-frame exclusions={sim_calib['excluded_alignment_pairs']}. Thor mean-shift comparison is diagnostic only: {sim_calib['desktop_mean_shift_reproduction_diagnostic']}.",
         "",
         _table(["Camera", "Set", "Mode", "Sim–real cosine distance median"], calibration_rows),
         "",

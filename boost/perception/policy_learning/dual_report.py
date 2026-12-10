@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 
+import numpy as np
+
 from boost.perception.policy_learning.common import OUTPUT_ROOT, PolicyLearningError, read_json
 from boost.perception.policy_learning.dual import ALPHAS, COMPONENTS, _diag_dir, _graph_dir, alpha_tag
 
@@ -193,10 +195,13 @@ def _build_section(report: str) -> str:
     candidate_rows = _candidate_rows()
     alpha_reference, coverage_reference = _qualifying_alpha()
     resources = _resource_rows()
+    with np.load(OUTPUT_ROOT / "graph_train/nodes.npz", allow_pickle=False) as saved:
+        node_count = len(saved["row"])
+    train_count = len(read_json(OUTPUT_ROOT / "split.json")["train_trials"])
     return "\n".join([
         "## 정렬+물리 AND 규칙",
         "",
-        "정렬 입력=tcn_align; 물리 입력=Theia PCA 192; q=dex1_right_q 측정값; 노드=6402; train trial=91.",
+        f"정렬 입력=tcn_align; 물리 입력=Theia PCA 192; q=dex1_right_q 측정값; 노드={node_count}; train trial={train_count}.",
         "d_a<min(D_a,i,D_a,j); d_P<α·min(D_P,i,D_P,j); |Δq|<0.24 rad; 시간 인접 same-trial 쌍 제외; 양방향; edge weight=5.",
         "첫 기각 순서=gripper→aligned→physical; 후보 N64는 aligned 공간; κ=κ_align; M=16.",
         "",

@@ -5,16 +5,17 @@ import json
 import os
 from pathlib import Path
 
+from boost.perception.dataset_config import (
+    DATA_ROOT, DERIVED_ROOT, EXPECTED_TRIAL_COUNT, HELD_OUT_RULE, PARCEL_NAME,
+    TRIAL_GRADES_PATH,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
-DATA_ROOT = Path("/media/yjw/Extreme SSD/box_parcel_orange")
-DERIVED_ROOT = Path("/home/yjw/data/boost/derived/prep_v1")
 GRAPH_ROOT = DERIVED_ROOT / "img_graph_theia_t"
 OUTPUT_ROOT = DERIVED_ROOT / "policy_v1"
 MANIFEST_PATH = DERIVED_ROOT / "inputs_manifest.json"
 SPLIT_SEED = 0
 HELD_OUT_COUNT = 10
-EXPECTED_TRIAL_COUNT = 101
 
 
 class PolicyLearningError(RuntimeError):
@@ -67,9 +68,13 @@ def load_manifest() -> tuple[dict, str]:
     if Path(manifest.get("data_root", "")) != DATA_ROOT:
         raise PolicyLearningError("P0 inputs manifest data_root differs from DATA_ROOT")
     if int(manifest.get("trial_count", -1)) != EXPECTED_TRIAL_COUNT:
-        raise PolicyLearningError(f"expected 101 manifest trials, got {manifest.get('trial_count')}")
+        raise PolicyLearningError(
+            f"expected {EXPECTED_TRIAL_COUNT} manifest trials, got {manifest.get('trial_count')}"
+        )
     if int(manifest.get("expected_trial_count", -1)) != EXPECTED_TRIAL_COUNT:
-        raise PolicyLearningError("P0 manifest expected_trial_count is not 101")
+        raise PolicyLearningError(
+            f"P0 manifest expected_trial_count is not {EXPECTED_TRIAL_COUNT}"
+        )
     if manifest.get("incomplete_trials"):
         raise PolicyLearningError("P0 manifest contains incomplete trials")
     trials = manifest.get("trials")

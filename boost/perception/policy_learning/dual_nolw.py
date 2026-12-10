@@ -30,7 +30,7 @@ from boost.perception.policy_learning.candidate_diag import (
     _percentiles, _summarize_rule,
 )
 from boost.perception.policy_learning.common import (
-    GRAPH_ROOT, OUTPUT_ROOT, PolicyLearningError, read_json, sha256_file,
+    EXPECTED_TRIAL_COUNT, GRAPH_ROOT, OUTPUT_ROOT, PolicyLearningError, read_json, sha256_file,
     sha256_json, write_json_once,
 )
 from boost.perception.policy_learning.dataset import ROWS_PATH
@@ -113,8 +113,8 @@ def _head_inputs() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict
     train_mask = rows["train_mask"].astype(bool, copy=False)
     if not np.array_equal(train_mask, np.isin(np.asarray(all_names)[row_trial], split["train_trials"])):
         raise PolicyLearningError("dual_nolw rows train mask differs from split")
-    if len(split["train_trials"]) != 91 or len(split["held_out_trials"]) != 10:
-        raise PolicyLearningError("dual_nolw requires the existing 91/10 split")
+    if len(split["train_trials"]) + len(split["held_out_trials"]) != EXPECTED_TRIAL_COUNT:
+        raise PolicyLearningError("dual_nolw split counts differ from EXPECTED_TRIAL_COUNT")
 
     base_paths = [OUTPUT_ROOT / "split.json", ROWS_PATH, GRAPH_ROOT / "graph/time_align.json"]
     base_paths.extend(GRAPH_ROOT / "emb" / f"{name}.npz" for name in all_names)
@@ -383,8 +383,8 @@ def _shared_inputs(require_align: bool = False) -> dict:
     train_names = nodes["trial_names"].astype(str).tolist()
     global_name = {name: idx for idx, name in enumerate(all_names)}
     train_local = {name: idx for idx, name in enumerate(train_names)}
-    if set(train_names) != set(split["train_trials"]) or len(train_names) != 91:
-        raise PolicyLearningError("dual_nolw train graph differs from existing 91-trial split")
+    if set(train_names) != set(split["train_trials"]) or len(train_names) != len(split["train_trials"]):
+        raise PolicyLearningError("dual_nolw train graph differs from split.json")
     row_lookup = {(int(tid), int(row)): idx for idx, (tid, row) in enumerate(
         zip(rows["row_trial"], rows["row_ids"]))}
     query_names = np.asarray([all_names[int(tid)] for tid in rows["row_trial"]])
@@ -686,10 +686,11 @@ def _dual_nolw_graph_arrays(arrays: dict) -> tuple[dict, list[Path]]:
         "align_raw": np.load(align_graph / "D_raw.npy", allow_pickle=False).astype(np.float32, copy=False),
         "align_tolerance": np.load(align_graph / "D.npy", allow_pickle=False).astype(np.float32, copy=False),
     })
-    if graph_arrays["physical_features"].shape != (6402, 128):
-        raise PolicyLearningError("dual_nolw P' graph feature shape differs from 6402x128")
-    if graph_arrays["align_features"].shape != (6402, 128):
-        raise PolicyLearningError("dual_nolw a' graph feature shape differs from 6402x128")
+    expected_shape = (len(arrays["nodes"]["row"]), 128)
+    if graph_arrays["physical_features"].shape != expected_shape:
+        raise PolicyLearningError(f"dual_nolw P' graph feature shape differs from graph_train nodes: {expected_shape}")
+    if graph_arrays["align_features"].shape != expected_shape:
+        raise PolicyLearningError(f"dual_nolw a' graph feature shape differs from graph_train nodes: {expected_shape}")
     graph_arrays["node_feature_max_abs_diff_physical"] = arrays["p_node_max_abs_diff"]
     graph_arrays["node_feature_max_abs_diff_aligned"] = float(np.max(np.abs(
         np.asarray(arrays["a_rows"][arrays["node_rows"]], dtype=np.float32)

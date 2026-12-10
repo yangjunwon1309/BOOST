@@ -25,6 +25,25 @@ class PolicySplitTests(unittest.TestCase):
         with self.assertRaises(PolicyLearningError):
             make_split(names)
 
+    def test_gray_stratified_split_uses_largest_remainder_and_grade_order(self):
+        names = [f"path_wrist_experiment_{index:03d}" for index in range(1, 111)]
+        grades = {
+            name: ("Best" if index < 46 else "Okay" if index < 86 else "Worse")
+            for index, name in enumerate(names)
+        }
+        first = make_split(names, trial_grades=grades, rule="stratified10_seed0",
+                           expected_trial_count=110)
+        second = make_split(names, trial_grades=grades, rule="stratified10_seed0",
+                            expected_trial_count=110)
+        self.assertEqual(first, second)
+        self.assertEqual(first["grade_counts"]["Best"]["held_out_count"], 4)
+        self.assertEqual(first["grade_counts"]["Okay"]["held_out_count"], 4)
+        self.assertEqual(first["grade_counts"]["Worse"]["held_out_count"], 2)
+        self.assertEqual(len(first["held_out_trials"]), 10)
+        self.assertEqual(len(first["train_trials"]), 100)
+        self.assertEqual(set(first["held_out_trials"]) | set(first["train_trials"]), set(names))
+        self.assertFalse(set(first["held_out_trials"]) & set(first["train_trials"]))
+
 
 if __name__ == "__main__":
     unittest.main()

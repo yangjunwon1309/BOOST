@@ -13,7 +13,7 @@ from torch.nn import functional as F
 
 from boost.perception.image_graph_theia_t.common import CAMERAS
 from boost.perception.policy_learning.common import (
-    GRAPH_ROOT, OUTPUT_ROOT, PolicyLearningError, read_json, sha256_file,
+    EXPECTED_TRIAL_COUNT, GRAPH_ROOT, OUTPUT_ROOT, PolicyLearningError, read_json, sha256_file,
     sha256_json, write_json_once,
 )
 from boost.perception.policy_learning.dataset import ROWS_PATH
@@ -73,8 +73,9 @@ def _load_inputs() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict
         train_mask = saved["train_mask"].astype(bool, copy=True)
     if not np.array_equal(train_mask, np.isin(trial_names[row_trial], split["train_trials"])):
         raise PolicyLearningError("rows.npz train mask differs from split.json")
-    if len(split.get("train_trials", ())) != 91 or len(split.get("held_out_trials", ())) != 10:
-        raise PolicyLearningError("split.json does not contain the completed 91/10 split")
+    if (len(split.get("train_trials", ())) + len(split.get("held_out_trials", ()))
+            != EXPECTED_TRIAL_COUNT):
+        raise PolicyLearningError("split.json trial counts do not match EXPECTED_TRIAL_COUNT")
     if row_trial.shape != row_ids.shape or row_ids.shape != row_times.shape:
         raise PolicyLearningError("row metadata shapes disagree")
 
@@ -214,7 +215,7 @@ def run_tcn_head() -> dict:
         "activation": "ReLU", "output_normalization": False,
         "camera_order": list(CAMERAS), "camera_feature_dim": 768,
         "standardization": "per-camera train-row mean and std; std below 1e-6 set to 1",
-        "batch": BATCH, "trial_sampling": "uniform among 91 train trials",
+        "batch": BATCH, "trial_sampling": f"uniform among {len(split['train_trials'])} train trials",
         "ordered_row_sampling": "i~U[0,T-3], j~U[i+1,T-2], k~U[j+1,T-1]",
         "negative_sampling": "three distinct in-batch i embeddings from other trials, sampled without replacement",
         "similarity": "negative squared L2", "temperature": TEMPERATURE,

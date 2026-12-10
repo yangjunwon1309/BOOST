@@ -100,7 +100,7 @@ def run_graph_train() -> dict:
     input_sha = _input_signature(manifest_sha, split_path)
     config = {
         "source_graph": "img_graph_theia_t/graph_gsr/features.npy",
-        "train_trial_count": 91, "knn": KNN, "neighbor_metric": "euclidean_l2",
+        "train_trial_count": len(train_trials), "knn": KNN, "neighbor_metric": "euclidean_l2",
         "D_raw": "max_same_trial_adjacent_feature_distance",
         "D": "mean_D_raw_over_16_nearest_nodes", "bridge_rule": "strict d < min(D_i,D_j)",
         "bridge_weight": 5.0, "block_size": BLOCK, "workers_max": 4,
@@ -117,7 +117,7 @@ def run_graph_train() -> dict:
         global_row = saved["row"].astype(np.int64, copy=True)
         all_names = [str(name) for name in saved["trial_names"]]
     global_features = np.load(GRAPH_ROOT / "graph_gsr/features.npy", allow_pickle=False)
-    if global_features.shape != (7137, 192) or len(global_row) != len(global_features):
+    if global_features.shape != (len(global_row), 192):
         raise PolicyLearningError(f"shared graph feature/node shape mismatch: {global_features.shape}")
     if all_names != sorted(manifest["trials"]):
         raise PolicyLearningError("shared graph trial order differs from P0 manifest")

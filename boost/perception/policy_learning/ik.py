@@ -17,7 +17,7 @@ from boost.perception.image_graph_theia_t.common import CAMERAS as GRAPH_CAMERAS
 from boost.perception.image_graph_theia_t.embedding import _read_image_index
 
 from .common import (
-    DATA_ROOT, GRAPH_ROOT, OUTPUT_ROOT, ROOT, PolicyLearningError, finish_stage,
+    DATA_ROOT, EXPECTED_TRIAL_COUNT, GRAPH_ROOT, OUTPUT_ROOT, ROOT, PolicyLearningError, finish_stage,
     load_manifest, read_json, sha256_file, sha256_json, validate_done,
     write_json_once,
 )
@@ -269,8 +269,9 @@ def run_ik_validation() -> dict:
     split_path = OUTPUT_ROOT / "split.json"
     split = read_json(split_path)
     train_trials = [str(name) for name in split["train_trials"]]
-    if len(train_trials) != 91 or set(train_trials) & set(split["held_out_trials"]):
-        raise PolicyLearningError("saved split must contain 91 disjoint train trials")
+    if (len(train_trials) + len(split["held_out_trials"]) != EXPECTED_TRIAL_COUNT
+            or set(train_trials) & set(split["held_out_trials"])):
+        raise PolicyLearningError("saved split must contain disjoint trials matching EXPECTED_TRIAL_COUNT")
     urdf = ROOT / "assets/robot/g1_29dof_with_dex1.urdf"
     p2_path = OUTPUT_ROOT.parent / "P2_summary.json"
     hand_paths = [GRAPH_ROOT / "hand_pose" / f"{trial}.npz"

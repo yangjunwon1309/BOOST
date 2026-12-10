@@ -370,7 +370,10 @@ def _build_section(rows: dict, summary_by_space: dict) -> str:
         ["tcn_same", "i<j; same-trial (i,k) negative 1; S(i,j)>S(i,k)"],
         ["tcn_align", "u-matched other-trial positive; negatives 2 from A + 2 from B; |Δu|≥0.25"],
     ]
-    graph_config = "nodes=6402; train trials=91; gsr α=1.0; M=16; bridge weight=5; τ/κ z-space"
+    with np.load(OUTPUT_ROOT / "graph_train/nodes.npz", allow_pickle=False) as saved:
+        node_count = len(saved["row"])
+    train_count = len(json.loads((OUTPUT_ROOT / "split.json").read_text(encoding="utf-8"))["train_trials"])
+    graph_config = f"nodes={node_count}; train trials={train_count}; gsr α=1.0; M=16; bridge weight=5; τ/κ z-space"
     curve_table = _table(["variant", "step", "loss", "alignment fraction"], curves)
     phase_head = json.loads((OUTPUT_ROOT / "tcn_align" / "head_summary.json").read_text(encoding="utf-8"))["phase_coordinate"]
     missing_names = ", ".join(phase_head["excluded_train_trials"]) if phase_head["excluded_train_trials"] else "—"

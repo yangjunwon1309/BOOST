@@ -142,8 +142,8 @@ def _load_inputs() -> dict:
 
     names = rows["trial_names"].astype(str).tolist()
     train_names = nodes["trial_names"].astype(str).tolist()
-    if set(train_names) != set(split["train_trials"]) or len(train_names) != 91:
-        raise PolicyLearningError("dual train node names differ from existing 91-trial split")
+    if set(train_names) != set(split["train_trials"]) or len(train_names) != len(split["train_trials"]):
+        raise PolicyLearningError("dual train node names differ from split.json")
     global_name = {name: index for index, name in enumerate(names)}
     train_local = {name: index for index, name in enumerate(train_names)}
     row_trial_global = rows["row_trial"].astype(np.int32, copy=False)
@@ -392,7 +392,7 @@ def _validate_completed(output: Path, input_sha: str, config_sha: str) -> dict |
 
 def _graph_config(alpha: float) -> dict:
     return {
-        "node_source": "existing graph_train and tcn_align/graph_train_z, 6402 nodes",
+        "node_source": "existing graph_train and tcn_align/graph_train_z; node count from graph_train/nodes.npz",
         "aligned_condition": "d_a < min(D_a_i,D_a_j)",
         "physical_condition": "d_P < alpha*min(D_P_i,D_P_j)",
         "gripper_condition": "abs(dex1_right_q_i-dex1_right_q_j) < 0.24 rad",

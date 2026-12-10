@@ -2,12 +2,12 @@
 set -euo pipefail
 
 ROOT="/home/yjw/BOOST"
-DATA_ROOT="/media/yjw/Extreme SSD/box_parcel_orange"
-OUTPUT_ROOT="/home/yjw/data/boost/derived/prep_v1/policy_v1"
 EMB_PYTHON="$ROOT/boost/perception/object_pose_graph/.pixi/envs/emb/bin/python"
 MONITOR_PYTHON="$ROOT/.pixi/envs/sim/bin/python"
 MONITOR="$ROOT/scripts/boost_prep_monitor.py"
 ENTRY="$ROOT/scripts/boost_bc_gc_v1.py"
+eval "$("$EMB_PYTHON" "$ROOT/boost/perception/dataset_config.py" --shell)"
+OUTPUT_ROOT="$DERIVED_ROOT/policy_v1"
 
 if [[ "${BOOST_BC_GC_INHIBITED:-0}" != "1" ]]; then
   export BOOST_BC_GC_INHIBITED=1

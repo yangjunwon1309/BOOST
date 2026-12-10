@@ -12,7 +12,7 @@ from boost.perception.image_graph_theia_t.graph import _r6_to_matrix
 from boost.perception.image_graph_theia_t.graph_right import _assemble_reused_inputs, _load_pca
 
 from .common import (
-    GRAPH_ROOT, OUTPUT_ROOT, PolicyLearningError, finish_stage, load_manifest,
+    EXPECTED_TRIAL_COUNT, GRAPH_ROOT, OUTPUT_ROOT, PolicyLearningError, finish_stage, load_manifest,
     read_json, sha256_file, sha256_json, validate_done,
 )
 from .ik import JOINT_NAMES_29, RIGHT_ARM_JOINT_NAMES
@@ -111,8 +111,12 @@ def run_data() -> dict:
     train_trials = list(split.get("train_trials", []))
     held_out_trials = list(split.get("held_out_trials", []))
     trial_names = sorted(manifest["trials"])
-    if len(train_trials) != 91 or len(held_out_trials) != 10 or set(train_trials) | set(held_out_trials) != set(trial_names):
-        raise PolicyLearningError("existing split does not contain the required 91/10 partition")
+    if (len(train_trials) + len(held_out_trials) != EXPECTED_TRIAL_COUNT
+            or len(set(train_trials)) != len(train_trials)
+            or len(set(held_out_trials)) != len(held_out_trials)
+            or set(train_trials) & set(held_out_trials)
+            or set(train_trials) | set(held_out_trials) != set(trial_names)):
+        raise PolicyLearningError("existing split does not match its trial manifest")
     input_sha = _input_signature(manifest_sha, split_path)
     config = {
         "state_dim": 220, "action_dim": 8, "z_dim": 7,

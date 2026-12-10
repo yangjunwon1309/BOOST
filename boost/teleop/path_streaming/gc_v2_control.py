@@ -18,7 +18,8 @@ HANDOFF_NS = 90_000_000
 RIGHT = slice(22, 29)
 LEFT = slice(15, 22)
 PLAN_SCHEMA = "path.gc_v2.plan.v1"
-MOTION_PROFILES = ("conservative", "responsive")
+MOTION_PROFILES = ("conservative", "responsive", "direct")
+DIRECT_IDLE_NS = 320_000_000
 
 
 def load_config(path, motion_profile="conservative"):
@@ -27,7 +28,8 @@ def load_config(path, motion_profile="conservative"):
     if Path(path) != CONFIG:
         overrides = yaml.safe_load(Path(path).read_text())
         config.update(overrides)
-    if motion_profile == "responsive":
+    faster = motion_profile in ("responsive", "direct")
+    if faster:
         for key, limit in (("max_velocity_rad_s", .60), ("max_acceleration_rad_s2", 6.0)):
             config[key] = overrides.get(key, limit)
     elif motion_profile != "conservative":
@@ -38,8 +40,8 @@ def load_config(path, motion_profile="conservative"):
     for key, limit in (("camera_max_age_ms", 100), ("camera_skew_ms", 60),
                        ("state_max_age_ms", 40), ("decision_deadline_ms", 200),
                        ("max_tracking_error_rad", .12),
-                       ("max_velocity_rad_s", .60 if motion_profile == "responsive" else .35),
-                       ("max_acceleration_rad_s2", 6. if motion_profile == "responsive" else 2.)):
+                       ("max_velocity_rad_s", .60 if faster else .35),
+                       ("max_acceleration_rad_s2", 6. if faster else 2.)):
         if not 0 < config[key] <= limit:
             raise ValueError(f"{key} must be positive and at most {limit}")
     if not .01 <= config["joint_margin_rad"] <= .1:
@@ -48,6 +50,7 @@ def load_config(path, motion_profile="conservative"):
         raise ValueError("expected ordered Dex1 hysteresis thresholds within its stroke")
     if type(config["grip_confirm_decisions"]) is not int or config["grip_confirm_decisions"] < 2:
         raise ValueError("require at least two grip confirmations")
+    config["direct_updates"] = motion_profile == "direct"
     return config
 
 
@@ -100,6 +103,10 @@ def max_move(config):
                config["max_acceleration_rad_s2"] * .2**2 / (10 / np.sqrt(3)))
 
 
+def max_direct_move(config, policy):
+    return config["max_velocity_rad_s"] * (.04 if policy == "bc" else .10)
+
+
 class PolicyGate:
     def __init__(self, context, config):
         self.config = config
@@ -115,6 +122,7 @@ class PolicyGate:
         self.policy = None
         self.anchor = None
         self.anchor_sequence = -1
+        self.recovery_sequence = -1
         self.left = None
         self.base_q = None
         self.base_quat = None
@@ -126,6 +134,8 @@ class PolicyGate:
         self.armed_ns = 0
         self.grip_candidate = None
         self.grip_count = 0
+        self.grip_override = None
+        self.paused = False
         self.last_publish_ns = 0
         self.fault = None
         self.ready = None
@@ -135,6 +145,8 @@ class PolicyGate:
         self.session = None
         self.policy = None
         self.plan = self.queued = None
+        self.grip_override = None
+        self.paused = False
         self.fault = reason
 
     def arm(self, q, base_quat, now_ns, current_grips):
@@ -151,6 +163,7 @@ class PolicyGate:
                 raise ValueError("waiting for fresh Dex1 open/close commands")
         self.anchor = q[RIGHT].copy()
         self.anchor_sequence = -1
+        self.recovery_sequence = -1
         self.left = q[LEFT].copy()
         self.base_q = q[:15].copy()
         self.base_quat = np.asarray(base_quat).copy()
@@ -160,11 +173,48 @@ class PolicyGate:
         self.last_publish_ns = 0
         self.grip_candidate = None
         self.grip_count = 0
+        self.grip_override = None
+        self.paused = False
         self.armed_ns = now_ns
         self.session = uuid.uuid4().hex
         self.policy = policy
         self.mode = "policy"
         self.fault = None
+
+    def set_grip_override(self, value):
+        self.grip_override = value
+        self.grip_candidate = None
+        self.grip_count = 0
+        if value is not None:
+            self.right_grip = value
+
+    def _pause(self, reason, q=None):
+        """Discard motion with an invalid basis and wait for a fresh proposal."""
+        self.plan = self.queued = None
+        moved = q is not None and self.anchor is not None and np.max(np.abs(
+            np.r_[q[RIGHT] - self.anchor, q[LEFT] - self.left]
+        )) > self.config["max_tracking_error_rad"]
+        if not self.paused or self.anchor is None or moved:
+            self.recovery_sequence -= 1
+            self.anchor_sequence = self.recovery_sequence
+            self.anchor = None
+            if q is not None:
+                self.anchor = np.clip(q[RIGHT], self.lo, self.hi)
+                self.left = q[LEFT].copy()
+        self.paused = True
+        self.fault = reason
+
+    def _rigid_body_valid(self, q, base_quat, base_gyro, robot_age_us):
+        if q is None or not np.isfinite(q).all() or not 0 <= robot_age_us <= self.config["state_max_age_ms"] * 1000:
+            raise ValueError("G1 joint state stale")
+        if (not np.isfinite(np.r_[base_quat, base_gyro]).all()
+                or np.linalg.norm(base_gyro) > .35
+                or np.max(np.abs(q[:15] - self.base_q)) > .10):
+            raise ValueError("standing posture changed")
+        quat_dot = abs(np.dot(base_quat, self.base_quat))
+        quat_dot /= max(np.linalg.norm(base_quat) * np.linalg.norm(self.base_quat), 1e-9)
+        if quat_dot < np.cos(np.deg2rad(5) / 2):
+            raise ValueError("pelvis orientation changed")
 
     def _decode(self, msg, now_ns):
         if not isinstance(msg, dict) or msg.get("session") != self.session:
@@ -189,16 +239,20 @@ class PolicyGate:
         if not self.armed_ns <= obs <= now_ns <= obs + deadline or expires != obs + deadline:
             raise ValueError("plan observation expired")
         start = np.asarray(msg["start_q"], dtype=float)
-        points = np.asarray(msg["q_right_rad"], dtype=float)
+        direct = self.config["direct_updates"]
+        points = (np.asarray(msg["target_q"], dtype=float)[None, :]
+                  if direct else np.asarray(msg["q_right_rad"], dtype=float))
         grip = float(msg["grip_rad"])
-        if start.shape != (7,) or points.shape != (5, 7) or not np.isfinite(np.r_[start, points.ravel(), grip]).all():
+        if (start.shape != (7,) or points.shape != (1 if direct else 5, 7)
+                or not np.isfinite(np.r_[start, points.ravel(), grip]).all()):
             raise ValueError("invalid plan values")
         end = points[-1]
         if np.any(np.r_[start[None], points] < self.lo) or np.any(np.r_[start[None], points] > self.hi):
             raise ValueError("plan outside joint margin")
-        if np.max(np.abs(end - start)) > max_move(self.config) + 1e-8:
+        maximum = max_direct_move(self.config, self.policy) if direct else max_move(self.config)
+        if np.max(np.abs(end - start)) > maximum + 1e-8:
             raise ValueError("plan exceeds velocity or acceleration limit")
-        if not np.allclose(points, make_points(start, end), atol=1e-8, rtol=0):
+        if not direct and not np.allclose(points, make_points(start, end), atol=1e-8, rtol=0):
             raise ValueError("unexpected interpolation")
         if self.policy == "gc" and not (0 <= float(msg["ik_position_m"]) <= .001
                                        and 0 <= float(msg["ik_rotation_rad"]) <= np.deg2rad(.5)):
@@ -211,6 +265,8 @@ class PolicyGate:
                 "accepted_ns": now_ns, "sequence": seq}
 
     def _update_grip(self, grip):
+        if self.grip_override is not None:
+            return
         proposed = self.right_grip
         if grip <= self.config["grip_close_rad"]:
             proposed = True
@@ -234,18 +290,38 @@ class PolicyGate:
             self.ready = msg
         command = None
         if self.mode == "policy":
+            usable_state = False
             try:
-                if q is None or not np.isfinite(q).all() or not 0 <= robot_age_us <= self.config["state_max_age_ms"] * 1000:
-                    raise ValueError("G1 joint state stale")
-                if (not np.isfinite(np.r_[base_quat, base_gyro]).all()
-                        or np.linalg.norm(base_gyro) > .35
-                        or np.max(np.abs(q[:15] - self.base_q)) > .10):
-                    raise ValueError("standing posture changed")
-                quat_dot = abs(np.dot(base_quat, self.base_quat))
-                quat_dot /= max(np.linalg.norm(base_quat) * np.linalg.norm(self.base_quat), 1e-9)
-                if quat_dot < np.cos(np.deg2rad(5) / 2):
-                    raise ValueError("pelvis orientation changed")
+                self._rigid_body_valid(q, base_quat, base_gyro, robot_age_us)
+                usable_state = True
+                if self.anchor is None:
+                    self.anchor = np.clip(q[RIGHT], self.lo, self.hi)
+                    self.left = q[LEFT].copy()
                 candidate = self._decode(msg, now_ns)
+                if self.config["direct_updates"]:
+                    if candidate is not None:
+                        error = np.r_[q[LEFT] - self.left, q[RIGHT] - candidate["end"]]
+                        if np.max(np.abs(error)) > self.config["max_tracking_error_rad"]:
+                            raise ValueError(f"arms exceeded tracking error limit ({np.max(np.abs(error)):.3f} rad)")
+                        self.anchor = candidate["end"]
+                        self.anchor_sequence = candidate["sequence"]
+                        self.last_publish_ns = now_ns
+                        self._update_grip(candidate["grip"])
+                        self.fault = None
+                        self.paused = False
+                    else:
+                        deadline = (self.last_publish_ns + DIRECT_IDLE_NS if self.last_publish_ns
+                                    else self.armed_ns + 700_000_000)
+                        if not self.paused and now_ns > deadline:
+                            raise ValueError("waiting for a fresh policy target")
+                    if self.last_publish_ns or self.paused or self.grip_override is not None:
+                        error = np.r_[q[LEFT] - self.left, q[RIGHT] - self.anchor]
+                        if np.max(np.abs(error)) > self.config["max_tracking_error_rad"]:
+                            raise ValueError(f"arms exceeded tracking error limit ({np.max(np.abs(error)):.3f} rad)")
+                        command = q.copy()
+                        command[LEFT], command[RIGHT] = self.left, self.anchor
+                    self._send_feedback(now_ns)
+                    return command
                 if candidate is not None:
                     self.queued = candidate
                 if self.plan and now_ns >= self.plan["start_ns"] + PERIOD_NS:
@@ -268,35 +344,42 @@ class PolicyGate:
                     else:
                         self.plan["start_ns"] = now_ns
                     self._update_grip(self.plan["grip"])
+                    self.paused = False
+                    self.fault = None
                 if self.plan is not None:
                     u = np.clip((now_ns - self.plan["start_ns"]) / PERIOD_NS, 0, 1)
                     right = self.plan["start"] + blend(u) * (self.plan["end"] - self.plan["start"])
                 else:
                     timeout = self.last_publish_ns + HANDOFF_NS if self.last_publish_ns else self.armed_ns + 700_000_000
-                    if now_ns > timeout:
+                    if not self.paused and now_ns > timeout:
                         raise ValueError("no fresh GC plan")
                     right = self.anchor
                 tracking = np.r_[q[LEFT] - self.left, q[RIGHT] - right]
                 if np.max(np.abs(tracking)) > self.config["max_tracking_error_rad"]:
                     raise ValueError("arms exceeded tracking error limit")
-                if self.plan is not None or self.last_publish_ns:
+                if self.plan is not None or self.last_publish_ns or self.paused or self.grip_override is not None:
                     command = q.copy()
                     command[LEFT], command[RIGHT] = self.left, right
-            except (KeyError, TypeError, ValueError, OverflowError) as exc:
-                self.stop(str(exc))
+            except (IndexError, KeyError, TypeError, ValueError, OverflowError) as exc:
+                self._pause(str(exc), q if usable_state else None)
+                if not usable_state:
+                    self.anchor = None
+        self._send_feedback(now_ns)
+        return command
+
+    def _send_feedback(self, now_ns):
         send(self.outbox, {
             "mode": self.mode, "session": self.session, "fault": self.fault,
             "policy": self.policy,
             "time_ns": now_ns,
-            "anchor": None if self.mode != "policy" else (
-                self.plan["end"] if self.plan else self.anchor
-            ).tolist(),
+            "anchor": (self.plan["end"] if self.plan else self.anchor).tolist()
+            if self.mode == "policy" and self.anchor is not None else None,
             "anchor_sequence": self.plan["sequence"] if self.plan else self.anchor_sequence,
             "left": self.left.tolist() if self.mode == "policy" else None,
             "moves_after_ns": self.plan["start_ns"] + PERIOD_NS if self.plan else now_ns,
             "grip": [self.left_grip, self.right_grip],
+            "grip_override": self.grip_override,
         })
-        return command
 
     def close(self):
         self.inbox.close()

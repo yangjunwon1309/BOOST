@@ -500,7 +500,7 @@ class TerminalKeyInput:
         key = sys.stdin.read(1)
         if key == "\x03":
             raise KeyboardInterrupt
-        return self.KEY_TO_COMMAND.get(key.lower(), key.lower() if key.lower() in {"g", "x"} else None)
+        return self.KEY_TO_COMMAND.get(key.lower(), key.lower() if key.lower() in {"g", "x", "c", "o", "p"} else None)
 
 
 class DirectLcmRobotStateSubscriber:
@@ -1791,7 +1791,7 @@ def main() -> int:
     log("PATH publishes arm joints only; DreamWaQ owns base, legs, and waist")
 
     if gc_gate is not None:
-        log("GC controls: g=enable policy, x=release arm ownership, r=manual XR, q=quit")
+        log("Policy controls: g=enable, x=release arms, r=manual XR, q=quit; c=right close, o=open, p=policy grip")
     next_deadline = time.monotonic()
     try:
         while True:
@@ -2048,6 +2048,12 @@ def main() -> int:
                         log(f"{gc_gate.policy.upper()} v2 policy enabled")
                     except ValueError as exc:
                         log(f"GC enable rejected: {exc}")
+            elif gc_gate is not None and keyboard_command in {"c", "o", "p"}:
+                if gc_gate.mode == "policy":
+                    selection = {"c": True, "o": False, "p": None}[keyboard_command]
+                    gc_gate.set_grip_override(selection)
+                    label = "policy" if selection is None else "close" if selection else "open"
+                    log(f"Right Dex1 target: {label}")
             elif gc_gate is not None and keyboard_command in {"x", TerminalKeyInput.QUIT}:
                 gc_gate.stop("operator stop")
                 log("GC arm ownership released")
@@ -2180,11 +2186,14 @@ def main() -> int:
             control_visual_hands: dict[str, dict] = {}
             gc_q = None
             if gc_gate is not None:
-                before = gc_gate.mode
+                before_fault = gc_gate.fault
                 gc_q = gc_gate.tick(latest_robot_q, latest_robot_base_quat, latest_robot_base_gyro,
                                     now_us() - gc_state_rx_us, time.monotonic_ns())
-                if before == "policy" and gc_gate.mode == "idle":
-                    log(f"GC arm ownership released: {gc_gate.fault}")
+                if gc_gate.mode == "policy" and gc_gate.fault != before_fault:
+                    if gc_gate.fault:
+                        log(f"Policy target held: {gc_gate.fault}")
+                    else:
+                        log("Policy targets resumed")
             if gc_q is not None:
                 policy_mode = f"{gc_gate.policy}_v2"
                 qp_payload = qp_sample_reference(

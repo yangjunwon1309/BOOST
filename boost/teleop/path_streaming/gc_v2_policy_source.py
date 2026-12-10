@@ -25,7 +25,7 @@ from boost.perception.policy_learning.gc_v2_inference import PolicyInference
 from boost.perception.policy_learning.ik import G1Dex1Model
 from .gc_v2_control import (
     CONFIG, LEFT, MOTION_PROFILES, PLAN_SCHEMA, RIGHT, ROOT, URDF, config_id, load_config,
-    make_points, max_move, receive, right_limits, send, socket_latest,
+    make_points, max_direct_move, max_move, receive, right_limits, send, socket_latest,
 )
 from .gc_v2_workspace import Workspace
 
@@ -304,6 +304,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
 
     context = zmq.Context.instance()
     gc = inference.policy == "gc"
+    direct = cfg["direct_updates"]
     decision_period_ns = TICK_NS * (5 if gc else 1)
     camera_cfg, hosts, _, _ = load_teleimager_config(args.relay_config, CAMERAS)
     for camera in CAMERAS:
@@ -347,6 +348,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         lo += cfg["joint_margin_rad"]
         hi -= cfg["joint_margin_rad"]
         ready_until_ns = 0
+        last_sensor_fault_ns = 0
+        dex1_summary = ""
         while True:
             next_tick += TICK_NS
             if feedback_socket is not None:
@@ -374,13 +377,19 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 if session and feedback.get("policy", "gc") != inference.policy:
                     raise ValueError("PATH policy differs from the running inference server")
                 history, sensor_error, last_invalid_ns = observations.latest()
-                if session and last_invalid_ns >= session_began_ns:
+                if session and last_invalid_ns >= session_began_ns and last_invalid_ns > last_sensor_fault_ns:
+                    last_sensor_fault_ns = last_invalid_ns
                     raise ValueError(str(sensor_error or "an observation was lost during GC control"))
                 if sensor_error:
                     raise sensor_error
+                if session and feedback["anchor"] is None:
+                    raise FramePairUnavailable("waiting for a valid PATH joint reference")
                 obs, robot, hand, applied_grip, frames, ages, skew = history[-1]
                 if now - obs > 60_000_000:
                     raise ValueError("observation collector stalled")
+                if feedback:
+                    grip_goal = "close" if feedback["grip"][1] else "open"
+                    dex1_summary = f" right_grip={grip_goal} dex1_cmd={applied_grip:.2f} dex1_q={hand[0]:.2f}"
                 sequences = [frame.sequence for frame in frames]
                 if obs >= next_decision_ns and (not session or obs >= session_began_ns):
                     next_decision_ns = obs + decision_period_ns - 2_000_000
@@ -415,11 +424,22 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         left = np.asarray(feedback["left"])
                     else:
                         start, left = robot.q[RIGHT], robot.q[LEFT]
-                    limit = max_move(cfg)
+                    limit = max_direct_move(cfg, inference.policy) if direct else max_move(cfg)
                     change = target_q - start
                     factor = min(1., limit / max(np.max(np.abs(change)), 1e-8))
                     end = np.clip(start + factor * change, lo, hi)
-                    points = make_points(start, end)
+                    if direct:
+                        # Stay inside the tracking envelope from the measured pose.
+                        # A scalar reduction keeps the path on the verified line.
+                        bounded = end - start
+                        envelope = cfg["max_tracking_error_rad"] * .85
+                        available = envelope - np.sign(bounded) * (start - robot.q[RIGHT])
+                        active = np.abs(bounded) > 1e-9
+                        tracking_scale = (min(1., max(0., np.min(available[active] / np.abs(bounded[active]))))
+                                          if np.any(active) else 1.)
+                        end = start + tracking_scale * bounded
+                        factor *= tracking_scale
+                    points = end[None, :] if direct else make_points(start, end)
                     if workspace is not None:
                         workspace.check(robot.q, left, start, end)
                     elapsed_ms = (time.monotonic_ns() - obs) / 1e6
@@ -449,7 +469,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         ready_until_ns = 0
                     if session:
                         _, sensor_error, last_invalid_ns = observations.latest()
-                        if last_invalid_ns >= session_began_ns:
+                        if last_invalid_ns >= session_began_ns and last_invalid_ns > last_sensor_fault_ns:
+                            last_sensor_fault_ns = last_invalid_ns
                             raise ValueError(str(sensor_error or "observation lost during inference"))
                         if sensor_error:
                             raise sensor_error
@@ -458,7 +479,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                             "schema": PLAN_SCHEMA, "session": session, "sequence": seq, "policy": inference.policy,
                             "anchor_sequence": feedback.get("anchor_sequence", -1),
                             "obs_ns": obs, "expires_ns": ready_until_ns, "start_q": start.tolist(),
-                            "q_right_rad": points.tolist(), "grip_rad": float(np.clip(action[-1], 0, 5.4)),
+                            **({"target_q": end.tolist()} if direct else {"q_right_rad": points.tolist()}),
+                            "grip_rad": float(np.clip(action[-1], 0, 5.4)),
                             **ik_fields,
                         })
                     latest_error = None
@@ -482,7 +504,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     log({"type": "reject", "time_ns": now, "session": session, "reason": latest_error})
             if now - last_status >= 1_000_000_000:
                 print(f"[{inference.policy.upper()}] decisions={attempts} session={session or '-'} "
-                      f"status={latest_error or 'observing'}", flush=True)
+                      f"status={latest_error or 'observing'}{dex1_summary if feedback and not latest_error else ''}",
+                      flush=True)
                 last_status = now
             if args.max_decisions and attempts >= args.max_decisions:
                 return

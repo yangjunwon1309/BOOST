@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import math
 import os
@@ -301,7 +302,7 @@ def load_initial_states() -> list[InitialState]:
     ]
 
 
-def _write_compile_xml() -> tuple[Path, Path, list[str]]:
+def _write_compile_xml(freeze_body: bool = True) -> tuple[Path, Path, list[str]]:
     robot_tree = ET.parse(ROBOT_XML_PATH)
     robot_root = robot_tree.getroot()
     # The desktop camera poses are copied from its sim model and checked against
@@ -333,22 +334,24 @@ def _write_compile_xml() -> tuple[Path, Path, list[str]]:
             "resolution": "640 480",
             "sensorsize": "0.0064 0.0048",
         })
-    equality = robot_root.find("equality")
-    if equality is None:
-        raise RuntimeError("G1 MuJoCo XML has no equality section")
-    locked_joint_names = [
-        name for name in (*JOINT_NAMES_29, *LEFT_DEX_JOINT_NAMES)
-        if name not in RIGHT_ARM_JOINT_NAMES
-    ]
-    for name in locked_joint_names:
-        ET.SubElement(equality, "joint", {
-            "name": f"sim_eval_lock_{name}", "joint1": name,
-            "polycoef": "0 0 0 0 0",
+    locked_joint_names: list[str] = []
+    if freeze_body:
+        equality = robot_root.find("equality")
+        if equality is None:
+            raise RuntimeError("G1 MuJoCo XML has no equality section")
+        locked_joint_names = [
+            name for name in (*JOINT_NAMES_29, *LEFT_DEX_JOINT_NAMES)
+            if name not in RIGHT_ARM_JOINT_NAMES
+        ]
+        for name in locked_joint_names:
+            ET.SubElement(equality, "joint", {
+                "name": f"sim_eval_lock_{name}", "joint1": name,
+                "polycoef": "0 0 0 0 0",
+            })
+        ET.SubElement(equality, "weld", {
+            "name": "sim_eval_pelvis_weld", "body1": "world", "body2": "pelvis",
+            "relpose": "0 0 0 1 0 0 0",
         })
-    ET.SubElement(equality, "weld", {
-        "name": "sim_eval_pelvis_weld", "body1": "world", "body2": "pelvis",
-        "relpose": "0 0 0 1 0 0 0",
-    })
 
     scene_tree = ET.parse(SCENE_PATH)
     scene_root = scene_tree.getroot()
@@ -435,8 +438,8 @@ def configure_contact_model(model: mj.MjModel, profile: str) -> dict:
             "cone": cone, "noslip_iterations": int(model.opt.noslip_iterations)}
 
 
-def compile_model(profile: str) -> tuple[mj.MjModel, dict, list[str]]:
-    scene_temp, robot_temp, locked_joints = _write_compile_xml()
+def compile_model(profile: str, freeze_body: bool = True) -> tuple[mj.MjModel, dict, list[str]]:
+    scene_temp, robot_temp, locked_joints = _write_compile_xml(freeze_body=freeze_body)
     try:
         model = mj.MjModel.from_xml_path(str(scene_temp))
     finally:
@@ -455,6 +458,52 @@ def compile_model(profile: str) -> tuple[mj.MjModel, dict, list[str]]:
     if camera_ids["table_overview"] < 0:
         raise RuntimeError("sim scene has no table_overview camera for S1 videos")
     return model, contact, locked_joints
+
+
+def compile_walk_model() -> tuple[mj.MjModel, dict]:
+    """Compile the v4 soft-contact scene without the v3 evaluation weld/locks."""
+    model, contact, locked_joints = compile_model("soft", freeze_body=False)
+    if locked_joints:
+        raise RuntimeError("walk model unexpectedly contains body-lock joints")
+    equality_names = [
+        mj.mj_id2name(model, mj.mjtObj.mjOBJ_EQUALITY, index) or ""
+        for index in range(model.neq)
+    ]
+    if any(name.startswith("sim_eval_lock_") or name == "sim_eval_pelvis_weld"
+           for name in equality_names):
+        raise RuntimeError("walk model unexpectedly contains v3 evaluation equalities")
+    return model, contact
+
+
+def model_signature(model: mj.MjModel) -> str:
+    """Hash the compiled dimensions, object names, timestep, and contact values."""
+    payload = {
+        "nq": int(model.nq), "nv": int(model.nv), "nu": int(model.nu),
+        "nbody": int(model.nbody), "ngeom": int(model.ngeom), "ncam": int(model.ncam),
+        "timestep": float(model.opt.timestep), "cone": int(model.opt.cone),
+        "bodies": [mj.mj_id2name(model, mj.mjtObj.mjOBJ_BODY, i) or ""
+                   for i in range(model.nbody)],
+        "geoms": [mj.mj_id2name(model, mj.mjtObj.mjOBJ_GEOM, i) or ""
+                  for i in range(model.ngeom)],
+        "joints": [mj.mj_id2name(model, mj.mjtObj.mjOBJ_JOINT, i) or ""
+                   for i in range(model.njnt)],
+        "cameras": [mj.mj_id2name(model, mj.mjtObj.mjOBJ_CAMERA, i) or ""
+                    for i in range(model.ncam)],
+        "geom_params": [
+            {
+                "condim": int(model.geom_condim[i]),
+                "friction": model.geom_friction[i].tolist(),
+                "solref": model.geom_solref[i].tolist(),
+                "solimp": model.geom_solimp[i].tolist(),
+                "margin": float(model.geom_margin[i]),
+            }
+            for i in range(model.ngeom)
+        ],
+    }
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _joint_qpos_address(model: mj.MjModel, name: str) -> int:

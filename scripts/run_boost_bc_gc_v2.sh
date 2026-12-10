@@ -8,6 +8,10 @@ MONITOR="$ROOT/scripts/boost_prep_monitor.py"
 ENTRY="$ROOT/scripts/boost_bc_gc_v2.py"
 eval "$("$EMB_PYTHON" "$ROOT/boost/perception/dataset_config.py" --shell)"
 OUTPUT_ROOT="$DERIVED_ROOT/policy_v2"
+RUN_LOG_ROOT="$OUTPUT_ROOT/logs"
+if [[ "$BOOST_DATASET" == "gray" ]]; then
+  RUN_LOG_ROOT="$ANALYSIS_ROOT/report/policy_v2"
+fi
 if [[ "$BOOST_DATASET" == "gray" ]]; then
   STAGES=(state bc labels_abs gc_abs eval_real sim_data sim_calib report)
 else
@@ -34,14 +38,14 @@ if [[ "$valid" -ne 1 ]]; then
 fi
 
 cd "$ROOT"
-mkdir -p "$OUTPUT_ROOT/logs"
+mkdir -p "$RUN_LOG_ROOT"
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export NUMEXPR_NUM_THREADS=1
 available_kib="$(awk '$1 == "MemAvailable:" {print $2; exit}' /proc/meminfo)"
 memory_max="$((available_kib * 1024 * 80 / 100))"
-stem="$OUTPUT_ROOT/logs/$stage"
+stem="$RUN_LOG_ROOT/$stage"
 record="$stem.execution.json"
 console="$stem.console.log"
 attempt=1

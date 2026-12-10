@@ -123,12 +123,14 @@ def run_split() -> dict:
         if missing_grades:
             raise PolicyLearningError(f"eligible trials are missing grades: {missing_grades}")
         grades = {trial: all_grades[trial] for trial in trial_names}
-        excluded_grade_trials = sorted(set(all_grades) - set(trial_names))
-        if BOOST_DATASET == "gray" and excluded_grade_trials != sorted(GRAY_EXCLUDED_TRIALS):
-            raise PolicyLearningError(
-                "gray grade exclusions differ from the saved eligibility record: "
-                f"grades={excluded_grade_trials}, eligibility={sorted(GRAY_EXCLUDED_TRIALS)}"
-            )
+        excluded_grade_trials = []
+        if BOOST_DATASET == "gray":
+            expected_ignored = sorted(GRAY_EXCLUDED_TRIALS)
+            if set(all_grades) != set(trial_names) or grades_doc.get("ignored_missing_trials") != expected_ignored:
+                raise PolicyLearningError(
+                    "gray grade manifest must contain eligible trials only and list missing folders separately"
+                )
+            excluded_grade_trials = expected_ignored
         if grades_doc.get("csv_sha256") != sha256_file(DATA_ROOT / "trial_quality_metadata.csv"):
             raise PolicyLearningError("trial grade CSV hash differs from trial_grades.json")
         grades_sha256 = sha256_file(TRIAL_GRADES_PATH)

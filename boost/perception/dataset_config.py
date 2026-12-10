@@ -80,6 +80,13 @@ HELD_OUT_RULE = SETTINGS.held_out_rule
 REQUIRED_FILES = SETTINGS.required_files
 TRIAL_GRADES_PATH = DERIVED_ROOT / "trial_grades.json"
 GRAY_ELIGIBILITY_PATH = DERIVED_ROOT / "report/gray_trial_eligibility.json"
+ANALYSIS_ROOT = (
+    Path(os.environ.get(
+        "BOOST_GRAY_ANALYSIS_ROOT",
+        "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1",
+    ))
+    if BOOST_DATASET == "gray" else DERIVED_ROOT / "analysis"
+)
 
 
 def _load_gray_eligibility() -> dict | None:
@@ -122,6 +129,7 @@ def shell_exports() -> str:
         "PARCEL_NAME": PARCEL_NAME,
         "EXPECTED_TRIAL_COUNT": str(EXPECTED_TRIAL_COUNT),
         "BASE_EXPECTED_TRIAL_COUNT": str(BASE_EXPECTED_TRIAL_COUNT),
+        "ANALYSIS_ROOT": str(ANALYSIS_ROOT),
         "HELD_OUT_RULE": HELD_OUT_RULE,
         "REQUIRED_FILES": ",".join(REQUIRED_FILES),
         "GRAY_ELIGIBILITY_PATH": str(GRAY_ELIGIBILITY_PATH),
@@ -147,6 +155,7 @@ if __name__ == "__main__":
                     ("PARCEL_NAME", PARCEL_NAME),
                     ("EXPECTED_TRIAL_COUNT", EXPECTED_TRIAL_COUNT),
                     ("BASE_EXPECTED_TRIAL_COUNT", BASE_EXPECTED_TRIAL_COUNT),
+                    ("ANALYSIS_ROOT", ANALYSIS_ROOT),
                     ("HELD_OUT_RULE", HELD_OUT_RULE),
                     ("REQUIRED_FILES", ",".join(REQUIRED_FILES)),
                     ("GRAY_ELIGIBILITY_PATH", GRAY_ELIGIBILITY_PATH),

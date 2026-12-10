@@ -16,7 +16,9 @@ import sys
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from boost.perception.dataset_config import BOOST_DATASET, DATA_ROOT, DERIVED_ROOT, EXPECTED_TRIAL_COUNT
+from boost.perception.dataset_config import (
+    ANALYSIS_ROOT, BOOST_DATASET, DATA_ROOT, DERIVED_ROOT, EXPECTED_TRIAL_COUNT,
+)
 from boost.perception.object_pose_graph.common import (
     OUTPUT_ROOT, REQUIRED_FILES, check_data_root, hash_file, load_or_create_manifest,
     read_json, write_json_once,
@@ -26,9 +28,9 @@ from boost.perception.object_pose_graph.grasp import segment_grasps
 
 ORANGE_DATA_ROOT = Path("/media/yjw/Extreme SSD/box_parcel_orange")
 ORANGE_DERIVED_ROOT = Path("/home/yjw/data/boost/derived/prep_v1")
-MANIFEST_SUMMARY = DERIVED_ROOT / "report/gray_manifest_summary.json"
-GRASP_SUMMARY = DERIVED_ROOT / "report/gray_grasp_segments_summary.json"
-ORANGE_CHECK_SUMMARY = DERIVED_ROOT / "report/orange_grasp_segments_validation.json"
+MANIFEST_SUMMARY = ANALYSIS_ROOT / "report/gray_manifest_summary.json"
+GRASP_SUMMARY = ANALYSIS_ROOT / "report/gray_grasp_segments_summary.json"
+ORANGE_CHECK_SUMMARY = ANALYSIS_ROOT / "report/orange_grasp_segments_validation.json"
 
 
 def _json_text(value: object) -> str:

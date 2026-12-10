@@ -6,15 +6,19 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
+import shutil
 import sys
 from pathlib import Path
+from io import StringIO
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from boost.perception.dataset_config import (
-    BOOST_DATASET, BASE_EXPECTED_TRIAL_COUNT, DATA_ROOT, DERIVED_ROOT, GRAY_ELIGIBILITY_PATH,
+    ANALYSIS_ROOT, BOOST_DATASET, BASE_EXPECTED_TRIAL_COUNT, DATA_ROOT, DERIVED_ROOT,
+    GRAY_ELIGIBILITY_PATH, TRIAL_GRADES_PATH,
 )
 
 
@@ -40,6 +44,85 @@ def _data_frame_count(path: Path) -> int:
         except StopIteration as exc:
             raise RuntimeError(f"data.csv is empty: {path}") from exc
         return sum(1 for _ in reader)
+
+
+def _copy_or_verify(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        if _sha256(source) != _sha256(destination):
+            raise RuntimeError(f"analysis copy differs from source: {destination}")
+        return
+    shutil.copy2(source, destination)
+
+
+def _copy_or_update_filtered_grades(source: Path, destination: Path,
+                                    grade_doc: dict, missing_trials: list[str]) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_file():
+        source_doc = json.loads(source.read_text(encoding="utf-8"))
+        saved_doc = json.loads(destination.read_text(encoding="utf-8"))
+        if saved_doc != source_doc:
+            old_grades, new_grades = saved_doc.get("grades", {}), grade_doc["grades"]
+            if (saved_doc.get("csv_sha256") != grade_doc.get("csv_sha256")
+                    or set(old_grades) != set(new_grades) | set(missing_trials)
+                    or any(old_grades.get(name) != new_grades.get(name) for name in new_grades)
+                    or sorted(set(old_grades) - set(new_grades)) != missing_trials):
+                raise RuntimeError(f"existing filtered-grade analysis copy differs: {destination}")
+            shutil.copy2(source, destination)
+        return
+    shutil.copy2(source, destination)
+
+
+def _write_or_verify(path: Path, content: str, *, allow_excluded_grade_update: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        saved = path.read_text(encoding="utf-8")
+        if saved == content:
+            return
+        if allow_excluded_grade_update:
+            old_rows = list(csv.DictReader(StringIO(saved)))
+            new_rows = list(csv.DictReader(StringIO(content)))
+            if (len(old_rows) == len(new_rows)
+                    and all(old.keys() == new.keys() for old, new in zip(old_rows, new_rows))
+                    and all(
+                        all(old[key] == new[key] for key in old if key != "grade")
+                        and (old["grade"] == new["grade"]
+                             or (new["status"] == "excluded" and new["grade"] == ""))
+                        for old, new in zip(old_rows, new_rows)
+                    )):
+                path.write_text(content, encoding="utf-8")
+                return
+        raise RuntimeError(f"existing analysis table differs: {path}")
+    path.write_text(content, encoding="utf-8")
+
+
+def _filter_grade_manifest(eligible: list[str], missing_trials: list[str]) -> dict:
+    csv_path = DATA_ROOT / "trial_quality_metadata.csv"
+    csv_sha256 = _sha256(csv_path)
+    grade_doc = json.loads(TRIAL_GRADES_PATH.read_text(encoding="utf-8"))
+    if grade_doc.get("csv_sha256") != csv_sha256:
+        raise RuntimeError("trial_grades.json CSV hash differs from trial_quality_metadata.csv")
+    grades = grade_doc.get("grades")
+    if not isinstance(grades, dict):
+        raise RuntimeError("trial_grades.json has no grades mapping")
+    expected = set(eligible)
+    if set(grades) == expected and grade_doc.get("ignored_missing_trials") == missing_trials:
+        return grade_doc
+    if set(grades) != expected | set(missing_trials) or "ignored_missing_trials" in grade_doc:
+        raise RuntimeError("trial grade keys do not match the 104 present plus six missing folders")
+    updated = {
+        "csv_sha256": csv_sha256,
+        "grades": {trial: grades[trial] for trial in eligible},
+        "ignored_missing_trials": missing_trials,
+        "source_grade_trial_count": len(grades),
+    }
+    temporary = TRIAL_GRADES_PATH.with_suffix(".json.tmp")
+    temporary.write_text(
+        json.dumps(updated, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary, TRIAL_GRADES_PATH)
+    return updated
 
 
 def main() -> int:
@@ -94,6 +177,9 @@ def main() -> int:
         raise RuntimeError("eligible and excluded trial lists do not account for the saved U0 inventory")
     if not eligible:
         raise RuntimeError("gray eligibility rule excluded every trial")
+    current_trial_dirs = sorted(path.name for path in DATA_ROOT.glob("path_wrist_experiment_*") if path.is_dir())
+    if current_trial_dirs != eligible:
+        raise RuntimeError("current gray trial directories differ from the eligible U0 inventory")
     result = {
         "record_revision": 2,
         "dataset": "gray", "source": "previously passed U0 inventory plus data.csv row counts; U0 was not rerun",
@@ -135,6 +221,36 @@ def main() -> int:
             json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
             encoding="utf-8",
         )
+    ANALYSIS_ROOT.mkdir(parents=True, exist_ok=True)
+    _copy_or_verify(U0_PATH, ANALYSIS_ROOT / "U0_preflight.json")
+    _copy_or_verify(GRAY_ELIGIBILITY_PATH, ANALYSIS_ROOT / "trial_eligibility.json")
+    failure_record = DERIVED_ROOT / "report/apriltag_failure_files.json"
+    if failure_record.is_file():
+        _copy_or_verify(failure_record, ANALYSIS_ROOT / "report/apriltag_failure_files.json")
+    grades_doc = _filter_grade_manifest(eligible, sorted(item["trial"] for item in excluded))
+    _copy_or_update_filtered_grades(
+        TRIAL_GRADES_PATH, ANALYSIS_ROOT / "trial_grades.json", grades_doc,
+        sorted(item["trial"] for item in excluded),
+    )
+    grades = grades_doc["grades"]
+    u0_by_trial = {item["trial"]: item for item in u0["trials"]}
+    excluded_by_trial = {item["trial"]: item for item in excluded}
+    table = StringIO(newline="")
+    writer = csv.writer(table, lineterminator="\n")
+    writer.writerow(("trial", "grade", "data_frame_count", "u0_head_jpeg_count", "status", "reason"))
+    for trial in sorted(u0_by_trial):
+        excluded_item = excluded_by_trial.get(trial)
+        writer.writerow((
+            trial, grades.get(trial, ""),
+            excluded_item["data_frame_count"] if excluded_item else frame_counts[trial],
+            int(u0_by_trial[trial]["head_jpeg_count"]),
+            "excluded" if excluded_item else "eligible",
+            ";".join(excluded_item["reasons"]) if excluded_item else "",
+        ))
+    _write_or_verify(
+        ANALYSIS_ROOT / "trial_eligibility.csv", table.getvalue(),
+        allow_excluded_grade_update=True,
+    )
     print(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2))
     return 0
 

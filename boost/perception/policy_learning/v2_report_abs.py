@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from boost.perception.dataset_config import DERIVED_ROOT, TRIAL_GRADES_PATH
+from boost.perception.dataset_config import ANALYSIS_ROOT, DERIVED_ROOT, TRIAL_GRADES_PATH
 
 from .common import OUTPUT_ROOT as V1_ROOT, PolicyLearningError, read_json, sha256_json
 from .training import FLOW_CHECKPOINTS
@@ -17,8 +17,10 @@ from .v2_dataset import DATA_DIR, NORM_PATH
 
 ROOT = Path(__file__).resolve().parents[3]
 DOC_REPORT = ROOT / "docs/reports/boost_gray_abs_v1.md"
-DOC_ASSETS = ROOT / "docs/reports/boost_gray_abs_v1_assets"
-GATE_IMAGE = DERIVED_ROOT / "report/head_rot_check/gray_head_orientation_gate.png"
+GATE_IMAGE = ANALYSIS_ROOT / "head_rot_check/gray_head_orientation_gate.png"
+U0_ANALYSIS_COPY = ANALYSIS_ROOT / "U0_preflight.json"
+U1_ANALYSIS_SUMMARY = ANALYSIS_ROOT / "head_rot_check/U1_rotation.json"
+ANALYSIS_REPORT = ANALYSIS_ROOT / "report/boost_gray_abs_v1.md"
 
 
 def _table(headers: list[str], rows: list[list[object]]) -> str:
@@ -42,12 +44,12 @@ def _fmt(value, digits: int = 6) -> str:
 def _inputs() -> list[Path]:
     paths = [
         TRIAL_GRADES_PATH, V1_ROOT / "split.json", V1_ROOT / "inputs_manifest.json",
-        DERIVED_ROOT / "report/U0_preflight.json", DERIVED_ROOT / "report/gray_trial_eligibility.json",
-        DERIVED_ROOT / "report/apriltag_failure_files.json",
-        DERIVED_ROOT / "report/gray_manifest_summary.json",
-        DERIVED_ROOT / "report/gray_grasp_segments_summary.json",
-        DERIVED_ROOT / "report/orange_grasp_segments_validation.json",
-        DERIVED_ROOT / "report/U1_rotation.json", GATE_IMAGE,
+        U0_ANALYSIS_COPY, ANALYSIS_ROOT / "trial_eligibility.json",
+        ANALYSIS_ROOT / "report/apriltag_failure_files.json",
+        ANALYSIS_ROOT / "report/gray_manifest_summary.json",
+        ANALYSIS_ROOT / "report/gray_grasp_segments_summary.json",
+        ANALYSIS_ROOT / "report/orange_grasp_segments_validation.json",
+        U1_ANALYSIS_SUMMARY, GATE_IMAGE,
         DERIVED_ROOT / "img_graph_theia_t/I1.done.json",
         DERIVED_ROOT / "img_graph_theia_t/I2.done.json",
         DERIVED_ROOT / "img_graph_theia_t/I3.done.json",
@@ -150,9 +152,12 @@ def _graph_rows() -> tuple[list[list[object]], list[list[object]]]:
 
 
 def _resource_rows() -> list[list[object]]:
-    paths = sorted(DERIVED_ROOT.rglob("*.execution.json"))
+    paths = [
+        *(("derived", path) for path in sorted(DERIVED_ROOT.rglob("*.execution.json"))),
+        *(("analysis", path) for path in sorted(ANALYSIS_ROOT.rglob("*.execution.json"))),
+    ]
     rows = []
-    for path in paths:
+    for location, path in paths:
         try:
             record = read_json(path)
         except (OSError, json.JSONDecodeError):
@@ -160,7 +165,8 @@ def _resource_rows() -> list[list[object]]:
         if record.get("exit_code") is None:
             continue
         rows.append([
-            str(path.relative_to(DERIVED_ROOT)), record.get("wall_time_s"),
+            f"{location}/{path.relative_to(DERIVED_ROOT if location == 'derived' else ANALYSIS_ROOT)}",
+            record.get("wall_time_s"),
             record.get("max_pss_bytes"), record.get("max_individual_process_pss_bytes"),
             record.get("memory_max_bytes"), record.get("worker_count"), record.get("exit_code"),
         ])
@@ -170,10 +176,10 @@ def _resource_rows() -> list[list[object]]:
 def _build_report() -> str:
     grades_doc = read_json(TRIAL_GRADES_PATH)
     grades = grades_doc["grades"]
-    eligibility = read_json(DERIVED_ROOT / "report/gray_trial_eligibility.json")
-    manifest_summary = read_json(DERIVED_ROOT / "report/gray_manifest_summary.json")
-    grasp_summary = read_json(DERIVED_ROOT / "report/gray_grasp_segments_summary.json")
-    failed_apriltag = read_json(DERIVED_ROOT / "report/apriltag_failure_files.json")
+    eligibility = read_json(ANALYSIS_ROOT / "trial_eligibility.json")
+    manifest_summary = read_json(ANALYSIS_ROOT / "report/gray_manifest_summary.json")
+    grasp_summary = read_json(ANALYSIS_ROOT / "report/gray_grasp_segments_summary.json")
+    failed_apriltag = read_json(ANALYSIS_ROOT / "report/apriltag_failure_files.json")
     grade_order = ("Best", "Okay", "Worse")
     split = read_json(V1_ROOT / "split.json")
     eligible_trials = set(split["trial_order"])
@@ -186,8 +192,8 @@ def _build_report() -> str:
         f"data.csv frames={item['data_frame_count']}; U0 head JPEGs={item['u0_head_jpeg_count']})"
         for item in eligibility["excluded_trials"]
     ]
-    u0 = read_json(DERIVED_ROOT / "report/U0_preflight.json")
-    u1 = read_json(DERIVED_ROOT / "report/U1_rotation.json")
+    u0 = read_json(U0_ANALYSIS_COPY)
+    u1 = read_json(U1_ANALYSIS_SUMMARY)
     manifest = read_json(V1_ROOT / "inputs_manifest.json")
     i1 = read_json(DERIVED_ROOT / "img_graph_theia_t/I1.done.json")["result"]
     i2 = read_json(DERIVED_ROOT / "img_graph_theia_t/I2.done.json")["result"]
@@ -216,10 +222,7 @@ def _build_report() -> str:
             for mode in ("raw", "mean_shift", "hybrid"):
                 calibration_rows.append([camera, group, mode, distances[group][mode]])
     candidate_error = labels["absolute_error_summary"]
-    crop_image = DOC_ASSETS / GATE_IMAGE.name
-    DOC_ASSETS.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(GATE_IMAGE, crop_image)
-    asset_link = f"boost_gray_abs_v1_assets/{crop_image.name}"
+    asset_link = f"<{GATE_IMAGE}>"
     resource_rows = _resource_rows()
     orange_rows = [
         ["101 trials", "EXPECTED_TRIAL_COUNT from dataset_config; orange remains 101; gray uses present trials with at least 120 data.csv frames"],
@@ -266,7 +269,7 @@ def _build_report() -> str:
         "",
         _table(["Stage", "Result"], [
             ["Manifest", f"{manifest_summary['trial_count']} eligible trials; no P0.done markers or tag outputs"],
-            ["Grasp segments", f"{grasp_summary['trial_count']} eligible trials; orange triplet check passed={read_json(DERIVED_ROOT / 'report/orange_grasp_segments_validation.json')['all_triplets_match']}"],
+            ["Grasp segments", f"{grasp_summary['trial_count']} eligible trials; orange triplet check passed={read_json(ANALYSIS_ROOT / 'report/orange_grasp_segments_validation.json')['all_triplets_match']}"],
             ["P0/P1/P2/P4", "Not run by the tag-free spec; P2_summary.json intentionally absent"],
             ["I1", f"{i1['trial_count']} trials; {i1['frame_count']} frames; model revision {i1['model_revision']}"],
             ["I2", f"{i2['trial_count']} trials; {i2['all_camera_valid_count']} rows linked to all cameras; P2 first-row checks report expected missing P2_summary.json"],
@@ -350,6 +353,8 @@ def run_gray_report() -> dict:
     if done is not None:
         DOC_REPORT.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(output, DOC_REPORT)
+        ANALYSIS_REPORT.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(output, ANALYSIS_REPORT)
         return {"stage": "report", "skipped": True, **done["result"]}
     report = _build_report()
     V2_ROOT.mkdir(parents=True, exist_ok=True)
@@ -360,6 +365,10 @@ def run_gray_report() -> dict:
     doc_tmp = DOC_REPORT.with_suffix(".md.tmp")
     doc_tmp.write_text(report, encoding="utf-8")
     os.replace(doc_tmp, DOC_REPORT)
+    ANALYSIS_REPORT.parent.mkdir(parents=True, exist_ok=True)
+    analysis_tmp = ANALYSIS_REPORT.with_suffix(".md.tmp")
+    analysis_tmp.write_text(report, encoding="utf-8")
+    os.replace(analysis_tmp, ANALYSIS_REPORT)
     result = {
         "stage": "report", "output": str(DOC_REPORT), "report_sha256": __import__("hashlib").sha256(report.encode("utf-8")).hexdigest(),
         "input_hashes": input_hashes,

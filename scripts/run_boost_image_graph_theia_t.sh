@@ -9,6 +9,10 @@ MONITOR_PYTHON="$ROOT/.pixi/envs/sim/bin/python"
 MONITOR="$ROOT/scripts/boost_prep_monitor.py"
 eval "$("$PREP_PYTHON" "$ROOT/boost/perception/dataset_config.py" --shell)"
 OUTPUT_ROOT="$DERIVED_ROOT/img_graph_theia_t"
+RUN_LOG_ROOT="$OUTPUT_ROOT/report"
+if [[ "$BOOST_DATASET" == "gray" ]]; then
+  RUN_LOG_ROOT="$ANALYSIS_ROOT/report/image_graph"
+fi
 
 if [[ "${BOOST_IMAGE_GRAPH_INHIBITED:-0}" != "1" ]]; then
   export BOOST_IMAGE_GRAPH_INHIBITED=1
@@ -21,7 +25,7 @@ if [[ "$#" -ne 1 ]]; then
 fi
 
 cd "$ROOT"
-mkdir -p "$OUTPUT_ROOT/report"
+mkdir -p "$RUN_LOG_ROOT"
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
@@ -38,7 +42,7 @@ run_stage() {
   fi
   available_kib="$(awk '$1 == "MemAvailable:" {print $2; exit}' /proc/meminfo)"
   memory_max="$((available_kib * 1024 * 80 / 100))"
-  stem="$OUTPUT_ROOT/report/$stage"
+  stem="$RUN_LOG_ROOT/$stage"
   record="$stem.execution.json"
   console="$stem.console.log"
   attempt=1

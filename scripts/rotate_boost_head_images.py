@@ -25,14 +25,15 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from boost.perception.dataset_config import (
-    BOOST_DATASET, BASE_EXPECTED_TRIAL_COUNT, DATA_ROOT, DERIVED_ROOT,
+    ANALYSIS_ROOT, BOOST_DATASET, BASE_EXPECTED_TRIAL_COUNT, DATA_ROOT, DERIVED_ROOT,
     EXPECTED_TRIAL_COUNT, GRAY_ELIGIBILITY, GRAY_ELIGIBLE_TRIALS,
+    GRAY_ELIGIBILITY_PATH,
 )
 
 OUTPUT_ROOT = DERIVED_ROOT
 U0_PATH = OUTPUT_ROOT / "report/U0_preflight.json"
-CHECK_DIR = OUTPUT_ROOT / "report/head_rot_check"
-SUMMARY_PATH = OUTPUT_ROOT / "report/U1_rotation.json"
+ANALYSIS_CHECK_DIR = ANALYSIS_ROOT / "head_rot_check"
+SUMMARY_PATH = ANALYSIS_CHECK_DIR / "U1_rotation.json"
 MAX_WORKERS = 4
 JPEGTRAN = shutil.which("jpegtran")
 
@@ -49,6 +50,15 @@ def _hash_file(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _copy_or_verify(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        if _hash_file(source) != _hash_file(destination):
+            raise RotationError(f"analysis copy differs from source: {destination}")
+        return
+    shutil.copy2(source, destination)
 
 
 def _mount_check() -> None:
@@ -342,7 +352,7 @@ def _parallel(worker, trial_names: list[str], *, stop_on_error: bool) -> list[di
 def _save_after_samples(trial_names: list[str]) -> list[dict]:
     import csv
 
-    CHECK_DIR.mkdir(parents=True, exist_ok=True)
+    ANALYSIS_CHECK_DIR.mkdir(parents=True, exist_ok=True)
     trials = sorted((DATA_ROOT / name for name in trial_names),
                     key=lambda path: int(path.name.rsplit("_", 1)[1]))
     selected = (trials[0], trials[len(trials) // 2], trials[-1])
@@ -352,7 +362,7 @@ def _save_after_samples(trial_names: list[str]) -> list[dict]:
             rows = [row for row in csv.DictReader(stream) if row.get("camera") == "head"]
         rows.sort(key=lambda row: int(row["sequence"]))
         source = trial / rows[0]["file"]
-        target = CHECK_DIR / f"{trial.name}_after.png"
+        target = ANALYSIS_CHECK_DIR / f"{trial.name}_after.png"
         if target.exists():
             image = cv2.imread(str(target), cv2.IMREAD_COLOR)
             if image is None or image.shape[:2] != (480, 1280):
@@ -389,6 +399,10 @@ def main() -> None:
             or len(trial_names) != EXPECTED_TRIAL_COUNT
             or not set(trial_names).issubset(u0_trial_names)):
         raise RotationError("eligible trial list differs from the saved U0 inventory")
+
+    _copy_or_verify(U0_PATH, ANALYSIS_ROOT / "U0_preflight.json")
+    if BOOST_DATASET == "gray" and GRAY_ELIGIBILITY_PATH.is_file():
+        _copy_or_verify(GRAY_ELIGIBILITY_PATH, ANALYSIS_ROOT / "trial_eligibility.json")
 
     prepared = _parallel(_prepare_trial, trial_names, stop_on_error=False)
     for name in trial_names:

@@ -81,8 +81,9 @@ def _build_features_and_knn() -> dict:
     manifest, manifest_sha = load_inputs_manifest()
     root = OUTPUT_ROOT / "graph_gsr"
     feature_path, knn_path = root / "features.npy", root / "knn_M16.npz"
-    if feature_path.exists() or knn_path.exists():
-        raise ImageGraphError("graph_gsr common outputs already exist; refusing to rerun")
+    if knn_path.exists():
+        raise ImageGraphError("graph_gsr KNN output already exists; refusing to rerun")
+    resume_features = feature_path.is_file()
     for name in ("I1.done.json", "I2.done.json", "I3.done.json"):
         if not (OUTPUT_ROOT / name).is_file():
             raise ImageGraphError(f"completed input stage missing: {name}")
@@ -158,7 +159,15 @@ def _build_features_and_knn() -> dict:
         "tau_sample_count": len(sample), "candidate_count": len(candidate_rows),
     }
     root.mkdir(parents=True, exist_ok=True)
-    write_once(feature_path, lambda stream: np.save(stream, features, allow_pickle=False))
+    if resume_features:
+        saved_features = np.load(feature_path, mmap_mode="r", allow_pickle=False)
+        if (saved_features.shape != features.shape or saved_features.dtype != features.dtype
+                or not np.array_equal(saved_features, features)):
+            raise ImageGraphError(
+                "partial graph_gsr features.npy differs from the recomputed input features"
+            )
+    else:
+        write_once(feature_path, lambda stream: np.save(stream, features, allow_pickle=False))
     common_signature = {
         "inputs_manifest_sha256": manifest_sha,
         "source_sha256": {

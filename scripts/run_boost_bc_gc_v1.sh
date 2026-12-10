@@ -8,6 +8,10 @@ MONITOR="$ROOT/scripts/boost_prep_monitor.py"
 ENTRY="$ROOT/scripts/boost_bc_gc_v1.py"
 eval "$("$EMB_PYTHON" "$ROOT/boost/perception/dataset_config.py" --shell)"
 OUTPUT_ROOT="$DERIVED_ROOT/policy_v1"
+RUN_LOG_ROOT="$OUTPUT_ROOT/logs"
+if [[ "$BOOST_DATASET" == "gray" ]]; then
+  RUN_LOG_ROOT="$ANALYSIS_ROOT/report/policy_v1"
+fi
 
 if [[ "${BOOST_BC_GC_INHIBITED:-0}" != "1" ]]; then
   export BOOST_BC_GC_INHIBITED=1
@@ -38,7 +42,7 @@ fi
 
 stage="$1"
 cd "$ROOT"
-mkdir -p "$OUTPUT_ROOT/logs"
+mkdir -p "$RUN_LOG_ROOT"
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
@@ -67,7 +71,7 @@ if [[ "$stage" != "diag_candidates" && "$stage" != "tcn_head" && \
 fi
 available_kib="$(awk '$1 == "MemAvailable:" {print $2; exit}' /proc/meminfo)"
 memory_max="$((available_kib * 1024 * 80 / 100))"
-stem="$OUTPUT_ROOT/logs/$stage"
+stem="$RUN_LOG_ROOT/$stage"
 record="$stem.execution.json"
 console="$stem.console.log"
 attempt=1

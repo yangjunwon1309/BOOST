@@ -1,8 +1,8 @@
 {
   "units": "m",
   "table_plane_z_in_tag_frame": [0.011114858, 0.047005226, -0.023404873],
-  "table_xy_min_m": [-1.04, -0.27],
-  "table_xy_max_m": [0.69, 0.69],
+  "table_xy_min_m": [-1.32, -0.27],
+  "table_xy_max_m": [0.69, 0.79],
   "table_thickness_m": 0.035,
   "table_height_m": 0.742,
   "box_xy_min_m": [-0.093, -0.121],
@@ -31,7 +31,7 @@
   },
   "fit_notes": {
     "table_plane": "Fit to dark horizontal COLMAP points outside the box in the metric tag frame.",
-    "table_footprint": "Estimated from the front, back and right edges in rectified video views. Negative-X end is approximate and uses the extent of visible tabletop points.",
+    "table_footprint": "Estimated from the rectified footage. The negative-X and rear sides extend under the monitor and white table seen in the supplementary video.",
     "box": "Footprint traced in rectified overhead views. Wall height and flap slopes estimated from metric COLMAP points. Box wall thickness and floor-pad height are approximations.",
     "physics": "Fixed silk-covered tabletop and cardboard box with independently sprung, overdamped flaps. Flap gravity compensation keeps the photographed rest angle. The box pad is volumetric foam pinned along its supported underside. Friction, foam and hinge values are simulation starting points."
   }

@@ -305,9 +305,9 @@ def load_initial_states() -> list[InitialState]:
 def _write_compile_xml(freeze_body: bool = True) -> tuple[Path, Path, list[str]]:
     robot_tree = ET.parse(ROBOT_XML_PATH)
     robot_root = robot_tree.getroot()
-    # The desktop camera poses are copied from its sim model and checked against
-    # configs/perception/camera_extrinsics.yaml. Add them only to this temporary
-    # compile copy; the tracked robot and scene XML stay unchanged.
+    # Older worktrees do not have these policy cameras in the tracked robot XML;
+    # the current scene commit does. Validate existing definitions and only add
+    # the missing cameras to this temporary compile copy.
     bodies = {element.get("name"): element for element in robot_root.iter("body")}
     camera_specs = {
         "torso_link": {
@@ -316,6 +316,8 @@ def _write_compile_xml(freeze_body: bool = True) -> tuple[Path, Path, list[str]]
             "quat": "0.659252482101 0.255707185749 -0.255707185749 -0.659252482101",
             "focalpixel": "341.795947078 340.708398136",
             "principalpixel": "-49.703311383 29.353235208",
+            "resolution": "640 480",
+            "sensorsize": "0.0064 0.0048",
         },
         "right_dex1_base_link": {
             "name": "right_wrist_camera",
@@ -323,17 +325,42 @@ def _write_compile_xml(freeze_body: bool = True) -> tuple[Path, Path, list[str]]
             "xyaxes": "0 -1 0 0.500001060363 0 0.866024791582",
             "focalpixel": "320.5116342 328.4650586",
             "principalpixel": "27.6015134 -34.59975187",
+            "resolution": "640 480",
+            "sensorsize": "0.0064 0.0048",
         },
     }
     for body_name, attributes in camera_specs.items():
         body = bodies.get(body_name)
         if body is None:
             raise RuntimeError(f"desktop camera mount body is absent from the laptop model: {body_name}")
-        ET.SubElement(body, "camera", {
-            **attributes,
-            "resolution": "640 480",
-            "sensorsize": "0.0064 0.0048",
-        })
+        existing = [camera for camera in body.findall("camera")
+                    if camera.get("name") == attributes["name"]]
+        if len(existing) > 1:
+            raise RuntimeError(f"robot XML has duplicate {attributes['name']} cameras on {body_name}")
+        if existing:
+            camera = existing[0]
+            for key, expected_text in attributes.items():
+                if key == "name":
+                    continue
+                actual_text = camera.get(key)
+                if actual_text is None:
+                    raise RuntimeError(f"{attributes['name']} is missing camera attribute {key}")
+                try:
+                    actual = np.asarray([float(value) for value in actual_text.split()], dtype=np.float64)
+                    expected = np.asarray([float(value) for value in expected_text.split()], dtype=np.float64)
+                except ValueError as exc:
+                    raise RuntimeError(f"{attributes['name']} has non-numeric {key}: {actual_text!r}") from exc
+                if actual.shape != expected.shape or not np.allclose(actual, expected, atol=1e-9, rtol=0.0):
+                    raise RuntimeError(
+                        f"{attributes['name']} {key} differs from camera_specs: "
+                        f"xml={actual_text!r}, expected={expected_text!r}"
+                    )
+        else:
+            duplicate_elsewhere = [camera for camera in robot_root.iter("camera")
+                                   if camera.get("name") == attributes["name"]]
+            if duplicate_elsewhere:
+                raise RuntimeError(f"{attributes['name']} exists on a different body in the robot XML")
+            ET.SubElement(body, "camera", attributes)
     locked_joint_names: list[str] = []
     if freeze_body:
         equality = robot_root.find("equality")

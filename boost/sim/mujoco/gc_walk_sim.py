@@ -286,7 +286,9 @@ def run(args, repo_root: Path) -> int:
             elif not nonnormal_warning:
                 print(f"[GC walk sim] keyboard/F5 ignored while mode={mode}", flush=True)
                 nonnormal_warning = True
-        viewer = TeleopViewer(model, data, key_callback=on_key)
+        viewer = TeleopViewer(
+            model, data, key_callback=on_key, camera_preview=bool(args.camera_preview),
+        )
 
     def set_control():
         nonlocal dreamwaq_target_q15, dreamwaq_mode_name, dreamwaq_mode, dreamwaq_next_time

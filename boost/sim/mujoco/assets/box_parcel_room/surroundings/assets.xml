@@ -1,0 +1,30 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mujocoinclude>
+  <texture name="tabletop_cloth_texture" type="2d" file="assets/box_parcel_room/surroundings/tabletop_cloth.png" />
+  <material name="tabletop_cloth_material" texture="tabletop_cloth_texture" specular="0" shininess="0" emission="0.15" />
+  <mesh name="tabletop_cloth_mesh" file="assets/box_parcel_room/surroundings/tabletop_cloth.obj" inertia="shell" />
+  <texture name="white_wall_texture" type="2d" file="assets/box_parcel_room/surroundings/white_wall.png" />
+  <material name="white_wall_material" texture="white_wall_texture" specular="0" shininess="0" emission="0.1" />
+  <mesh name="white_wall_mesh" file="assets/box_parcel_room/surroundings/white_wall.obj" />
+  <texture name="air_purifier_texture" type="2d" file="assets/box_parcel_room/surroundings/air_purifier.png" />
+  <material name="air_purifier_material" texture="air_purifier_texture" specular="0" shininess="0" emission="0.1" />
+  <mesh name="air_purifier_mesh" file="assets/box_parcel_room/surroundings/air_purifier.obj" />
+  <texture name="white_side_table_texture" type="2d" file="assets/box_parcel_room/surroundings/white_side_table.png" />
+  <material name="white_side_table_material" texture="white_side_table_texture" specular="0" shininess="0" emission="0.1" />
+  <mesh name="white_side_table_mesh" file="assets/box_parcel_room/surroundings/white_side_table.obj" />
+  <texture name="white_table_leg_0_texture" type="2d" file="assets/box_parcel_room/surroundings/white_table_leg_0.png" />
+  <material name="white_table_leg_0_material" texture="white_table_leg_0_texture" specular="0" shininess="0" emission="0.1" />
+  <mesh name="white_table_leg_0_mesh" file="assets/box_parcel_room/surroundings/white_table_leg_0.obj" />
+  <texture name="scissors_texture" type="2d" file="assets/box_parcel_room/surroundings/scissors.png" />
+  <material name="scissors_material" texture="scissors_texture" specular="0" shininess="0" emission="0.19" />
+  <mesh name="scissors_mesh" file="assets/box_parcel_room/surroundings/scissors.obj" inertia="shell" />
+  <texture name="monitor_texture" type="2d" file="assets/box_parcel_room/surroundings/monitor.png" />
+  <material name="monitor_material" texture="monitor_texture" specular="0" shininess="0" emission="0.2" />
+  <mesh name="monitor_mesh" file="assets/box_parcel_room/surroundings/monitor.obj" />
+  <texture name="monitor_foot_texture" type="2d" file="assets/box_parcel_room/surroundings/monitor_foot.png" />
+  <material name="monitor_foot_material" texture="monitor_foot_texture" specular="0" shininess="0" emission="0.1" />
+  <mesh name="monitor_foot_mesh" file="assets/box_parcel_room/surroundings/monitor_foot.obj" />
+  <texture name="monitor_stand_texture" type="2d" file="assets/box_parcel_room/surroundings/monitor_stand.png" />
+  <material name="monitor_stand_material" texture="monitor_stand_texture" specular="0" shininess="0" emission="0.1" />
+  <mesh name="monitor_stand_mesh" file="assets/box_parcel_room/surroundings/monitor_stand.obj" />
+</mujocoinclude>

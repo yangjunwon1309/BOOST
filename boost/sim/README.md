@@ -63,6 +63,16 @@ first-open trajectories:
 bash scripts/run_gc_walk_eval.sh sim 0
 ~~~
 
+To show live head L/R and wrist L/R camera previews in the viewer, pass
+`--camera-preview`:
+
+~~~bash
+bash scripts/run_gc_walk_eval.sh sim 0 --camera-preview
+~~~
+
+Camera preview requires the default viewer; it cannot be combined with
+`BOOST_GC_WALK_HEADLESS=1` or the full `--viewer-keyboard` UI.
+
 Use W/S, A/D, and Q/R in the viewer to move; Space stops and returns DreamWaQ
 to stand. The startup line prints the selected trajectory's data pelvis x, y,
 and yaw for reference. F5 restores the parcel pose. In a second terminal start

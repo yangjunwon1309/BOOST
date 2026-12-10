@@ -1,0 +1,48 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mujocoinclude>
+  <geom name="tabletop_cloth_photo" type="mesh" mesh="tabletop_cloth_mesh" material="tabletop_cloth_material" group="2" contype="0" conaffinity="0" mass="0" />
+  <body name="white_wall" pos="-0.7059924495 0.818 0.254" quat="0 0 0 1">
+    <geom name="white_wall_collision" type="box" size="0.7 0.023 0.996" rgba="0 0 0 0" margin="0" friction=".55 .005 .0001" />
+    <geom name="white_wall_photo" type="mesh" mesh="white_wall_mesh" material="white_wall_material" group="2" contype="0" conaffinity="0" mass="0" />
+  </body>
+  <body name="air_purifier" pos="0.2471011591 0.9618350761 -0.1922927626" quat="0.6144461624 -0 -0 -0.7889587528">
+    <geom name="air_purifier_collision" type="cylinder" size="0.1518350761 0.5497072374" rgba="0 0 0 0" margin="0" friction=".55 .005 .0001" />
+    <geom name="air_purifier_photo" type="mesh" mesh="air_purifier_mesh" material="air_purifier_material" group="2" contype="0" conaffinity="0" mass="0" />
+  </body>
+  <body name="white_side_table" pos="-0.8130518237 0.5323449673 0.022" quat="0.7408623884 0 0 0.671656848">
+    <geom name="white_side_table_collision" type="box" size="0.188862655 0.3275923143 0.022" rgba="0 0 0 0" margin="0" friction=".55 .005 .0001" />
+    <geom name="white_side_table_photo" type="mesh" mesh="white_side_table_mesh" material="white_side_table_material" group="2" contype="0" conaffinity="0" mass="0" />
+  </body>
+  <body name="white_table_leg_0" pos="-0.5342091979 0.3473382138 0.2392448315" quat="0.7408623884 0 0 0.671656848">
+    <geom name="white_table_leg_0_collision" type="cylinder" size="0.0195 0.1952448315" rgba="0 0 0 0" margin="0" friction=".55 .005 .0001" />
+    <geom name="white_table_leg_0_photo" type="mesh" mesh="white_table_leg_0_mesh" material="white_table_leg_0_material" group="2" contype="0" conaffinity="0" mass="0" />
+  </body>
+  <body name="white_table_leg_1" pos="-1.122562403 0.405128969 0.2392448315" quat="0.7408623884 0 0 0.671656848">
+    <geom name="white_table_leg_1_collision" type="cylinder" size="0.0195 0.1952448315" rgba="0 0 0 0" margin="0" friction=".55 .005 .0001" />
+    <geom name="white_table_leg_1_photo" type="mesh" mesh="white_table_leg_0_mesh" material="white_table_leg_0_material" group="2" contype="0" conaffinity="0" mass="0" />
+  </body>
+  <body name="white_table_leg_2" pos="-0.5035412446 0.6595609657 0.2392448315" quat="0.7408623884 0 0 0.671656848">
+    <geom name="white_table_leg_2_collision" type="cylinder" size="0.0195 0.1952448315" rgba="0 0 0 0" margin="0" friction=".55 .005 .0001" />
+    <geom name="white_table_leg_2_photo" type="mesh" mesh="white_table_leg_0_mesh" material="white_table_leg_0_material" group="2" contype="0" conaffinity="0" mass="0" />
+  </body>
+  <body name="white_table_leg_3" pos="-1.09189445 0.7173517209 0.2392448315" quat="0.7408623884 0 0 0.671656848">
+    <geom name="white_table_leg_3_collision" type="cylinder" size="0.0195 0.1952448315" rgba="0 0 0 0" margin="0" friction=".55 .005 .0001" />
+    <geom name="white_table_leg_3_photo" type="mesh" mesh="white_table_leg_0_mesh" material="white_table_leg_0_material" group="2" contype="0" conaffinity="0" mass="0" />
+  </body>
+  <body name="scissors" pos="-0.3790244021 0.5608059388 0.003" quat="0.9264317721 0 0 0.3764627094">
+    <geom name="scissors_collision" type="box" size="0.04279857419 0.1196413392 0.003" rgba="0 0 0 0" margin="0" friction=".55 .005 .0001" />
+    <geom name="scissors_photo" type="mesh" mesh="scissors_mesh" material="scissors_material" group="2" contype="0" conaffinity="0" mass="0" />
+  </body>
+  <body name="monitor" pos="-0.9523337556 0.1931306389 0.2567044325" quat="0.7099611871 0.70391685 -0.01503796568 -0.01516709248">
+    <geom name="monitor_collision" type="box" size="0.2899491915 0.1634553117 0.016" rgba="0 0 0 0" margin="0" friction=".55 .005 .0001" />
+    <geom name="monitor_photo" type="mesh" mesh="monitor_mesh" material="monitor_material" group="2" contype="0" conaffinity="0" mass="0" />
+  </body>
+  <body name="monitor_foot" pos="-0.9788324437 0.201571759 0.009" quat="0.9997718834 0 0 -0.02135839661">
+    <geom name="monitor_foot_collision" type="box" size="0.09 0.08 0.009" rgba="0 0 0 0" margin="0" friction=".55 .005 .0001" />
+    <geom name="monitor_foot_photo" type="mesh" mesh="monitor_foot_mesh" material="monitor_foot_material" group="2" contype="0" conaffinity="0" mass="0" />
+  </body>
+  <body name="monitor_stand" pos="-0.9788324437 0.201571759 0.05705914875" quat="0.9997718834 0 0 -0.02135839661">
+    <geom name="monitor_stand_collision" type="box" size="0.0275 0.0275 0.03905914875" rgba="0 0 0 0" margin="0" friction=".55 .005 .0001" />
+    <geom name="monitor_stand_photo" type="mesh" mesh="monitor_stand_mesh" material="monitor_stand_material" group="2" contype="0" conaffinity="0" mass="0" />
+  </body>
+</mujocoinclude>

@@ -7,7 +7,7 @@ EXTRA_PYTHON="/home/yjw/.cache/boost-sim-eval-v3/site-packages"
 PIXI_ENV="/home/yjw/.cache/boost-sim-eval-v3/.pixi/envs/default/bin"
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: $0 {sim K|client|report [--root PATH] [--out PATH]}" >&2
+  echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]}" >&2
   exit 2
 fi
 action="$1"
@@ -30,13 +30,21 @@ export PATH="${PIXI_ENV}:${REPO}/.pixi/envs/sim/bin:${PATH}"
 
 case "${action}" in
   sim)
-    if [[ $# -ne 1 || ! "$1" =~ ^([0-9]|1[0-5])$ ]]; then
-      echo "usage: $0 sim K  (K is 0..15)" >&2
+    if [[ $# -lt 1 || $# -gt 2 || ! "$1" =~ ^([0-9]|1[0-5])$ ]]; then
+      echo "usage: $0 sim K [--camera-preview]  (K is 0..15)" >&2
       exit 2
     fi
     episode="$1"
+    shift
     memory_max_bytes="$((available_kib * 1024 * 25 / 100))"
     sim_args=()
+    if [[ $# -eq 1 ]]; then
+      if [[ "$1" != "--camera-preview" ]]; then
+        echo "usage: $0 sim K [--camera-preview]  (K is 0..15)" >&2
+        exit 2
+      fi
+      sim_args+=(--camera-preview)
+    fi
     if [[ "${BOOST_GC_WALK_HEADLESS:-0}" == "1" ]]; then
       sim_args+=(--headless)
     fi
@@ -73,7 +81,7 @@ case "${action}" in
     exec "${PYTHON}" -m boost.sim.mujoco.gc_walk_client report "$@"
     ;;
   *)
-    echo "usage: $0 {sim K|client|report [--root PATH] [--out PATH]}" >&2
+    echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]}" >&2
     exit 2
     ;;
 esac

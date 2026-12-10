@@ -25,10 +25,13 @@ from boost.perception.image_graph_theia_t.embedding import (
     EXPECTED_FEATURE_DIM,
     TOKEN_COUNT,
     _prepare_image,
+    _read_image_index,
     _safe_image_path,
     load_theia_model,
     pool_spatial_tokens,
 )
+from boost.perception.image_graph_theia_t.common import OUTPUT_ROOT as IMAGE_GRAPH_ROOT
+from boost.perception.image_graph_theia_t.graph_right import _link_rows
 from boost.perception.policy_learning.flow_model import flow_sample
 from boost.perception.policy_learning.ik import G1Dex1Model
 from boost.perception.policy_learning.v2_dataset import NORM_PATH, ROWS_PATH
@@ -311,16 +314,29 @@ def _gc_prediction(state_normalized: np.ndarray, zhat_raw: np.ndarray, mprev: in
     }
 
 
-def _pair_image_inputs(pair: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+def _pair_image_inputs(pair: dict[str, Any], row_time_ns: int,
+                       time_align: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
     trial_root = (DATA_ROOT / str(pair["trial"])).resolve()
     if not trial_root.is_relative_to(DATA_ROOT.resolve()):
         raise RuntimeError(f"pair trial escapes data root: {pair['trial']}")
-    by_camera = {Path(value).parts[-2]: value for value in pair["files"]}
+    with np.load(IMAGE_GRAPH_ROOT / "emb" / f"{pair['trial']}.npz", allow_pickle=False) as saved:
+        embeddings = {key: saved[key].copy() for key in saved.files
+                      if key.startswith(("head_", "right_wrist_"))}
+    indexed = _read_image_index(trial_root / "images_index.csv")
     frames = []
     for camera in ("head", "right_wrist"):
-        if camera not in by_camera:
-            raise RuntimeError(f"pair {pair.get('id')} has no {camera} image")
-        path = _safe_image_path(trial_root, by_camera[camera])
+        offset = int(time_align["per_trial"][str(pair["trial"])][camera]["offset_ns"])
+        sequence, valid = _link_rows(
+            trial_root, np.asarray([row_time_ns], dtype=np.int64), camera, offset,
+            {"sequence": embeddings[f"{camera}_frame_sequence"],
+             "features": embeddings[f"{camera}_pooled"]},
+        )
+        if not bool(valid[0]):
+            raise RuntimeError(f"policy row has no valid aligned {camera} frame: {pair['trial']}/{row_time_ns}")
+        sequence_to_path = {int(item["frame_sequence"]): item["image_file"] for item in indexed[camera]}
+        if int(sequence[0]) not in sequence_to_path:
+            raise RuntimeError(f"aligned {camera} sequence is absent from image index: {sequence[0]}")
+        path = _safe_image_path(trial_root, sequence_to_path[int(sequence[0])])
         image = cv2.imread(str(path), cv2.IMREAD_COLOR)
         if image is None:
             raise RuntimeError(f"cannot read pair input image: {path}")
@@ -364,9 +380,10 @@ def _input_equality_check(theia_model, gc_model, device: torch.device,
     with np.load(ROWS_PATH, allow_pickle=False) as saved:
         rows = {key: saved[key].copy() for key in (
             "states", "state_raw", "row_trial", "row_ids", "trial_names",
-            "q29", "zhat_raw", "mprev",
+            "row_times_ns", "q29", "zhat_raw", "mprev",
         )}
     norm_values = norm
+    time_align = json.loads((IMAGE_GRAPH_ROOT / "graph" / "time_align.json").read_text(encoding="utf-8"))
     state_diffs = []
     goal_position_diffs_mm = []
     goal_rotation_diffs_deg = []
@@ -374,11 +391,13 @@ def _input_equality_check(theia_model, gc_model, device: torch.device,
     for pair in selected:
         # Pair input images are real frames; they are checked against the unadapted
         # real-row state. mean_shift is applied to live MuJoCo observations only.
-        head_rgb, wrist_rgb = _pair_image_inputs(pair)
-        pooled = _encode_theia_pair(theia_model, head_rgb, wrist_rgb)
         pair_row = dict(pair)
         pair_row["_source_row"] = _source_row_for_pair(pair)
         global_row = _pair_global_row(pair_row, rows)
+        head_rgb, wrist_rgb = _pair_image_inputs(
+            pair, int(rows["row_times_ns"][global_row]), time_align,
+        )
+        pooled = _encode_theia_pair(theia_model, head_rgb, wrist_rgb)
         observation = {
             **pooled, "proprio": rows["state_raw"][global_row, 128:].astype(np.float32),
         }
@@ -886,7 +905,7 @@ def _cooldown_after_episode(monitor: GpuHealthMonitor) -> None:
 def _load_policy_rows() -> dict[str, np.ndarray]:
     required = (
         "row_trial", "row_ids", "trial_names", "states", "state_raw", "q29",
-        "zhat_raw", "mprev",
+        "row_times_ns", "zhat_raw", "mprev",
     )
     with np.load(ROWS_PATH, allow_pickle=False) as saved:
         missing = [name for name in required if name not in saved]
@@ -896,6 +915,7 @@ def _load_policy_rows() -> dict[str, np.ndarray]:
     count = len(rows["row_ids"])
     if (rows["row_trial"].shape != (count,) or rows["states"].shape != (count, 156)
             or rows["state_raw"].shape != (count, 156) or rows["q29"].shape != (count, 29)
+            or rows["row_times_ns"].shape != (count,)
             or rows["zhat_raw"].shape != (count, 7) or rows["mprev"].shape != (count,)):
         raise RuntimeError("policy v2 rows have incompatible shapes")
     return rows

@@ -628,6 +628,13 @@ def _video_path(index: int) -> Path:
     return VIDEOS_ROOT / f"episode_{index:02d}.mp4"
 
 
+def _episode_index(item: dict[str, Any]) -> int:
+    value = item.get("episode_index")
+    if value is None:
+        value = item.get("initial_state", {}).get("episode_index", -1)
+    return int(value)
+
+
 def _resume_episode(index: int, state) -> dict[str, Any] | None:
     path = _episode_path(index)
     if not path.is_file():
@@ -638,6 +645,7 @@ def _resume_episode(index: int, state) -> dict[str, Any] | None:
         raise RuntimeError(f"existing episode output is incomplete or has different inputs: {path}")
     if index in VIDEO_EPISODE_INDICES and not _video_path(index).is_file():
         raise RuntimeError(f"completed video episode is missing its video: {_video_path(index)}")
+    saved.setdefault("episode_index", index)
     return saved
 
 
@@ -842,7 +850,8 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
     else:
         video_record = None
     result = {
-        "stage": "S2_GC_v2", "status": "complete", "contact_profile": PROFILE,
+        "stage": "S2_GC_v2", "status": "complete", "episode_index": int(index),
+        "contact_profile": PROFILE,
         "initial_state": payload,
         "policy": {"name": "GC v2", "checkpoint": str(GC_CHECKPOINT),
                    "checkpoint_step": 100000, "calib_mode": "mean_shift", "epsilon": 0,
@@ -951,7 +960,8 @@ def _episode_collection() -> list[dict[str, Any]]:
         if not path.is_file():
             continue
         item = json.loads(path.read_text(encoding="utf-8"))
-        if item.get("status") != "complete" or int(item.get("episode_index", -1)) != index:
+        item.setdefault("episode_index", _episode_index(item))
+        if item.get("status") != "complete" or _episode_index(item) != index:
             raise RuntimeError(f"episode result is not complete or has an invalid index: {path}")
         results.append(item)
     return results
@@ -995,7 +1005,7 @@ def _episode_metric_summary(episodes: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _build_run_summary(preflight: dict[str, Any], episodes: list[dict[str, Any]],
                        health: dict[str, Any], stop_reason: str | None) -> dict[str, Any]:
-    episodes = sorted(episodes, key=lambda item: int(item["episode_index"]))
+    episodes = sorted(episodes, key=_episode_index)
     complete = len(episodes) == 16
     close_diagnostics = [item["first_close"] for item in episodes if item["first_close"]]
     return {
@@ -1004,7 +1014,7 @@ def _build_run_summary(preflight: dict[str, Any], episodes: list[dict[str, Any]]
         "policy": {"name": "GC v2", "checkpoint": str(GC_CHECKPOINT),
                    "checkpoint_step": 100000, "calib_mode": "mean_shift", "epsilon": 0},
         "contact_profile": PROFILE, "episode_count": len(episodes),
-        "requested_episode_count": 16, "episode_indices_complete": [int(item["episode_index"]) for item in episodes],
+        "requested_episode_count": 16, "episode_indices_complete": [_episode_index(item) for item in episodes],
         "split_counts": _split_counts(episodes),
         "episode_metric_summary": _episode_metric_summary(episodes),
         "reference_counts": {
@@ -1086,7 +1096,7 @@ def _markdown_summary(summary: dict[str, Any], episodes: list[dict[str, Any]], *
         event = item["event_times_s"]
         first = item["first_close"] or {}
         lines.append(
-            f"| {item['episode_index']} | {item['initial_state']['trial']} | {item['initial_state']['split']} "
+            f"| {_episode_index(item)} | {item['initial_state']['trial']} | {item['initial_state']['split']} "
             f"| {_format(event['grasp'])} | {_format(event['transport'])} | {_format(event['success'])} "
             f"| {item['failure_cause'] or '—'} | {_format(first.get('time_s'))} "
             f"| {_format(first.get('dex1_base_to_parcel_surface_mm'))} "
@@ -1311,7 +1321,7 @@ def main() -> int:
                 break
             completed.append(result)
             torch.cuda.empty_cache()
-            first_eight = [item for item in completed if int(item["episode_index"]) < 8]
+            first_eight = [item for item in completed if _episode_index(item) < 8]
             if (index >= 7 and len(first_eight) == 8
                     and not any(item["grasp_reached"] for item in first_eight)):
                 _write_intermediate_report(first_eight, preflight, _health_summary(OUTPUT_ROOT / "health.csv"))

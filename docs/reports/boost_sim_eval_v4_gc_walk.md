@@ -1,5 +1,62 @@
 # BOOST sim 평가 v4 — BC/GC walk 보고
 
+## 새 scene 확인 (C1′, C7, C6′)
+
+| 확인 | 결과 |
+|---|---|
+| C1′ compile_walk_model / compile_model(soft) | pass |
+| 카메라 | 10개, 중복 0개; 정책 카메라 `head_camera_left`, `right_wrist_camera` 존재 |
+| soft 대상 | 26 geom; v3 설정값 일치 |
+| scene body | `white_wall`, `air_purifier`, `monitor`, `white_side_table`, `scissors` 존재 |
+| colmap_context_visual | geom group 5 |
+| walk equality | generated lock 0, pelvis weld 0 |
+| 새 scene signature | `bb649de3919f8a305b1a5c746f8405e3bdf1dce19c0e0fb3ac0d036314f7a25c` |
+| pre-scene frozen signature / 카메라 수 | `09237f5632e6092b4106b5d8c779e9b08af33fffd12de0317dd06189d017513c` / 8 |
+| 새 scene frozen signature / 카메라 수 | `bb649de3919f8a305b1a5c746f8405e3bdf1dce19c0e0fb3ac0d036314f7a25c` / 10 |
+
+### C7 scene 비교 (16 first-open 상태)
+
+| 카메라 | 거리 | 이전 p50 / p90 | 새 scene p50 / p90 |
+|---|---|---:|---:|
+| head | pooled vs pooled_sim | 5.778310 / 6.673838 | 0.706515 / 0.813494 |
+| head | pooled vs pooled_real | 6.990011 / 7.466185 | 5.442996 / 5.864805 |
+| head | PCA64 vs pooled_sim | 38.266268 / 45.573189 | 4.673518 / 5.770749 |
+| head | PCA64 vs pooled_real | 43.406464 / 46.911251 | 40.206831 / 44.345304 |
+| right_wrist | pooled vs pooled_sim | 7.062158 / 8.630200 | 1.199632 / 3.051103 |
+| right_wrist | pooled vs pooled_real | 10.191163 / 11.325323 | 8.080398 / 10.097435 |
+| right_wrist | PCA64 vs pooled_sim | 23.514977 / 32.412045 | 4.367079 / 9.447467 |
+| right_wrist | PCA64 vs pooled_real | 35.956188 / 39.469893 | 28.067957 / 33.976054 |
+
+| C7 hard check | 결과 |
+|---|---:|
+| 새 scene p50 < 이전 scene p50 (카메라 × 4 거리) | 8 / 8 |
+| `right_dex1_base_link`, pelvis, torso 최대 abs xpos 차이 (m) | 0 |
+| 같은 body 최대 abs xmat 차이 | 0 |
+| gate | pass |
+
+state00 preview: [new head](/home/yjw/data/boost/derived/prep_v1/gc_walk/scene_check/state00_new_head.png), [new right wrist](/home/yjw/data/boost/derived/prep_v1/gc_walk/scene_check/state00_new_wrist.png), [old head](/home/yjw/data/boost/derived/prep_v1/gc_walk/scene_check/state00_old_head.png), [old right wrist](/home/yjw/data/boost/derived/prep_v1/gc_walk/scene_check/state00_old_wrist.png).
+
+### C6′ smoke (`K=0`, `GC EMA 100k`, 50 cycles)
+
+| 항목 | 값 |
+|---|---:|
+| status / failure | complete / `no_grasp` |
+| grasp / transport / success | 0 / 0 / 0 |
+| first close time | 0.600000 s |
+| close-time Dex1 base–parcel surface distance | 435.134 mm |
+| close-time finger-center–parcel-center distance | 582.363 mm |
+| max finger–parcel contacts / normal force | 0 / 0 N |
+| closed 1 s slip | 49.682 mm |
+| episode min hand–parcel surface distance | 432.432 mm |
+| GC IK failure rate / target movement p50 | 0 / 13.651 mm |
+| pelvis z change max / roll-pitch change max | 0.307 mm / 0.493° |
+| GPU max temperature / memory; RSS max | 46 °C / 125 MiB; 1,215,664,128 bytes |
+| monitor stop | no |
+| generated report | `/home/yjw/data/boost/derived/prep_v1/gc_walk/smoke_scene2/report.md` |
+| camera-preview parser check | rejected with `--headless` and `--viewer-keyboard` (exit 2) |
+
+## Previous scene smoke
+
 입력 root: `/home/yjw/data/boost/derived/prep_v1/gc_walk/smoke`
 
 | # | policy | checkpoint | trial | split | status | grasp s | transport s | success s | failure | close s | base surface mm | finger center mm | contacts max | force max N | slip mm | min surface mm | IK fail rate | target move p50 mm | grip toggles | grip output p50/min | closed fraction | pelvis dz mm | tilt deg | flap ΔL/R deg | nonfinger force N | wall s |

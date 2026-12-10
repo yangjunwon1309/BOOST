@@ -24,7 +24,10 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from boost.perception.dataset_config import DATA_ROOT, DERIVED_ROOT, EXPECTED_TRIAL_COUNT
+from boost.perception.dataset_config import (
+    BOOST_DATASET, BASE_EXPECTED_TRIAL_COUNT, DATA_ROOT, DERIVED_ROOT,
+    EXPECTED_TRIAL_COUNT, GRAY_ELIGIBILITY, GRAY_ELIGIBLE_TRIALS,
+)
 
 OUTPUT_ROOT = DERIVED_ROOT
 U0_PATH = OUTPUT_ROOT / "report/U0_preflight.json"
@@ -216,6 +219,30 @@ def _rotate_trial(trial_name: str) -> dict:
     if [entry.get("file") for entry in entries] != [str(path.relative_to(trial)) for path in files]:
         raise RotationError(f"orientation manifest file list differs: {manifest_path}")
     started = time.monotonic()
+    if manifest.get("completed"):
+        if any(not entry.get("sha256_after") or _hash_file(path) != entry["sha256_after"]
+               for path, entry in zip(files, entries)):
+            raise RotationError(f"completed orientation manifest hashes differ: {manifest_path}")
+        pixel_check = manifest.get("pixel_check")
+        if not isinstance(pixel_check, dict):
+            raise RotationError(f"completed orientation manifest has no pixel check record: {manifest_path}")
+        orientation_path = trial / "head_orientation.json"
+        if not orientation_path.is_file():
+            raise RotationError(f"completed orientation metadata is missing: {orientation_path}")
+        applied_at = manifest.get("applied_at")
+        expected = {
+            "images": "upright (rot180 applied)",
+            "applied_at": applied_at,
+            "apriltag_head_offline.csv": "raw stream coords, crop [0,0,640,480]",
+            "apriltag_head_offline_upright.csv": "upright coords, crop [640,0,1280,480]",
+        }
+        if json.loads(orientation_path.read_text(encoding="utf-8")) != expected:
+            raise RotationError(f"completed orientation metadata differs: {orientation_path}")
+        return {
+            "trial": trial_name, "image_count": len(files), "rotated_count": 0,
+            "skipped_after_count": len(files), "pixel_check": pixel_check,
+            "wall_time_s": time.monotonic() - started, "already_complete": True,
+        }
     rotated = 0
     skipped_after = 0
     for index, (path, entry) in enumerate(zip(files, entries), 1):
@@ -312,13 +339,12 @@ def _parallel(worker, trial_names: list[str], *, stop_on_error: bool) -> list[di
     return sorted(results, key=lambda item: item["trial"])
 
 
-def _save_after_samples() -> list[dict]:
+def _save_after_samples(trial_names: list[str]) -> list[dict]:
     import csv
 
-    trials = sorted(
-        (path for path in DATA_ROOT.glob("path_wrist_experiment_*") if path.is_dir()),
-        key=lambda path: int(path.name.rsplit("_", 1)[1]),
-    )
+    CHECK_DIR.mkdir(parents=True, exist_ok=True)
+    trials = sorted((DATA_ROOT / name for name in trial_names),
+                    key=lambda path: int(path.name.rsplit("_", 1)[1]))
     selected = (trials[0], trials[len(trials) // 2], trials[-1])
     results = []
     for trial in selected:
@@ -346,13 +372,23 @@ def main() -> None:
         raise RotationError("jpegtran is required")
     _mount_check()
     preflight = json.loads(U0_PATH.read_text(encoding="utf-8"))
-    if preflight.get("trial_count") != EXPECTED_TRIAL_COUNT or preflight.get("dimension_mismatch_count") != 0 or preflight.get("read_error_count") != 0:
+    if (preflight.get("trial_count") != BASE_EXPECTED_TRIAL_COUNT
+            or preflight.get("dimension_mismatch_count") != 0
+            or preflight.get("read_error_count") != 0):
         raise RotationError(f"U0 preflight did not pass: {U0_PATH}")
     if SUMMARY_PATH.exists():
         raise RotationError(f"refusing to overwrite completed U1 output: {SUMMARY_PATH}")
-    trial_names = [item["trial"] for item in preflight["trials"]]
-    if len(trial_names) != EXPECTED_TRIAL_COUNT:
-        raise RotationError(f"U0 trial list length differs: {len(trial_names)}")
+    u0_trial_names = [item["trial"] for item in preflight["trials"]]
+    if BOOST_DATASET == "gray":
+        if GRAY_ELIGIBILITY is None or GRAY_ELIGIBLE_TRIALS is None:
+            raise RotationError("gray trial eligibility record must be created from the passed U0 inventory")
+        trial_names = list(GRAY_ELIGIBLE_TRIALS)
+    else:
+        trial_names = u0_trial_names
+    if (len(u0_trial_names) != BASE_EXPECTED_TRIAL_COUNT
+            or len(trial_names) != EXPECTED_TRIAL_COUNT
+            or not set(trial_names).issubset(u0_trial_names)):
+        raise RotationError("eligible trial list differs from the saved U0 inventory")
 
     prepared = _parallel(_prepare_trial, trial_names, stop_on_error=False)
     for name in trial_names:
@@ -360,9 +396,14 @@ def main() -> None:
             raise RotationError(f"manifest preparation incomplete before rotation: {name}")
     rotation_started = time.monotonic()
     rotated_results = _parallel(_rotate_trial, trial_names, stop_on_error=True)
-    after_samples = _save_after_samples()
+    after_samples = _save_after_samples(trial_names)
     summary = {
         "trial_count": len(trial_names),
+        "preflight_trial_count": len(u0_trial_names),
+        "excluded_trial_names": [item["trial"] for item in GRAY_ELIGIBILITY["excluded_trials"]]
+        if BOOST_DATASET == "gray" and GRAY_ELIGIBILITY is not None else [],
+        "minimum_total_frame_count": GRAY_ELIGIBILITY.get("minimum_total_frame_count_inclusive")
+        if BOOST_DATASET == "gray" and GRAY_ELIGIBILITY is not None else None,
         "worker_count": min(MAX_WORKERS, len(trial_names)),
         "image_count": sum(item["image_count"] for item in rotated_results),
         "rotated_count": sum(item["rotated_count"] for item in rotated_results),

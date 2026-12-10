@@ -13,8 +13,9 @@ import pandas as pd
 import yaml
 
 from boost.perception.dataset_config import (
-    BOOST_DATASET, DATA_ROOT, DERIVED_ROOT, EXPECTED_TRIAL_COUNT, OBJECTS_CONFIG,
-    PARCEL_NAME, REQUIRED_FILES as DATASET_REQUIRED_FILES,
+    BOOST_DATASET, DATA_ROOT, DERIVED_ROOT, EXPECTED_TRIAL_COUNT,
+    GRAY_ELIGIBILITY, GRAY_ELIGIBILITY_PATH, GRAY_ELIGIBLE_TRIALS,
+    OBJECTS_CONFIG, PARCEL_NAME, REQUIRED_FILES as DATASET_REQUIRED_FILES,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -118,6 +119,11 @@ def load_yaml(path: Path) -> dict:
 
 def discover_trials() -> list[dict]:
     check_data_root()
+    eligible = None
+    if BOOST_DATASET == "gray":
+        if GRAY_ELIGIBLE_TRIALS is None:
+            raise InputError(f"gray trial eligibility record is missing: {GRAY_ELIGIBILITY_PATH}")
+        eligible = set(GRAY_ELIGIBLE_TRIALS)
     trials = []
     try:
         for summary_path in DATA_ROOT.rglob("summary.json"):
@@ -126,11 +132,21 @@ def discover_trials() -> list[dict]:
             if summary.get("schema_version") != 4:
                 continue
             rel = summary_path.parent.relative_to(DATA_ROOT).as_posix()
+            if eligible is not None and rel not in eligible:
+                continue
             missing = [name for name in REQUIRED_FILES if not (summary_path.parent / name).exists()]
             trials.append({"rel": rel, "path": summary_path.parent, "summary": summary, "missing": missing})
     except OSError as exc:
         raise InputError(f"trial discovery failed while reading SSD: {exc}") from exc
-    return sorted(trials, key=lambda item: item["rel"])
+    trials = sorted(trials, key=lambda item: item["rel"])
+    if eligible is not None:
+        observed = {item["rel"] for item in trials}
+        missing_eligible = sorted(eligible - observed)
+        if missing_eligible:
+            raise InputError(f"eligible gray trials are missing summary.json: {missing_eligible}")
+        if len(trials) != EXPECTED_TRIAL_COUNT:
+            raise InputError(f"expected {EXPECTED_TRIAL_COUNT} eligible gray trials, found {len(trials)}")
+    return trials
 
 
 def config_paths(objects: dict | None = None) -> list[Path]:
@@ -211,6 +227,10 @@ def manifests_match_inputs(saved: dict, current: dict) -> bool:
         return False
     if saved.get("configuration_sha256") != current.get("configuration_sha256"):
         return False
+    if saved.get("eligibility_sha256") != current.get("eligibility_sha256"):
+        return False
+    if saved.get("excluded_trials", []) != current.get("excluded_trials", []):
+        return False
     saved_trials, current_trials = saved.get("trials", {}), current.get("trials", {})
     if set(saved_trials) != set(current_trials):
         return False
@@ -274,6 +294,7 @@ def current_manifest() -> dict:
         tag_sizes = {str(key): float(value["size_m"]) for key, value in apriltag["tags"].items()}
         expected_objects = {int(spec["tag_id"]): name for name, spec in objects["objects"].items()}
     else:
+        objects = None
         tag_sizes = {}
         expected_objects = {}
     trials = discover_trials()
@@ -316,7 +337,7 @@ def current_manifest() -> dict:
         config_digest.update(path.encode())
         config_digest.update(bytes.fromhex(digest))
     top_level = sorted(item.name for item in DATA_ROOT.iterdir())
-    return {
+    result = {
         "data_root": str(DATA_ROOT),
         "schema_version": 4,
         "expected_trial_count": EXPECTED_TRIAL_COUNT,
@@ -328,6 +349,13 @@ def current_manifest() -> dict:
         "configuration_files_sha256": cad_hashes,
         "configuration_sha256": config_digest.hexdigest(),
     }
+    if BOOST_DATASET == "gray":
+        if GRAY_ELIGIBILITY is None:
+            raise InputError(f"gray trial eligibility record is missing: {GRAY_ELIGIBILITY_PATH}")
+        result["eligibility_sha256"] = hash_file(GRAY_ELIGIBILITY_PATH)
+        result["excluded_trials"] = GRAY_ELIGIBILITY["excluded_trials"]
+        result["eligible_trial_count"] = EXPECTED_TRIAL_COUNT
+    return result
 
 
 def load_or_create_manifest() -> dict:

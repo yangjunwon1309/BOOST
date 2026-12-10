@@ -42,9 +42,12 @@ def _fmt(value, digits: int = 6) -> str:
 def _inputs() -> list[Path]:
     paths = [
         TRIAL_GRADES_PATH, V1_ROOT / "split.json", V1_ROOT / "inputs_manifest.json",
-        DERIVED_ROOT / "report/U0_preflight.json", DERIVED_ROOT / "report/U1_rotation.json",
-        DERIVED_ROOT / "report/U2_pose_transform.r1.json", GATE_IMAGE,
-        DERIVED_ROOT / "P2_summary.json",
+        DERIVED_ROOT / "report/U0_preflight.json", DERIVED_ROOT / "report/gray_trial_eligibility.json",
+        DERIVED_ROOT / "report/apriltag_failure_files.json",
+        DERIVED_ROOT / "report/gray_manifest_summary.json",
+        DERIVED_ROOT / "report/gray_grasp_segments_summary.json",
+        DERIVED_ROOT / "report/orange_grasp_segments_validation.json",
+        DERIVED_ROOT / "report/U1_rotation.json", GATE_IMAGE,
         DERIVED_ROOT / "img_graph_theia_t/I1.done.json",
         DERIVED_ROOT / "img_graph_theia_t/I2.done.json",
         DERIVED_ROOT / "img_graph_theia_t/I3.done.json",
@@ -167,16 +170,25 @@ def _resource_rows() -> list[list[object]]:
 def _build_report() -> str:
     grades_doc = read_json(TRIAL_GRADES_PATH)
     grades = grades_doc["grades"]
+    eligibility = read_json(DERIVED_ROOT / "report/gray_trial_eligibility.json")
+    manifest_summary = read_json(DERIVED_ROOT / "report/gray_manifest_summary.json")
+    grasp_summary = read_json(DERIVED_ROOT / "report/gray_grasp_segments_summary.json")
+    failed_apriltag = read_json(DERIVED_ROOT / "report/apriltag_failure_files.json")
     grade_order = ("Best", "Okay", "Worse")
-    grade_counts = {grade: sum(value == grade for value in grades.values()) for grade in grade_order}
     split = read_json(V1_ROOT / "split.json")
+    eligible_trials = set(split["trial_order"])
+    grade_counts = {
+        grade: sum(grades[trial] == grade for trial in eligible_trials) for grade in grade_order
+    }
+    eligible_frame_counts = eligibility["eligible_trial_frame_counts"]
+    excluded_details = [
+        f"{item['trial']} ({', '.join(item['reasons'])}; "
+        f"data.csv frames={item['data_frame_count']}; U0 head JPEGs={item['u0_head_jpeg_count']})"
+        for item in eligibility["excluded_trials"]
+    ]
     u0 = read_json(DERIVED_ROOT / "report/U0_preflight.json")
     u1 = read_json(DERIVED_ROOT / "report/U1_rotation.json")
-    u2 = read_json(DERIVED_ROOT / "report/U2_pose_transform.r1.json")
-    p2 = read_json(DERIVED_ROOT / "P2_summary.json").get("result", {})
     manifest = read_json(V1_ROOT / "inputs_manifest.json")
-    p1_count = sum((DERIVED_ROOT / trial / "P1.done.json").is_file() for trial in manifest["trials"])
-    p4_count = sum((DERIVED_ROOT / trial / "P4.done.json").is_file() for trial in manifest["trials"])
     i1 = read_json(DERIVED_ROOT / "img_graph_theia_t/I1.done.json")["result"]
     i2 = read_json(DERIVED_ROOT / "img_graph_theia_t/I2.done.json")["result"]
     i3 = read_json(DERIVED_ROOT / "img_graph_theia_t/I3.done.json")["result"]
@@ -210,11 +222,11 @@ def _build_report() -> str:
     asset_link = f"boost_gray_abs_v1_assets/{crop_image.name}"
     resource_rows = _resource_rows()
     orange_rows = [
-        ["101 trials", "EXPECTED_TRIAL_COUNT from dataset_config; orange remains 101; gray 110"],
+        ["101 trials", "EXPECTED_TRIAL_COUNT from dataset_config; orange remains 101; gray uses present trials with at least 120 data.csv frames"],
         ["91/10", "split.json train/held-out lengths; orange rule random10_seed0"],
         ["6402 nodes", "graph_train/nodes.npz length used in checks and reports"],
         ["90 pairs / 16 trajectories / phase counts", "orange keeps its configured baseline; gray reads pairs.json and sampling.json"],
-        ["parcel_orange", "orange objects.yaml remains the default; object pose code selects parcel_name from dataset_config"],
+        ["parcel_orange", "orange objects.yaml remains the default; gray uses it only as a config path and does not read parcel settings"],
     ]
     return "\n".join([
         "# BOOST gray absolute v1",
@@ -223,7 +235,8 @@ def _build_report() -> str:
         "",
         _table(["Grade", "Trials"], [[grade, grade_counts[grade]] for grade in grade_order]),
         "",
-        f"전체 {len(grades)}개 trial을 학습 데이터에 사용했습니다. Held-out 규칙은 `{split.get('held_out_rule', 'stratified10_seed0')}`입니다.",
+        f"U0 inventory {eligibility['base_trial_count']}개 중 현재 데이터 경로에 있는 {eligibility['eligible_trial_count']}개 trial을 사용했습니다. 현재 존재하는 trial의 data.csv frame 수는 최소 {min(eligible_frame_counts.values())}개이며, 기준 미달은 {len(eligibility['under_threshold_trials'])}개입니다. {eligibility['missing_trial_directories']}는 폴더가 없어 제외했습니다. 102는 {eligible_frame_counts['path_wrist_experiment_102']} frames라 포함했습니다. Held-out 규칙은 `{split.get('held_out_rule', 'stratified10_seed0')}`입니다.",
+        "제외 상세: " + "; ".join(excluded_details) + ".",
         "",
         _table(["Grade", "All", "Train", "Held-out"], [
             [grade, values["trial_count"], values["train_count"], values["held_out_count"]]
@@ -232,13 +245,16 @@ def _build_report() -> str:
         "",
         "## Head 전처리 게이트",
         "",
-        f"U0: {u0['trial_count']} trials, {u0['total_head_jpegs']} head JPEG, dimensions={u0['dimension_counts']}, mismatches={u0['dimension_mismatch_count']}, read errors={u0['read_error_count']}.",
-        f"U1: rotated={u1['rotated_count']}, pixel-check max difference={u1['pixel_check_max_abs_difference']} (limit 2).",
-        f"U2: pose equivalence passed={u2['pose_equivalence']['gate']['passed']}; image re-extract passed={u2['image_reextract']['gate']['passed']}; checked trials={u2['image_reextract']['trial_names']}.",
+        f"U0 (previously passed; not rerun): {u0['trial_count']} inventory trials, {u0['total_head_jpegs']} head JPEG, dimensions={u0['dimension_counts']}, mismatches={u0['dimension_mismatch_count']}, read errors={u0['read_error_count']}.",
+        f"Eligibility: include data.csv frame_count >= {eligibility['minimum_total_frame_count_inclusive']} ({eligibility['minimum_duration_seconds']} s at {eligibility['frame_rate_hz']} Hz); under threshold={len(eligibility['under_threshold_trials'])}, missing folders={len(eligibility['missing_trial_directories'])}.",
+        f"U1: {u1['trial_count']} eligible trials; rotated={u1['rotated_count']}; already rotated before resume={u1['skipped_after_count']}; pixel-check max difference={u1['pixel_check_max_abs_difference']} (limit 2).",
+        f"Tag-free inputs manifest: {manifest_summary['trial_count']} trials, required={manifest_summary['required_files']}; P0 tag processing and P1/P2/P4 object association were not run.",
+        f"Grasp segments: {grasp_summary['trial_count']} trials and {grasp_summary['segment_count']} segments from gripper command only; orange comparison {grasp_summary['orange_validation_summary_sha256']}.",
+        f"The failed AprilTag re-extraction created {failed_apriltag['trial_apriltag_head_offline_csv_count']} trial CSV files; none were deleted.",
         "",
         f"![Gray head orientation and left-eye crop gate]({asset_link})",
         "",
-        "The full 1280×480 head stereo frame was rotated 180°; the left-eye image is the rear 640 px crop after rotation. The three first head frames use the same trial order as the preflight gate.",
+        "The full 1280×480 head stereo frame was rotated 180°; the left-eye image is the rear 640 px crop after rotation. Three eligible trial first-frame crops were checked against same-trial real-head references in matched_views.jpg.",
         "",
         "## Orange 상수 전환",
         "",
@@ -249,12 +265,11 @@ def _build_report() -> str:
         "## P/I 단계",
         "",
         _table(["Stage", "Result"], [
-            ["P0", f"{len(manifest['trials'])} manifest trials; all {len(manifest['trials'])} P0 records are supplied to P1"],
-            ["P1", f"{p1_count}/{len(manifest['trials'])} per-trial records"],
-            ["P2", f"{p2.get('trial_count', len(manifest['trials']))} trials; stop_required={p2.get('stop_required', False)}"],
-            ["P4", f"{p4_count}/{len(manifest['trials'])} per-trial records"],
+            ["Manifest", f"{manifest_summary['trial_count']} eligible trials; no P0.done markers or tag outputs"],
+            ["Grasp segments", f"{grasp_summary['trial_count']} eligible trials; orange triplet check passed={read_json(DERIVED_ROOT / 'report/orange_grasp_segments_validation.json')['all_triplets_match']}"],
+            ["P0/P1/P2/P4", "Not run by the tag-free spec; P2_summary.json intentionally absent"],
             ["I1", f"{i1['trial_count']} trials; {i1['frame_count']} frames; model revision {i1['model_revision']}"],
-            ["I2", f"{i2['trial_count']} trials; {i2['all_camera_valid_count']} rows linked to all cameras"],
+            ["I2", f"{i2['trial_count']} trials; {i2['all_camera_valid_count']} rows linked to all cameras; P2 first-row checks report expected missing P2_summary.json"],
             ["I3", f"{i3.get('node_count', image_nodes)} nodes; {i3.get('row_count', '—')} linked rows"],
             ["GSR-common", f"{len(gsr_features)} nodes; feature shape {list(gsr_features.shape)}"],
         ]),

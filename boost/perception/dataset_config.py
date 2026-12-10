@@ -7,6 +7,7 @@ is the original orange dataset so existing commands keep their prior inputs.
 from __future__ import annotations
 
 import os
+import json
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,10 +75,41 @@ DERIVED_ROOT = SETTINGS.derived_root
 SIM_ROOT = SETTINGS.sim_root
 OBJECTS_CONFIG = SETTINGS.objects_config
 PARCEL_NAME = SETTINGS.parcel_name
-EXPECTED_TRIAL_COUNT = SETTINGS.expected_trial_count
+BASE_EXPECTED_TRIAL_COUNT = SETTINGS.expected_trial_count
 HELD_OUT_RULE = SETTINGS.held_out_rule
 REQUIRED_FILES = SETTINGS.required_files
 TRIAL_GRADES_PATH = DERIVED_ROOT / "trial_grades.json"
+GRAY_ELIGIBILITY_PATH = DERIVED_ROOT / "report/gray_trial_eligibility.json"
+
+
+def _load_gray_eligibility() -> dict | None:
+    if BOOST_DATASET != "gray" or not GRAY_ELIGIBILITY_PATH.is_file():
+        return None
+    with GRAY_ELIGIBILITY_PATH.open(encoding="utf-8") as stream:
+        value = json.load(stream)
+    eligible = value.get("eligible_trials")
+    excluded = value.get("excluded_trials")
+    if (not isinstance(eligible, list) or not isinstance(excluded, list)
+            or len(eligible) != len(set(eligible)) or eligible != sorted(eligible)):
+        raise ValueError(f"invalid gray trial eligibility manifest: {GRAY_ELIGIBILITY_PATH}")
+    if int(value.get("base_trial_count", -1)) != BASE_EXPECTED_TRIAL_COUNT:
+        raise ValueError("gray eligibility base_trial_count differs from dataset configuration")
+    if int(value.get("eligible_trial_count", -1)) != len(eligible):
+        raise ValueError("gray eligibility count differs from its eligible_trials list")
+    return value
+
+
+GRAY_ELIGIBILITY = _load_gray_eligibility()
+GRAY_ELIGIBLE_TRIALS = (
+    tuple(GRAY_ELIGIBILITY["eligible_trials"]) if GRAY_ELIGIBILITY is not None else None
+)
+GRAY_EXCLUDED_TRIALS = (
+    tuple(sorted(str(item["trial"]) for item in GRAY_ELIGIBILITY["excluded_trials"]))
+    if GRAY_ELIGIBILITY is not None else ()
+)
+EXPECTED_TRIAL_COUNT = (
+    len(GRAY_ELIGIBLE_TRIALS) if GRAY_ELIGIBLE_TRIALS is not None else BASE_EXPECTED_TRIAL_COUNT
+)
 
 
 def shell_exports() -> str:
@@ -89,8 +121,10 @@ def shell_exports() -> str:
         "OBJECTS_CONFIG": str(OBJECTS_CONFIG),
         "PARCEL_NAME": PARCEL_NAME,
         "EXPECTED_TRIAL_COUNT": str(EXPECTED_TRIAL_COUNT),
+        "BASE_EXPECTED_TRIAL_COUNT": str(BASE_EXPECTED_TRIAL_COUNT),
         "HELD_OUT_RULE": HELD_OUT_RULE,
         "REQUIRED_FILES": ",".join(REQUIRED_FILES),
+        "GRAY_ELIGIBILITY_PATH": str(GRAY_ELIGIBILITY_PATH),
     }
     return "\n".join(f"export {key}={shlex.quote(value)}" for key, value in values.items())
 
@@ -112,8 +146,10 @@ if __name__ == "__main__":
                     ("OBJECTS_CONFIG", OBJECTS_CONFIG),
                     ("PARCEL_NAME", PARCEL_NAME),
                     ("EXPECTED_TRIAL_COUNT", EXPECTED_TRIAL_COUNT),
+                    ("BASE_EXPECTED_TRIAL_COUNT", BASE_EXPECTED_TRIAL_COUNT),
                     ("HELD_OUT_RULE", HELD_OUT_RULE),
-        ("REQUIRED_FILES", ",".join(REQUIRED_FILES)),
+                    ("REQUIRED_FILES", ",".join(REQUIRED_FILES)),
+                    ("GRAY_ELIGIBILITY_PATH", GRAY_ELIGIBILITY_PATH),
                 )
             )
         )

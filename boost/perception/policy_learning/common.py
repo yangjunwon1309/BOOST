@@ -6,7 +6,8 @@ import os
 from pathlib import Path
 
 from boost.perception.dataset_config import (
-    DATA_ROOT, DERIVED_ROOT, EXPECTED_TRIAL_COUNT, HELD_OUT_RULE, PARCEL_NAME,
+    BOOST_DATASET, DATA_ROOT, DERIVED_ROOT, EXPECTED_TRIAL_COUNT,
+    GRAY_EXCLUDED_TRIALS, HELD_OUT_RULE, PARCEL_NAME,
     TRIAL_GRADES_PATH,
 )
 

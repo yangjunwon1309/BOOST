@@ -5,7 +5,8 @@ import time
 import numpy as np
 
 from .common import (
-    EXPECTED_TRIAL_COUNT, HELD_OUT_COUNT, HELD_OUT_RULE, OUTPUT_ROOT, SPLIT_SEED,
+    BOOST_DATASET, EXPECTED_TRIAL_COUNT, GRAY_EXCLUDED_TRIALS, HELD_OUT_COUNT,
+    HELD_OUT_RULE, OUTPUT_ROOT, SPLIT_SEED,
     TRIAL_GRADES_PATH, DATA_ROOT,
     PolicyLearningError, finish_stage, load_manifest, read_json, sha256_file, sha256_json, validate_done,
     write_json_once,
@@ -115,17 +116,33 @@ def run_split() -> dict:
         if not TRIAL_GRADES_PATH.is_file():
             raise PolicyLearningError(f"trial grade manifest is missing: {TRIAL_GRADES_PATH}")
         grades_doc = read_json(TRIAL_GRADES_PATH)
-        grades = grades_doc.get("grades")
+        all_grades = grades_doc.get("grades")
+        if not isinstance(all_grades, dict):
+            raise PolicyLearningError("trial grade manifest has no grades mapping")
+        missing_grades = sorted(set(trial_names) - set(all_grades))
+        if missing_grades:
+            raise PolicyLearningError(f"eligible trials are missing grades: {missing_grades}")
+        grades = {trial: all_grades[trial] for trial in trial_names}
+        excluded_grade_trials = sorted(set(all_grades) - set(trial_names))
+        if BOOST_DATASET == "gray" and excluded_grade_trials != sorted(GRAY_EXCLUDED_TRIALS):
+            raise PolicyLearningError(
+                "gray grade exclusions differ from the saved eligibility record: "
+                f"grades={excluded_grade_trials}, eligibility={sorted(GRAY_EXCLUDED_TRIALS)}"
+            )
         if grades_doc.get("csv_sha256") != sha256_file(DATA_ROOT / "trial_quality_metadata.csv"):
             raise PolicyLearningError("trial grade CSV hash differs from trial_grades.json")
         grades_sha256 = sha256_file(TRIAL_GRADES_PATH)
         config.update({"held_out_rule": HELD_OUT_RULE, "trial_grades_sha256": grades_sha256})
+        if BOOST_DATASET == "gray":
+            config["excluded_gray_trials"] = excluded_grade_trials
     config_sha256 = sha256_json(config)
     output = OUTPUT_ROOT / "split.json"
     outputs = [output]
     if validate_done("split", manifest_sha256, config_sha256, outputs):
         return {"stage": "split", "skipped": True, "split_sha256": sha256_file(output)}
     value = make_split(trial_names, trial_grades=grades)
+    if BOOST_DATASET == "gray":
+        value["excluded_gray_trials"] = excluded_grade_trials
     value.update({"inputs_manifest_sha256": manifest_sha256,
                   "configuration_sha256": config_sha256})
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)

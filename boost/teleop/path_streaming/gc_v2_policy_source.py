@@ -283,6 +283,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         inference.encode([np.zeros((224, 224, 3), np.uint8)] * 2)
         inference.predict(np.zeros(156, np.float32), np.zeros(7, np.float32), False)
         latest_feedback = None
+        last_path_status = None
         last_session = None
         session_began_ns = 0
         seq = attempts = 0
@@ -304,6 +305,16 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
             now = time.monotonic_ns()
             feedback = latest_feedback if latest_feedback and 0 <= now - latest_feedback["time_ns"] <= 90_000_000 else None
             session = feedback["session"] if feedback is not None and feedback["mode"] == "policy" else None
+            if args.publish:
+                path_status = (feedback["mode"], feedback["fault"]) if feedback else ("offline", None)
+                if path_status != last_path_status:
+                    log({"type": "path_status", "time_ns": now, "mode": path_status[0],
+                         "fault": path_status[1], "session": session})
+                    description = f"[GC] PATH {path_status[0]}"
+                    if path_status[1]:
+                        description += f": {path_status[1]}"
+                    print(description, flush=True)
+                    last_path_status = path_status
             if session != last_session:
                 last_session = session
                 session_began_ns = now

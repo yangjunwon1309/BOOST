@@ -183,7 +183,7 @@ class PolicyGate:
         if not np.allclose(reference, start, atol=1e-5, rtol=0):
             raise ValueError("plan does not match the PATH reference")
         self.sequence = seq
-        return {"start": start, "end": end, "expires": expires, "grip": grip}
+        return {"start": start, "end": end, "expires": expires, "grip": grip, "accepted_ns": now_ns}
 
     def _update_grip(self, grip):
         proposed = self.right_grip
@@ -232,7 +232,15 @@ class PolicyGate:
                         raise ValueError("queued plan expired before first use")
                     self.plan = self.queued
                     self.queued = None
-                    self.plan["start_ns"] = now_ns
+                    # Preserve the preceding segment's deadline when the next
+                    # plan was waiting at that boundary. Starting every segment
+                    # on the next 50 Hz tick accumulates scheduling jitter.
+                    boundary = self.last_publish_ns
+                    accepted = self.plan["accepted_ns"]
+                    if accepted <= boundary and now_ns - boundary <= 40_000_000:
+                        self.plan["start_ns"] = boundary
+                    else:
+                        self.plan["start_ns"] = now_ns
                     self._update_grip(self.plan["grip"])
                 if self.plan is not None:
                     u = np.clip((now_ns - self.plan["start_ns"]) / PERIOD_NS, 0, 1)

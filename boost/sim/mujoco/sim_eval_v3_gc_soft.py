@@ -668,11 +668,11 @@ def _run_episode(index: int, state, *, model: mj.MjModel, locked_joints: list[st
     parcel_initial = data.xpos[parcel_body_id].copy()
     initial_grip_command = float(state.row["dex1_right_cmd_q"])
     last_grip_endpoint = _command_endpoint(initial_grip_command, control["hand_config"])
+    trial_names = policy_rows["trial_names"].astype(str)
+    row_trial = np.asarray(policy_rows["row_trial"], dtype=np.int32)
     row_lookup = {
-        (str(trial), int(row)): index
-        for index, (trial, row) in enumerate(zip(
-            policy_rows["trial_names"].astype(str), policy_rows["row_ids"],
-        ))
+        (str(trial_names[int(tid)]), int(row)): index
+        for index, (tid, row) in enumerate(zip(row_trial, policy_rows["row_ids"]))
     }
     if (state.trial, state.start_row_index) not in row_lookup:
         raise RuntimeError(f"initial row is absent from v2 policy state rows: {state.trial}/{state.start_row_index}")

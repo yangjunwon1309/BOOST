@@ -497,7 +497,11 @@ def main() -> int:
     spawn = sim_config.get("parcel_spawn")
     if scene_override and mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "parcel_orange_free") < 0:
         spawn = None
-    scene_objects = EpisodeObjects(model, data, spawn) if spawn else None
+    gray_flex_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_FLEX, "parcel_gray")
+    scene_objects = (
+        EpisodeObjects(model, data, spawn, gray_flex_id=gray_flex_id)
+        if spawn or gray_flex_id >= 0 else None
+    )
     mujoco.mj_forward(model, data)
     actuator_map = _actuator_by_joint(model)
     try:

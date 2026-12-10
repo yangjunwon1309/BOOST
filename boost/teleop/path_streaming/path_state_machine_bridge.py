@@ -64,6 +64,8 @@ from boost.io.path_transport.path_schema import (
     qp_none_reference,
     qp_sample_reference,
 )
+from boost.teleop.path_streaming.gc_v2_control import CONFIG as GC_CONFIG
+from boost.teleop.path_streaming.gc_v2_control import MOTION_PROFILES, PolicyGate, load_config as load_gc_config
 from boost.io.path_transport.zmq_bus import pack_topic, unpack_topic
 from boost.control.arm.path_planning.unitree_arm_nonlinear_ik import UnitreeG1ArmNonlinearIK
 from boost.teleop.path_core.references.damped_se3 import DampedSE3Reference, so3_log
@@ -100,6 +102,8 @@ STATIC_TARGET_FRAME_ALIASES = {
 # G1 URDF zero pose: upper arms hang vertically from the shoulders while the
 # forearms point forward (+X), giving the requested geometric 90-degree elbow.
 Q_READY = np.zeros(29, dtype=np.float64)
+# Allow a small loaded-joint tracking error at the parked pose.
+XR_READY_ARM_TOLERANCE_RAD = 0.15
 
 
 def rotation_matrix_to_quaternion_wxyz(rotation: np.ndarray) -> np.ndarray:
@@ -132,6 +136,13 @@ def rotation_matrix_to_quaternion_wxyz(rotation: np.ndarray) -> np.ndarray:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", choices=sorted(VALID_STATES), default="teleop")
+    gc_options = parser.add_mutually_exclusive_group()
+    gc_options.add_argument("--gc-v2", action="store_const", const=GC_CONFIG, dest="gc_v2_config",
+                            help="Enable GC mode with defaults and explicit terminal arming.")
+    gc_options.add_argument("--gc-v2-config", type=Path,
+                            help="Enable GC mode with a custom configuration.")
+    parser.add_argument("--motion-profile", choices=MOTION_PROFILES, default="conservative",
+                        help="Real policy motion limits. Must match the policy source.")
     parser.add_argument("--fps", type=float, default=50.0)
     parser.add_argument(
         "--reference-config",
@@ -491,7 +502,7 @@ class TerminalKeyInput:
         key = sys.stdin.read(1)
         if key == "\x03":
             raise KeyboardInterrupt
-        return self.KEY_TO_COMMAND.get(key.lower())
+        return self.KEY_TO_COMMAND.get(key.lower(), key.lower() if key.lower() in {"g", "x", "c", "o", "p"} else None)
 
 
 class DirectLcmRobotStateSubscriber:
@@ -1023,6 +1034,13 @@ def target_arm_prior_from_ik(
 
 def main() -> int:
     args = parse_args()
+    gc_config = None
+    if args.gc_v2_config:
+        if os.environ.get("BOOST_ALLOW_HARDWARE_CONTROL") != "1" or not sys.stdin.isatty() or args.no_keyboard:
+            raise ValueError("GC PATH requires an interactive terminal and BOOST_ALLOW_HARDWARE_CONTROL=1")
+        if not args.direct_lcm_state or args.auto_arm_xr_tracking or args.end_effector_model != "dex1":
+            raise ValueError("GC PATH requires direct G1 telemetry, manual enable and the Dex1 model")
+        gc_config = load_gc_config(args.gc_v2_config, args.motion_profile)
     if not 0.0 <= float(args.shared_position_alpha) <= 1.0:
         raise ValueError("--shared-position-alpha must be within [0, 1]")
     hand_axis_local_override = args.hand_axis_local is not None
@@ -1090,6 +1108,10 @@ def main() -> int:
         if args.direct_lcm_state
         else None
     )
+    gc_gate = PolicyGate(ctx, gc_config) if gc_config else None
+    last_sent_grips = None
+    gc_state_counter = None
+    gc_state_rx_us = 0
 
     qp = ctx.socket(zmq.PUB)
     qp.setsockopt(zmq.SNDHWM, 2)
@@ -1347,7 +1369,10 @@ def main() -> int:
         + (
             "; MuJoCo auto-arms on first fresh wrist frame"
             if args.auto_arm_xr_tracking
-            else "; waiting for terminal r and Q_READY"
+            else (
+                "; waiting for terminal r and Q_READY "
+                f"(max arm error < {XR_READY_ARM_TOLERANCE_RAD:.3f} rad)"
+            )
         )
     )
     if args.auto_arm_xr_tracking:
@@ -1619,8 +1644,8 @@ def main() -> int:
             and -future_tolerance_us <= source_age_us <= max_age_us
         )
 
-    def set_pico_tracking_armed(enabled: bool, source: str) -> None:
-        """Switch between live Galaxy XR hand tracking and fixed-FK(Q_READY) IPOPT."""
+    def set_pico_tracking_armed(enabled: bool, source: str, *, log_pending: bool = True) -> None:
+        """Switch between live XR tracking and fixed-FK(Q_READY) IPOPT."""
 
         nonlocal pico_tracking_armed
         nonlocal pico_arm_pending
@@ -1633,42 +1658,30 @@ def main() -> int:
                 and latest_robot_state_us > 0
                 and tick_us - latest_robot_state_us <= 200_000
             )
+            pending_reason = None
             if not robot_state_fresh:
-                pico_arm_pending = True
-                log(f"{source}: arm pending until a fresh G1 robot state arrives")
-                return
-            if not args.auto_arm_xr_tracking:
-                ready_error_rad = (
-                    float(
-                        np.max(
-                            np.abs(
-                                np.asarray(latest_robot_q, dtype=np.float64)[15:29]
-                                - Q_READY[15:29]
-                            )
-                        )
-                    )
-                    if latest_robot_q is not None
-                    else float("inf")
+                pending_reason = "waiting for a fresh G1 robot state"
+            elif not args.auto_arm_xr_tracking:
+                ready_error_rad = float(
+                    np.max(np.abs(latest_robot_q[ARM_START:] - Q_READY[ARM_START:]))
                 )
-                robot_ready = (
-                    latest_robot_q is not None
-                    and ready_error_rad < 0.10
-                )
-                if not robot_ready:
-                    pico_arm_pending = True
-                    log(
-                        f"{source}: arm pending until G1 reports Q_READY "
-                        f"(max_arm_error={ready_error_rad:.3f}rad, threshold=0.100rad)"
+                if not 0.0 <= ready_error_rad < XR_READY_ARM_TOLERANCE_RAD:
+                    pending_reason = (
+                        "waiting for G1 to reach Q_READY "
+                        f"(max_arm_error={ready_error_rad:.3f}rad, "
+                        f"threshold={XR_READY_ARM_TOLERANCE_RAD:.3f}rad)"
                     )
-                    return
-            if not xr_targets_are_fresh(tick_us):
+            if pending_reason is None and not xr_targets_are_fresh(tick_us):
+                pending_reason = "waiting for fresh valid XR wrist poses"
+            if pending_reason is not None:
                 pico_arm_pending = True
-                log(f"{source}: arm tracking pending until a fresh valid XR wrist frame arrives")
+                if log_pending:
+                    log(f"{source}: arm tracking pending, {pending_reason}")
                 return
             pico_arm_pending = False
         if enabled == pico_tracking_armed:
             log(
-                f"{source}: XR hand tracking already "
+                f"{source}: XR arm tracking already "
                 f"{'armed' if enabled else 'disarmed'}"
             )
             return
@@ -1718,25 +1731,6 @@ def main() -> int:
                 "wrist SE(3), XR arm targets ignored"
             )
 
-    def try_complete_pico_arm_request(tick_us: int) -> None:
-        if not pico_arm_pending or pico_tracking_armed:
-            return
-        if (
-            latest_robot_q is None
-            or latest_robot_state_us <= 0
-            or tick_us - latest_robot_state_us > 200_000
-            or not xr_targets_are_fresh(tick_us)
-        ):
-            return
-        if args.auto_arm_xr_tracking:
-            set_pico_tracking_armed(True, "MuJoCo XR auto-arm")
-            return
-        ready_error_rad = float(
-            np.max(np.abs(np.asarray(latest_robot_q, dtype=np.float64)[15:29] - Q_READY[15:29]))
-        )
-        if ready_error_rad < 0.10:
-            set_pico_tracking_armed(True, "terminal r pending")
-
     def set_qp_reference_enabled(enabled: bool, source: str) -> None:
         nonlocal qp_reference_enabled
         qp_reference_enabled = True
@@ -1770,6 +1764,8 @@ def main() -> int:
     log(f"QP reference gate initial state: {'ON' if qp_reference_enabled else 'OFF'}")
     log("PATH publishes arm joints only; DreamWaQ owns base, legs, and waist")
 
+    if gc_gate is not None:
+        log("Policy controls: g=enable, x=release arms, r=manual XR, q=quit; c=right close, o=open, p=policy grip")
     next_deadline = time.monotonic()
     try:
         while True:
@@ -1964,6 +1960,9 @@ def main() -> int:
                     latest_robot_base_accel = lcm_state.base_accel.copy()
                     latest_robot_base_gyro = lcm_state.base_gyro.copy()
                     latest_robot_state_us = int(lcm_state_received_us)
+                    if lcm_state.lowstate_sequence != gc_state_counter:
+                        gc_state_counter = lcm_state.lowstate_sequence
+                        gc_state_rx_us = int(lcm_state_received_us)
 
             if latest_robot_q is not None and not xr_reference_initialized:
                 initial_left_tf, initial_right_tf = (
@@ -2011,13 +2010,41 @@ def main() -> int:
                 pass
 
             keyboard_command = keyboard.poll_command()
-            if keyboard_command == TerminalKeyInput.START:
+            if gc_gate is not None and keyboard_command == "g":
+                if gc_gate.mode != "policy":
+                    try:
+                        age = now_us() - gc_state_rx_us
+                        if (latest_robot_q is None or not np.isfinite(latest_robot_q).all()
+                                or not 0 <= age <= gc_config["state_max_age_ms"] * 1000):
+                            raise ValueError("G1 joint state stale")
+                        gc_gate.arm(latest_robot_q, latest_robot_base_quat, time.monotonic_ns(), last_sent_grips)
+                        set_pico_tracking_armed(False, "terminal g")
+                        log(f"{gc_gate.policy.upper()} v2 policy enabled")
+                    except ValueError as exc:
+                        log(f"GC enable rejected: {exc}")
+            elif gc_gate is not None and keyboard_command in {"c", "o", "p"}:
+                if gc_gate.mode == "policy":
+                    selection = {"c": True, "o": False, "p": None}[keyboard_command]
+                    gc_gate.set_grip_override(selection)
+                    label = "policy" if selection is None else "close" if selection else "open"
+                    log(f"Right Dex1 target: {label}")
+            elif gc_gate is not None and keyboard_command in {"x", TerminalKeyInput.QUIT}:
+                gc_gate.stop("operator stop")
+                log("GC arm ownership released")
+                if keyboard_command == TerminalKeyInput.QUIT:
+                    if recording_active:
+                        publish_record_toggle()
+                    break
+                set_pico_tracking_armed(False, "terminal x")
+            elif gc_gate is not None and keyboard_command == TerminalKeyInput.START and gc_gate.mode == "policy":
+                log("Press x to release GC, then r to start manual XR")
+            elif keyboard_command == TerminalKeyInput.START:
+                if gc_gate is not None:
+                    gc_gate.mode = "manual"
                 if current_state != "teleop":
                     apply_state_request("teleop", "terminal r", tick_us)
                 if pico_tracking_armed:
                     log("terminal r: XR arm tracking is already active")
-                elif pico_arm_pending:
-                    log("terminal r: waiting for fresh hands and G1 Q_READY state")
                 else:
                     set_pico_tracking_armed(True, "terminal r")
             elif keyboard_command == TerminalKeyInput.RECORD:
@@ -2043,6 +2070,13 @@ def main() -> int:
                 quit_deadline = now + 1.5
                 log("terminal q: holding Q_READY briefly, then stopping PATH")
 
+            if pico_arm_pending and not pico_tracking_armed:
+                set_pico_tracking_armed(
+                    True,
+                    "MuJoCo XR auto-arm" if args.auto_arm_xr_tracking else "terminal r pending",
+                    log_pending=False,
+                )
+
             pico_body_age_sec = (
                 (tick_us - latest_pico_body_receive_us) / 1.0e6
                 if latest_pico_body_receive_us > 0
@@ -2063,8 +2097,6 @@ def main() -> int:
                 <= pico_source_age_sec
                 <= max(0.001, float(args.pico_body_gap_hold_ms) / 1000.0)
             )
-            try_complete_pico_arm_request(tick_us)
-
             hand_fresh = (
                 latest_hand_us > 0
                 and tick_us - latest_hand_us
@@ -2129,7 +2161,23 @@ def main() -> int:
             # not retain an old command: a stale visual marker looks like a
             # tracking error to the operator.
             control_visual_hands: dict[str, dict] = {}
-            if latest_robot_q is not None and current_state in {"teleop", "intention"}:
+            gc_q = None
+            if gc_gate is not None:
+                before_fault = gc_gate.fault
+                gc_q = gc_gate.tick(latest_robot_q, latest_robot_base_quat, latest_robot_base_gyro,
+                                    now_us() - gc_state_rx_us, time.monotonic_ns())
+                if gc_gate.mode == "policy" and gc_gate.fault != before_fault:
+                    if gc_gate.fault:
+                        log(f"Policy target held: {gc_gate.fault}")
+                    else:
+                        log("Policy targets resumed")
+            if gc_q is not None:
+                policy_mode = f"{gc_gate.policy}_v2"
+                qp_payload = qp_sample_reference(
+                    gc_q, state=current_state, source=policy_mode, control_mode=policy_mode,
+                    feasible=True, timestamp_us=tick_us,
+                )
+            elif (gc_gate is None or gc_gate.mode == "manual") and latest_robot_q is not None and current_state in {"teleop", "intention"}:
                 if current_state == "teleop" and not pico_tracking_armed:
                     # Ease to FK(Q_READY); never send an arm command before the
                     # first fresh G1 state has initialized the SE(3) references.
@@ -2827,11 +2875,11 @@ def main() -> int:
             # Direct path: Thor owns *only* IPOPT arm q/dq/tau. DreamWaQ owns
             # the waist and legs; PATH sends no command for those joints.
             direct_command_sent = False
-            direct_left_grip = grasp_commanded["left"]
-            direct_right_grip = grasp_commanded["right"]
+            direct_left_grip = gc_gate.left_grip if gc_q is not None else grasp_commanded["left"]
+            direct_right_grip = gc_gate.right_grip if gc_q is not None else grasp_commanded["right"]
             if (
                 qp_payload is not None
-                and qp_payload.get("schema") == "path.ipopt_arm_reference.v1"
+                and (gc_q is not None or qp_payload.get("schema") == "path.ipopt_arm_reference.v1")
                 and bool(qp_payload.get("feasible", False))
                 and qp_payload.get("q_ref") is not None
             ):
@@ -2857,6 +2905,7 @@ def main() -> int:
                         ),
                     )
                     direct_command_sent = True
+                    last_sent_grips = (direct_left_grip, direct_right_grip)
                 except Exception as exc:
                     log(f"direct upper command publish failed: {exc}")
             if qp_payload is not None:
@@ -3062,6 +3111,7 @@ def main() -> int:
                     f"state={current_state} xr_wrist_fresh={pico_body_fresh} "
                     f"xr_session={latest_pico_session_id}/"
                     f"{'teleop_tracking' if pico_tracking_armed else 'teleop_wait_ready'} "
+                    f"xr_arm_pending={pico_arm_pending} "
                     f"static_target={'fresh' if static_target_fresh else 'held' if static_target_usable else 'missing'} "
                     f"static_age={static_target_age_sec if np.isfinite(static_target_age_sec) else float('nan'):.2f}s "
                     f"static_rev={static_target_revision} "
@@ -3118,6 +3168,8 @@ def main() -> int:
         shared_hand_pub.close()
         if direct_state is not None:
             direct_state.close()
+        if gc_gate is not None:
+            gc_gate.close()
         keyboard.close()
 
 

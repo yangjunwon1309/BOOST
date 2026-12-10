@@ -206,7 +206,7 @@ tracker는 `tcp://*:5568`에서 multipart topic `apriltag_poses`를 발행한다
 검출이 없는 프레임도 빈 `detections` 메시지로 발행한다. tracker는
 `path-teleop`과 별개로 실행되며 자동으로 시작되지 않는다.
 
-## 6. Pico control과 PATH recording
+## 6. XR 기기 선택과 PATH 기록
 
 ### T-C — Pico manager 단독 확인
 
@@ -235,12 +235,27 @@ PIXI_FROZEN=true pixi run -e thor-teleop inspect-xr-stream
 
 ```bash
 cd ~/BOOST
-BOOST_XR_DEVICE=pico PIXI_FROZEN=true pixi run -e thor-teleop path-teleop
+PIXI_FROZEN=true pixi run -e thor-teleop path-teleop --xr-device pico
 ```
 
 Pico의 XRoboToolkit 앱으로 Thor의 XRoboToolkit PC service에 연결한다.
-`path-teleop`은 기본으로 Pico manager를 선택한다. Galaxy XR을 쓸 때는
-`BOOST_XR_DEVICE=galaxy`를 설정한다.
+`path-teleop`은 기본으로 Pico manager를 선택한다. Galaxy XR은 이렇게 시작한다.
+
+```bash
+cd ~/BOOST
+PIXI_FROZEN=true pixi run -e thor-teleop path-teleop --xr-device galaxy --xr-input controller
+```
+
+Galaxy XR 브라우저에서 Thor의 `https://<Thor Wi-Fi IP>:8012/`를 열고 XR 세션에
+들어간다. 양쪽 컨트롤러를 활성화한다. 컨트롤러 위치·자세가 팔 목표가 되고 왼쪽/오른쪽
+트리거를 0.5 이상 누르면 해당 Dex1이 닫힌다. 트리거를 놓으면 열린다.
+컨트롤러 모드는 별도 손목 roll 보정 없이 시작한다.
+
+Galaxy XR 손 추적을 선택하려면 `--xr-input hand`를 지정한다. 손 추적 모드에서는
+엄지와 검지를 맞대면 Dex1이 닫히고 떼면 열린다. 이미 같은 기기와 입력 방식의 XR manager를
+따로 실행했다면 명령에 `--reuse-xr`를 붙인다. 입력 방식을 바꿀 때는 실행 중인 trial을 저장하고
+PATH와 기존 XR manager를 종료한 뒤 새 모드로 시작한다. 저장된 trial의 `summary.json`에는
+`xr_device`와 `xr_input`이 남는다.
 
 Pico controller trigger 또는 grip을 누르는 동안 해당 Dex1 gripper가 닫히고,
 놓으면 열린다. grip bit는 PATH PDU1 packet을 거쳐 G1 C++ bridge에서 Dex1 DDS
@@ -249,12 +264,14 @@ command가 된다. 이 실행 중에는 같은 command topic을 쓰는 `dex1-pub
 읽기 전용으로 기록한다. recorder CSV schema는 바뀌지 않는다.
 
 PATH terminal에서 manager의 `targets_valid`, trigger/grip 상태와 최신 XR
-frame을 확인한다. Galaxy XR manager를 선택했다면 headset에서 Thor의 secure
-Televuer URL을 열고 유효한 좌우 wrist frame을 확인한다.
+frame을 확인한다. Galaxy XR 컨트롤러 모드에서는 `input=controller`와 양쪽
+`wrist_valid=1`을 확인한 뒤 각 트리거를 누를 때 그쪽 값이 바뀌는지 확인한다.
 
 **T-C의 PATH 터미널에서** 아래 순서로 한 trial을 기록한다.
 
-1. `r` — 팔 tracking 시작 또는 재개. `r`은 recorder를 시작하지 않는다.
+1. `r` — 팔 tracking 시작 또는 재개. G1 팔 관절의 최대 준비 자세 오차가
+   0.150 rad 미만이고 양쪽 XR pose가 최신이면 `xr_session=…/teleop_tracking`으로 바뀐다.
+   `xr_arm_pending=True`이면 `r`을 다시 눌러 대기 원인을 확인할 수 있다.
 2. `s` — 새 trial 기록 시작.
 3. 약 30초 동안 원하는 동작을 수행한다. `30 sec`는 대기 시간이지 키 입력이 아니다.
 4. `s` — 현재 trial 기록을 닫고 파일을 저장한다.

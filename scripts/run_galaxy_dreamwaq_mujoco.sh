@@ -12,9 +12,10 @@ usage() {
 Run the captured box/table scene with G1 + Dex1, DreamWaQ, and PATH.
 Use --hand-mppi-xr for the archived G1 + Revo2 teleoperation profile.
 
-Usage: pixi run -e sim mujoco [--no-xr] [--headless] [--viewer-keyboard] [--hand-mppi-xr]
+Usage: pixi run -e sim mujoco [--parcel-gray] [--no-xr] [--headless] [--viewer-keyboard] [--hand-mppi-xr]
 
 Options:
+  --parcel-gray  Load the textured, deformable gray parcel in the Dex1 scene.
   --no-xr     Start MuJoCo DreamWaQ and PATH/G1 bridges without a headset.
   --headless  Run the physics loop without opening the MuJoCo viewer.
   --viewer-keyboard Enable the full MuJoCo UI and visual shortcuts.
@@ -27,11 +28,13 @@ start_xr=1
 headless=0
 hand_mppi=0
 viewer_keyboard=0
+parcel_gray=0
 while (($#)); do
   case "$1" in
     --no-xr) start_xr=0 ;;
     --headless) headless=1 ;;
     --viewer-keyboard) viewer_keyboard=1 ;;
+    --parcel-gray) parcel_gray=1 ;;
     --hand-mppi-xr) hand_mppi=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -67,6 +70,10 @@ PY
 mapfile -t sim_profile <<< "$profile"
 sim_hand_backend="${sim_profile[0]}"
 dreamwaq_export="${MUJOCO_DREAMWAQ_EXPORT:-${sim_profile[3]:-}}"
+if ((parcel_gray)) && [[ "$sim_hand_backend" != dex1 ]]; then
+  echo "--parcel-gray requires the Dex1 profile." >&2
+  exit 2
+fi
 if ((hand_mppi)) && [[ "$sim_hand_backend" != brainco_revo2 ]]; then
   echo "Revo2 hand MPPI requires configs/sim/mujoco_revo2.yaml." >&2
   exit 2
@@ -162,6 +169,9 @@ sim_args=(
   --interface "$SIM_DDS_INTERFACE"
   --domain-id "$SIM_DDS_DOMAIN_ID"
 )
+if ((parcel_gray)); then
+  sim_args+=(--scene "$BOOST_ROOT/boost/sim/mujoco/scene_29dof_with_dex1_box_parcel_gray.xml")
+fi
 if ((headless)); then
   sim_args+=(--headless)
 fi

@@ -1,0 +1,633 @@
+"""Run GC v2 on live G1 observations. Shadow mode is the default."""
+
+import argparse
+import hashlib
+from collections import deque
+from contextlib import ExitStack
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import subprocess
+import threading
+import time
+
+import cv2
+import lcm
+import numpy as np
+from scipy.spatial.transform import Rotation
+import zmq
+
+from boost.io.path_transport.g1_direct_protocol import ROBOT_STATE_CHANNEL, unpack_robot_state
+from boost.io.teleimager_config import load_teleimager_config
+from boost.perception.image_graph_theia_t.embedding import _prepare_image
+from boost.perception.policy_learning.gc_v2_inference import PolicyInference
+from boost.perception.policy_learning.ik import G1Dex1Model
+from .gc_v2_control import (
+    CONFIG, LEFT, MOTION_PROFILES, PLAN_SCHEMA, RIGHT, ROOT, URDF, config_id, load_config,
+    make_points, max_direct_move, max_move, receive, right_limits, send, socket_latest,
+)
+from .gc_v2_workspace import Workspace
+
+CAMERAS = ("head_camera", "right_wrist_camera")
+TICK_NS = 40_000_000
+DATA_ROOT = Path(os.environ.get("BOOST_EVAL_DATA", "/home/url/data/boost"))
+
+
+class Measurements:
+    def __init__(self, lcm_url, state_channel, interface):
+        from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscriber
+        from unitree_sdk2py.idl.unitree_go.msg.dds_ import MotorCmds_, MotorStates_
+
+        self.bus = lcm.LCM(lcm_url)
+        subscription = self.bus.subscribe(state_channel, self.on_robot)
+        subscription.set_queue_capacity(1)
+        self.robot = None
+        self.hands = {}
+        self.commands = {}
+        self.stop = threading.Event()
+        self.subscribers = []
+        ChannelFactoryInitialize(0, interface)
+        for side in ("left", "right"):
+            for key, target, msg_type in (
+                ("state", self.hands, MotorStates_), ("cmd", self.commands, MotorCmds_)
+            ):
+                subscriber = ChannelSubscriber(f"rt/dex1/{side}/{key}", msg_type)
+                subscriber.Init(self.hand_callback(target, side, key), 1)
+                self.subscribers.append(subscriber)
+        self.thread = threading.Thread(target=self.read_robot, daemon=True)
+        self.thread.start()
+
+    def on_robot(self, _channel, data):
+        try:
+            state = unpack_robot_state(data)
+        except ValueError:
+            return
+        if self.robot and state.lowstate_sequence == self.robot[1].lowstate_sequence:
+            return
+        if not np.isfinite(np.r_[state.q, state.dq, state.base_quat_wxyz, state.base_gyro]).all():
+            return
+        self.robot = time.monotonic_ns(), state
+
+    def read_robot(self):
+        while not self.stop.is_set():
+            self.bus.handle_timeout(20)
+
+    @staticmethod
+    def hand_callback(target, side, key):
+        def callback(msg):
+            try:
+                motor = (msg.states if key == "state" else msg.cmds)[0]
+                values = (float(motor.q), float(motor.dq)) if key == "state" else (float(motor.q),)
+                if np.isfinite(values).all():
+                    target[side] = time.monotonic_ns(), values
+            except (AttributeError, IndexError, TypeError, ValueError):
+                pass
+        return callback
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(timeout=.2)
+        for subscriber in self.subscribers:
+            subscriber.Close()
+
+
+class CameraClocks:
+    """Periodically align remote monotonic capture stamps to Thor monotonic time."""
+
+    def __init__(self, hosts):
+        self.hosts = hosts
+        self.offsets = {}
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.refresh, daemon=True)
+        self.thread.start()
+
+    def refresh(self):
+        from teleimager.clock_sync import calibrate_camera_clock
+
+        remote_hosts = set(self.hosts.values()) - {"localhost", "127.0.0.1"}
+        while not self.stop.is_set():
+            for host in remote_hosts:
+                wall_mono_offset = time.time_ns() - time.monotonic_ns()
+                try:
+                    sample = calibrate_camera_clock(host, samples=5, timeout_ms=650)
+                    if sample.uncertainty_us > 20_000:
+                        raise ValueError(f"clock uncertainty {sample.uncertainty_us} us")
+                    if abs(time.time_ns() - time.monotonic_ns() - wall_mono_offset) > 2_000_000:
+                        raise ValueError("Thor wall clock changed during sync")
+                    offset = sample.client_wall_time_us * 1000 - wall_mono_offset - sample.server_monotonic_time_ns
+                    wall_offset = offset + sample.server_monotonic_time_ns - sample.server_wall_time_us * 1000
+                    self.offsets[host] = offset, wall_offset, sample.uncertainty_us * 1000, time.monotonic_ns()
+                except (RuntimeError, ValueError) as exc:
+                    self.offsets.pop(host, None)
+                    print(f"[GC] {host} clock: {exc}", flush=True)
+            self.stop.wait(15)
+
+    def map(self, name, frame, now_ns):
+        host = self.hosts[name]
+        if host in {"localhost", "127.0.0.1"}:
+            return frame.capture_monotonic_time_ns, 0
+        offset, _, uncertainty, _ = self.sync(host, now_ns)
+        return frame.capture_monotonic_time_ns + offset, uncertainty
+
+    def sync(self, host, now_ns):
+        sync = self.offsets.get(host)
+        if not sync or now_ns - sync[3] > 25_000_000_000:
+            raise ValueError(f"clock unavailable for {host}")
+        return sync
+
+    def robot_stamp(self, message, now_ns):
+        # GST1's G1 bridge timestamp is Unix microseconds from the same PC2
+        # which serves the right wrist. TIM2 itself carries a monotonic stamp.
+        _, wall_offset, uncertainty, _ = self.sync(self.hosts["right_wrist_camera"], now_ns)
+        return message.timestamp_us * 1000 + wall_offset, uncertainty
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(timeout=1)
+
+
+class FramePairUnavailable(ValueError):
+    """Both feeds are fresh but no pair fits the synchronization limit yet."""
+
+
+class CameraFrameBuffer:
+    def __init__(self):
+        self.frames = {name: deque(maxlen=8) for name in CAMERAS}
+        self.lock = threading.Lock()
+
+    def append(self, name, frame):
+        with self.lock:
+            frames = self.frames[name]
+            if frames and (frame.sequence < frames[-1].sequence
+                           or frame.capture_monotonic_time_ns < frames[-1].capture_monotonic_time_ns):
+                frames.clear()
+            frames.append(frame)
+
+    def snapshot(self):
+        with self.lock:
+            return tuple(tuple(self.frames[name]) for name in CAMERAS)
+
+
+def match_camera_frames(buffers, clocks, cfg, previous_sequences, now):
+    max_age_ns = int(cfg["camera_max_age_ms"] * 1e6)
+    max_skew_ns = int(cfg["camera_skew_ms"] * 1e6)
+    candidates = []
+    for name, frames, old_seq in zip(CAMERAS, buffers, previous_sequences, strict=True):
+        if not frames:
+            raise ValueError(f"waiting for {name} TIM2")
+        if frames[-1].sequence < old_seq:
+            raise ValueError(f"{name} camera feed restarted")
+        fresh = []
+        for frame in frames:
+            if frame.sequence < old_seq or not 0 <= now - frame.receive_monotonic_ns <= max_age_ns:
+                continue
+            stamp, uncertainty = clocks.map(name, frame, now)
+            age = now - stamp
+            if -uncertainty <= age <= max_age_ns - uncertainty:
+                fresh.append((frame, stamp, uncertainty, age))
+        if not fresh:
+            raise ValueError(f"{name} camera missing or stale")
+        candidates.append(fresh)
+    pairs = [(head, wrist) for head in candidates[0] for wrist in candidates[1]
+             if abs(head[1] - wrist[1]) + head[2] + wrist[2] <= max_skew_ns]
+    if not pairs:
+        latest_skew = abs(candidates[0][-1][1] - candidates[1][-1][1]) / 1e6
+        raise FramePairUnavailable(f"waiting for aligned cameras (latest skew {latest_skew:.1f} ms)")
+    head, wrist = max(pairs, key=lambda pair: (
+        abs(pair[0][1] - pair[1][1]) + pair[0][2] + pair[1][2] <= 40_000_000,
+        min(pair[0][1], pair[1][1]), -abs(pair[0][1] - pair[1][1])
+    ))
+    return [head[0], wrist[0]], [head[3] / 1e6, wrist[3] / 1e6], abs(head[1] - wrist[1]) / 1e6
+
+
+def snapshot(measurements, camera_buffer, clocks, cfg, previous_sequences):
+    robot = measurements.robot
+    hand = measurements.hands.get("right")
+    command = measurements.commands.get("right")
+    buffers = camera_buffer.snapshot()
+    now = time.monotonic_ns()
+    max_state = cfg["state_max_age_ms"] * 1e6
+    for label, item in (("G1", robot), ("right Dex1", hand), ("right Dex1 command", command)):
+        if item is None or not 0 <= now - item[0] <= max_state:
+            raise ValueError(f"{label} missing or stale")
+    robot_stamp, uncertainty = clocks.robot_stamp(robot[1], now)
+    if not -uncertainty <= now - robot_stamp <= max_state - uncertainty:
+        raise ValueError("G1 bridge timestamp outside freshness limit")
+    frames, ages, skew_ms = match_camera_frames(buffers, clocks, cfg, previous_sequences, now)
+    return now, robot[1], hand[1], command[1][0], frames, ages, skew_ms
+
+
+class ObservationFeed:
+    def __init__(self, measurements, cameras, clocks, config):
+        self.args = measurements, cameras, clocks, config
+        self.samples = ()
+        self.error = ValueError("waiting for observations")
+        self.invalid_since_ns = 0
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.collect, daemon=True)
+        self.thread.start()
+
+    def collect(self):
+        cached = deque(maxlen=6)
+        sequences = [-1, -1]
+        deadline = time.monotonic_ns()
+        while not self.stop.is_set():
+            try:
+                observation = snapshot(*self.args, sequences)
+                sequences = [frame.sequence for frame in observation[4]]
+                if cached and observation[0] - cached[-1][0] > 65_000_000:
+                    cached.clear()
+                cached.append(observation)
+                with self.lock:
+                    self.samples = tuple(cached)
+                    self.error = None
+            except ValueError as exc:
+                cached.clear()
+                temporary = isinstance(exc, FramePairUnavailable)
+                if not temporary:
+                    sequences = [-1, -1]
+                with self.lock:
+                    self.samples = ()
+                    self.error = exc
+                    if not temporary:
+                        self.invalid_since_ns = time.monotonic_ns()
+            deadline = max(deadline + TICK_NS, time.monotonic_ns())
+            self.stop.wait(max(0, (deadline - time.monotonic_ns()) / 1e9))
+
+    def latest(self):
+        with self.lock:
+            return self.samples, self.error, self.invalid_since_ns
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(timeout=.2)
+
+
+def proprio(robot, hand, transform):
+    return np.r_[robot.q[RIGHT], robot.dq[RIGHT], robot.q[12:15], hand,
+                 transform[:3, 3], transform[:3, :2].T.reshape(6)].astype(np.float32)
+
+
+def image_pair(frames, rotation):
+    images = [frame.bgr for frame in frames]
+    if any(image is None for image in images):
+        raise ValueError("invalid TIM2 JPEG")
+    if rotation == 180:
+        images[0] = cv2.rotate(images[0], cv2.ROTATE_180)
+    prepared = [_prepare_image(image, camera) for image, camera in zip(images, ("head", "right_wrist"), strict=True)]
+    if any(image is None for image in prepared):
+        raise ValueError("unexpected camera dimensions")
+    return prepared
+
+
+def current_hand_grips(measurements, now_ns):
+    grips = []
+    for side in ("left", "right"):
+        hand = measurements.hands.get(side)
+        command = measurements.commands.get(side)
+        if any(item is None or not 0 <= now_ns - item[0] <= 40_000_000 for item in (hand, command)):
+            return None
+        position = command[1][0]
+        if abs(position) <= .05:
+            grips.append(True)
+        elif abs(position - 5.4) <= .05:
+            grips.append(False)
+        else:
+            return None
+    return grips
+
+
+def run_live(args, cfg, inference, kin, workspace, log, log_dir):
+    from teleop.utils.recording_image_client import RecordingImageClient
+
+    context = zmq.Context.instance()
+    gc = inference.policy == "gc"
+    direct = cfg["direct_updates"]
+    decision_period_ns = TICK_NS * (5 if gc else 1)
+    camera_cfg, hosts, _, _ = load_teleimager_config(args.relay_config, CAMERAS)
+    for camera in CAMERAS:
+        if not camera_cfg.get(camera, {}).get("enable_recording_zmq"):
+            raise ValueError(f"enable TIM2 recording frames for {camera}")
+    with ExitStack() as stack:
+        camera_buffer = CameraFrameBuffer()
+        cameras = RecordingImageClient(
+            hosts, camera_cfg, cameras=CAMERAS, decode_cameras=CAMERAS,
+            frame_callback=camera_buffer.append, subscriber_hwm=4,
+        )
+        stack.callback(cameras.close)
+        clocks = CameraClocks(hosts)
+        stack.callback(clocks.close)
+        measurements = Measurements(args.lcm_url, args.state_channel, args.dds_interface)
+        stack.callback(measurements.close)
+        observations = ObservationFeed(measurements, camera_buffer, clocks, cfg)
+        stack.callback(observations.close)
+        publisher = feedback_socket = None
+        if args.publish:
+            publisher = socket_latest(context, zmq.PUB, cfg["plan_endpoint"])
+            stack.callback(publisher.close)
+            feedback_socket = socket_latest(context, zmq.SUB, cfg["feedback_endpoint"])
+            stack.callback(feedback_socket.close)
+        print(f"[{inference.policy.upper()}] {'PATH proposal' if args.publish else 'shadow'}; "
+              f"{inference.checkpoint}; cameras={hosts}", flush=True)
+        # Warm CUDA before collecting deadlines.
+        inference.encode([np.zeros((224, 224, 3), np.uint8)] * 2)
+        inference.predict(np.zeros(156, np.float32), np.zeros(7, np.float32), False)
+        latest_feedback = None
+        last_path_status = None
+        last_session = None
+        session_began_ns = 0
+        seq = attempts = 0
+        next_decision_ns = 0
+        latest_error = None
+        last_status = 0
+        encoded_key = encoded = None
+        next_tick = time.monotonic_ns()
+        lo, hi = right_limits()
+        lo += cfg["joint_margin_rad"]
+        hi -= cfg["joint_margin_rad"]
+        ready_until_ns = 0
+        last_sensor_fault_ns = 0
+        dex1_summary = ""
+        while True:
+            next_tick += TICK_NS
+            if feedback_socket is not None:
+                packet = receive(feedback_socket)
+                if packet is not None:
+                    latest_feedback = packet
+            now = time.monotonic_ns()
+            feedback = latest_feedback if latest_feedback and 0 <= now - latest_feedback["time_ns"] <= 90_000_000 else None
+            session = feedback["session"] if feedback is not None and feedback["mode"] == "policy" else None
+            if args.publish:
+                path_status = (feedback["mode"], feedback["fault"]) if feedback else ("offline", None)
+                if path_status != last_path_status:
+                    log({"type": "path_status", "time_ns": now, "mode": path_status[0],
+                         "fault": path_status[1], "session": session})
+                    description = f"[GC] PATH {path_status[0]}"
+                    if path_status[1]:
+                        description += f": {path_status[1]}"
+                    print(description, flush=True)
+                    last_path_status = path_status
+            if session != last_session:
+                last_session = session
+                session_began_ns = now
+                next_decision_ns = 0
+            try:
+                if session and feedback.get("policy", "gc") != inference.policy:
+                    raise ValueError("PATH policy differs from the running inference server")
+                history, sensor_error, last_invalid_ns = observations.latest()
+                if session and last_invalid_ns >= session_began_ns and last_invalid_ns > last_sensor_fault_ns:
+                    last_sensor_fault_ns = last_invalid_ns
+                    raise ValueError(str(sensor_error or "an observation was lost during GC control"))
+                if sensor_error:
+                    raise sensor_error
+                if session and feedback["anchor"] is None:
+                    raise FramePairUnavailable("waiting for a valid PATH joint reference")
+                obs, robot, hand, applied_grip, frames, ages, skew = history[-1]
+                if now - obs > 60_000_000:
+                    raise ValueError("observation collector stalled")
+                if feedback:
+                    grip_goal = "close" if feedback["grip"][1] else "open"
+                    dex1_summary = f" right_grip={grip_goal} dex1_cmd={applied_grip:.2f} dex1_q={hand[0]:.2f}"
+                sequences = [frame.sequence for frame in frames]
+                if obs >= next_decision_ns and (not session or obs >= session_began_ns):
+                    next_decision_ns = obs + decision_period_ns - 2_000_000
+                    ee = kin.forward(robot.q)
+                    ik_started = time.monotonic_ns()
+                    feature_key = tuple((frame.sequence, frame.capture_monotonic_time_ns) for frame in frames)
+                    if feature_key != encoded_key:
+                        images = image_pair(frames, args.head_rotation)
+                        if encoded_key is None:
+                            preview = np.hstack([cv2.cvtColor(image, cv2.COLOR_RGB2BGR) for image in images])
+                            cv2.imwrite(str(log_dir / "policy_input_head_right_wrist.png"), preview)
+                        encoded = inference.encode(images)
+                        encoded_key = feature_key
+                    encode_ms = (time.monotonic_ns() - ik_started) / 1e6
+                    previous = np.zeros(7, dtype=np.float32)
+                    valid = gc and len(history) == 6 and (not session or history[0][0] >= session_began_ns)
+                    if valid:
+                        delta = np.linalg.inv(kin.forward(history[0][1].q)) @ ee
+                        previous[:] = np.r_[delta[:3, 3], Rotation.from_matrix(delta[:3, :3]).as_rotvec(), applied_grip]
+                    state = inference.state(encoded, proprio(robot, hand, ee))
+                    action = inference.predict(state, previous, valid)
+                    solution = None
+                    if gc:
+                        delta = np.eye(4)
+                        delta[:3, :3] = Rotation.from_rotvec(action[3:6]).as_matrix()
+                        delta[:3, 3] = action[:3]
+                        solution = kin.ik_right_arm(robot.q, ee @ delta)
+                    target_q = solution.q_arm7 if solution is not None else action[:7]
+                    ik_failed = bool(solution.failed) if solution is not None else None
+                    if session is not None:
+                        start = np.asarray(feedback["anchor"])
+                        left = np.asarray(feedback["left"])
+                    else:
+                        start, left = robot.q[RIGHT], robot.q[LEFT]
+                    limit = max_direct_move(cfg, inference.policy) if direct else max_move(cfg)
+                    change = target_q - start
+                    factor = min(1., limit / max(np.max(np.abs(change)), 1e-8))
+                    end = np.clip(start + factor * change, lo, hi)
+                    if direct:
+                        # Stay inside the tracking envelope from the measured pose.
+                        # A scalar reduction keeps the path on the verified line.
+                        bounded = end - start
+                        envelope = cfg["max_tracking_error_rad"] * .85
+                        available = envelope - np.sign(bounded) * (start - robot.q[RIGHT])
+                        active = np.abs(bounded) > 1e-9
+                        tracking_scale = (min(1., max(0., np.min(available[active] / np.abs(bounded[active]))))
+                                          if np.any(active) else 1.)
+                        end = start + tracking_scale * bounded
+                        factor *= tracking_scale
+                    points = end[None, :] if direct else make_points(start, end)
+                    if workspace is not None:
+                        workspace.check(robot.q, left, start, end)
+                    elapsed_ms = (time.monotonic_ns() - obs) / 1e6
+                    eligible = (not ik_failed and elapsed_ms <= cfg["decision_deadline_ms"]
+                                and np.all(start >= lo) and np.all(start <= hi))
+                    ik_fields = {
+                        "ik_failed": ik_failed, "ik_position_m": solution.position_error_m,
+                        "ik_rotation_rad": solution.rotation_error_rad, "ik_q": target_q.tolist(),
+                    } if solution is not None else {}
+                    log({
+                        "type": "decision", "obs_ns": obs, "session": session, "policy": inference.policy,
+                        "sequences": sequences, "camera_age_ms": ages, "camera_skew_ms": skew,
+                        "g1_q": robot.q.tolist(), "grip_q_dq": hand, "applied_grip_rad": applied_grip,
+                        "state": state.tolist(), "mprev": int(valid), "previous": previous.tolist(),
+                        "z" if gc else "action": action.tolist(),
+                        **ik_fields, "target_q": target_q.tolist(), "motion_scale": factor,
+                        "limited_q": end.tolist(), "encoder_ms": encode_ms, "elapsed_ms": elapsed_ms,
+                        "plan_q": points.tolist(), "path_grip": feedback["grip"] if feedback else None,
+                        "eligible": bool(eligible),
+                    })
+                    attempts += 1
+                    if session and not eligible:
+                        raise ValueError("IK, joint margin or inference deadline rejected the plan")
+                    if eligible:
+                        ready_until_ns = obs + int(cfg["decision_deadline_ms"] * 1e6)
+                    else:
+                        ready_until_ns = 0
+                    if session:
+                        _, sensor_error, last_invalid_ns = observations.latest()
+                        if last_invalid_ns >= session_began_ns and last_invalid_ns > last_sensor_fault_ns:
+                            last_sensor_fault_ns = last_invalid_ns
+                            raise ValueError(str(sensor_error or "observation lost during inference"))
+                        if sensor_error:
+                            raise sensor_error
+                        seq += 1
+                        send(publisher, {
+                            "schema": PLAN_SCHEMA, "session": session, "sequence": seq, "policy": inference.policy,
+                            "anchor_sequence": feedback.get("anchor_sequence", -1),
+                            "obs_ns": obs, "expires_ns": ready_until_ns, "start_q": start.tolist(),
+                            **({"target_q": end.tolist()} if direct else {"q_right_rad": points.tolist()}),
+                            "grip_rad": float(np.clip(action[-1], 0, 5.4)),
+                            **ik_fields,
+                        })
+                    latest_error = None
+                if publisher is not None and session is None and time.monotonic_ns() <= ready_until_ns:
+                    send(publisher, {
+                        "ready": True, "config_id": config_id(cfg), "time_ns": obs, "policy": inference.policy,
+                        "hand_grips": current_hand_grips(measurements, time.monotonic_ns()),
+                    })
+            except FramePairUnavailable as exc:
+                ready_until_ns = 0
+                next_decision_ns = 0
+                if str(exc) != latest_error:
+                    latest_error = str(exc)
+                    log({"type": "camera_pair_wait", "time_ns": now, "session": session, "reason": latest_error})
+            except (ValueError, RuntimeError, ArithmeticError) as exc:
+                ready_until_ns = 0
+                if session:
+                    send(publisher, {"session": session, "fault": str(exc)})
+                if str(exc) != latest_error:
+                    latest_error = str(exc)
+                    log({"type": "reject", "time_ns": now, "session": session, "reason": latest_error})
+            if now - last_status >= 1_000_000_000:
+                print(f"[{inference.policy.upper()}] decisions={attempts} session={session or '-'} "
+                      f"status={latest_error or 'observing'}{dex1_summary if feedback and not latest_error else ''}",
+                      flush=True)
+                last_status = now
+            if args.max_decisions and attempts >= args.max_decisions:
+                return
+            sleep_ns = next_tick - time.monotonic_ns()
+            if sleep_ns > 0:
+                time.sleep(sleep_ns / 1e9)
+            elif sleep_ns < -TICK_NS:
+                next_tick = time.monotonic_ns()
+
+
+def verify_recorded(args, inference, log_dir):
+    """Recreate four archived observations in live two-image batches."""
+    identity = json.loads(args.verify_recorded.read_text())
+    data = DATA_ROOT / "path_wrist_experiments/box_parcel_orange"
+    jpegtran = args.input / "preflight_tools/local/usr/bin/jpegtran"
+    results = []
+    with np.load(args.input / "policy_v2/data/rows.npz") as rows:
+        states, raw, previous, valid = (rows[k] for k in ("states", "state_raw", "zhat_raw", "mprev"))
+    from boost.perception.image_graph_theia_t.embedding import _read_image_index
+    for row in identity["rows"]:
+        trial = data / row["trial"]
+        index = _read_image_index(trial / "images_index.csv")
+        images = []
+        for camera, sequence in row["exact_training_sequences"].items():
+            entry = next(x for x in index[camera] if int(x["frame_sequence"]) == sequence)
+            path = trial / entry["image_file"]
+            payload = (subprocess.check_output([str(jpegtran), "-rotate", "180", "-perfect", str(path)])
+                       if camera == "head" else path.read_bytes())
+            images.append((camera, _prepare_image(cv2.imdecode(
+                np.frombuffer(payload, np.uint8), cv2.IMREAD_COLOR
+            ), camera)))
+        by_camera = dict(images)
+        features = inference.encode([by_camera[c] for c in ("head", "right_wrist")])
+        i = row["global_row"]
+        actual = inference.state(features, raw[i, 128:])
+        pred = inference.predict(actual, previous[i], bool(valid[i]))
+        reference = inference.predict(states[i], previous[i], bool(valid[i]))
+        diff = np.abs(actual - states[i])
+        result = {
+            "pair": row["pair"], "max_state": float(diff.max()),
+            "block_max": [float(x.max()) for x in (diff[:64], diff[64:128], diff[128:])],
+            "grip_delta_rad": float(abs(reference[-1] - pred[-1])),
+        }
+        if inference.policy == "gc":
+            rotation = Rotation.from_rotvec(reference[3:6]).inv() * Rotation.from_rotvec(pred[3:6])
+            result.update(goal_position_mm=float(np.linalg.norm(reference[:3] - pred[:3]) * 1000),
+                          goal_rotation_deg=float(np.rad2deg(rotation.magnitude())))
+        else:
+            result["arm_delta_rad"] = float(np.max(np.abs(reference[:7] - pred[:7])))
+        results.append(result)
+    limits = {"max_state": .05}
+    if inference.policy == "gc":
+        limits.update(goal_position_mm=1., goal_rotation_deg=.5)
+    else:
+        limits.update(arm_delta_rad=.005, grip_delta_rad=.01)
+    passed = all(all(r[key] <= limit for key, limit in limits.items()) for r in results)
+    report = {"passed": passed, "rows": results}
+    (log_dir / "recorded_check.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2))
+    if not passed:
+        raise SystemExit("Recorded observation equivalence failed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--policy", choices=("gc", "bc"), default="gc")
+    parser.add_argument("-ckpt", "--ckpt", default="100000", help="EMA training step or checkpoint .pt path")
+    parser.add_argument("--motion-profile", choices=MOTION_PROFILES, default="conservative",
+                        help="Real motion limits. Must match PATH when publishing.")
+    parser.add_argument("--config", type=Path, default=CONFIG)
+    parser.add_argument("--input", type=Path, default=DATA_ROOT / "boost_eval_in")
+    parser.add_argument("--encoder", type=Path, default=DATA_ROOT / "theia_sim_real_check/model")
+    parser.add_argument("--relay-config", default=os.environ.get("BOOST_TELEIMAGER_RELAY_CONFIG",
+                                                               "configs/teleop/teleimager_relay.yaml"))
+    parser.add_argument("--lcm-url", default=os.environ.get("PATH_LCM_URL", "udpm://239.255.76.67:7667?ttl=1"))
+    parser.add_argument("--state-channel", default=os.environ.get("PATH_LCM_STATE_CHANNEL", ROBOT_STATE_CHANNEL))
+    parser.add_argument("--dds-interface", default=os.environ.get("DEX1_DDS_INTERFACE", "eth0"))
+    parser.add_argument("--head-rotation", type=int, choices=(0, 180),
+                        help="Additional whole-frame rotation before the training crop")
+    parser.add_argument("--log-dir", type=Path)
+    parser.add_argument("--publish", action="store_true", help="Offer plans to a separately armed PATH terminal")
+    parser.add_argument("--max-decisions", type=int)
+    offline = parser.add_mutually_exclusive_group()
+    offline.add_argument("--check-artifacts", action="store_true", help="Load and run the checkpoint without live subscriptions")
+    offline.add_argument("--verify-recorded", type=Path, help="Recompute archived observations listed in identity.json")
+    args = parser.parse_args()
+    offline_mode = args.check_artifacts or args.verify_recorded is not None
+    if not offline_mode and args.head_rotation is None:
+        parser.error("set --head-rotation 0 for already upright TIM2 or 180 for the original orientation")
+    if args.publish and (offline_mode or args.max_decisions):
+        parser.error("--publish is for continuous live operation")
+    cfg = load_config(args.config, args.motion_profile)
+    cv2.setNumThreads(1)
+    inference = PolicyInference(args.input, args.encoder, args.ckpt, args.policy)
+    kin = G1Dex1Model()
+    workspace = Workspace(kin, cfg["workspace"]) if args.publish or cfg["workspace"] else None
+    log_dir = args.log_dir or DATA_ROOT / "gc_v2_real" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    log_dir.mkdir(parents=True, exist_ok=False)
+    with URDF.open("rb") as stream:
+        inference.hashes[str(URDF)] = hashlib.file_digest(stream, "sha256").hexdigest()
+    (log_dir / "run.json").write_text(json.dumps({
+        "policy": args.policy, "motion_profile": args.motion_profile,
+        "checkpoint": str(inference.checkpoint), "hashes": inference.hashes, "config": cfg,
+        "head_rotation": args.head_rotation, "publish": args.publish, "calib_mode": "raw",
+    }, indent=2) + "\n")
+    print(f"[GC] log={log_dir}", flush=True)
+    if args.verify_recorded:
+        verify_recorded(args, inference, log_dir)
+        return
+    if args.check_artifacts:
+        features = inference.encode([np.zeros((224, 224, 3), np.uint8)] * 2)
+        result = inference.predict(inference.state(features, np.zeros(28)), np.zeros(7), False)
+        print(f"[{args.policy.upper()}] camera features={features.shape}, output={result.shape}, finite={np.isfinite(result).all()}")
+        return
+    with (log_dir / "decisions.jsonl").open("w", buffering=1) as out:
+        def log(record):
+            out.write(json.dumps(record, allow_nan=False) + "\n")
+        try:
+            run_live(args, cfg, inference, kin, workspace, log, log_dir)
+        except KeyboardInterrupt:
+            print("[GC] stopped")
+
+
+if __name__ == "__main__":
+    main()

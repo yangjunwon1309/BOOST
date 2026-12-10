@@ -78,6 +78,8 @@ class RobotState:
     dq: np.ndarray
     tau_est: np.ndarray
     base_quat_wxyz: np.ndarray
+    lowstate_sequence: int = 0
+    mode_machine: int = 0
 
 
 @dataclass(frozen=True)
@@ -189,4 +191,6 @@ def unpack_robot_state(packet: bytes) -> RobotState:
         q=floats[20:49].copy(),
         dq=floats[49:78].copy(),
         tau_est=floats[78:107].copy(),
+        lowstate_sequence=int(values[4]),
+        mode_machine=int(values[6]),
     )

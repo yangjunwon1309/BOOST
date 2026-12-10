@@ -102,6 +102,8 @@ STATIC_TARGET_FRAME_ALIASES = {
 # G1 URDF zero pose: upper arms hang vertically from the shoulders while the
 # forearms point forward (+X), giving the requested geometric 90-degree elbow.
 Q_READY = np.zeros(29, dtype=np.float64)
+# Allow a small loaded-joint tracking error at the parked pose.
+XR_READY_ARM_TOLERANCE_RAD = 0.15
 
 
 def rotation_matrix_to_quaternion_wxyz(rotation: np.ndarray) -> np.ndarray:
@@ -1367,7 +1369,10 @@ def main() -> int:
         + (
             "; MuJoCo auto-arms on first fresh wrist frame"
             if args.auto_arm_xr_tracking
-            else "; waiting for terminal r and Q_READY"
+            else (
+                "; waiting for terminal r and Q_READY "
+                f"(max arm error < {XR_READY_ARM_TOLERANCE_RAD:.3f} rad)"
+            )
         )
     )
     if args.auto_arm_xr_tracking:
@@ -1639,8 +1644,8 @@ def main() -> int:
             and -future_tolerance_us <= source_age_us <= max_age_us
         )
 
-    def set_pico_tracking_armed(enabled: bool, source: str) -> None:
-        """Switch between live Galaxy XR hand tracking and fixed-FK(Q_READY) IPOPT."""
+    def set_pico_tracking_armed(enabled: bool, source: str, *, log_pending: bool = True) -> None:
+        """Switch between live XR tracking and fixed-FK(Q_READY) IPOPT."""
 
         nonlocal pico_tracking_armed
         nonlocal pico_arm_pending
@@ -1653,42 +1658,30 @@ def main() -> int:
                 and latest_robot_state_us > 0
                 and tick_us - latest_robot_state_us <= 200_000
             )
+            pending_reason = None
             if not robot_state_fresh:
-                pico_arm_pending = True
-                log(f"{source}: arm pending until a fresh G1 robot state arrives")
-                return
-            if not args.auto_arm_xr_tracking:
-                ready_error_rad = (
-                    float(
-                        np.max(
-                            np.abs(
-                                np.asarray(latest_robot_q, dtype=np.float64)[15:29]
-                                - Q_READY[15:29]
-                            )
-                        )
-                    )
-                    if latest_robot_q is not None
-                    else float("inf")
+                pending_reason = "waiting for a fresh G1 robot state"
+            elif not args.auto_arm_xr_tracking:
+                ready_error_rad = float(
+                    np.max(np.abs(latest_robot_q[ARM_START:] - Q_READY[ARM_START:]))
                 )
-                robot_ready = (
-                    latest_robot_q is not None
-                    and ready_error_rad < 0.10
-                )
-                if not robot_ready:
-                    pico_arm_pending = True
-                    log(
-                        f"{source}: arm pending until G1 reports Q_READY "
-                        f"(max_arm_error={ready_error_rad:.3f}rad, threshold=0.100rad)"
+                if not 0.0 <= ready_error_rad < XR_READY_ARM_TOLERANCE_RAD:
+                    pending_reason = (
+                        "waiting for G1 to reach Q_READY "
+                        f"(max_arm_error={ready_error_rad:.3f}rad, "
+                        f"threshold={XR_READY_ARM_TOLERANCE_RAD:.3f}rad)"
                     )
-                    return
-            if not xr_targets_are_fresh(tick_us):
+            if pending_reason is None and not xr_targets_are_fresh(tick_us):
+                pending_reason = "waiting for fresh valid XR wrist poses"
+            if pending_reason is not None:
                 pico_arm_pending = True
-                log(f"{source}: arm tracking pending until a fresh valid XR wrist frame arrives")
+                if log_pending:
+                    log(f"{source}: arm tracking pending, {pending_reason}")
                 return
             pico_arm_pending = False
         if enabled == pico_tracking_armed:
             log(
-                f"{source}: XR hand tracking already "
+                f"{source}: XR arm tracking already "
                 f"{'armed' if enabled else 'disarmed'}"
             )
             return
@@ -1737,25 +1730,6 @@ def main() -> int:
                 f"{source}: teleop_wait_ready active; fixed FK(Q_READY) "
                 "wrist SE(3), XR arm targets ignored"
             )
-
-    def try_complete_pico_arm_request(tick_us: int) -> None:
-        if not pico_arm_pending or pico_tracking_armed:
-            return
-        if (
-            latest_robot_q is None
-            or latest_robot_state_us <= 0
-            or tick_us - latest_robot_state_us > 200_000
-            or not xr_targets_are_fresh(tick_us)
-        ):
-            return
-        if args.auto_arm_xr_tracking:
-            set_pico_tracking_armed(True, "MuJoCo XR auto-arm")
-            return
-        ready_error_rad = float(
-            np.max(np.abs(np.asarray(latest_robot_q, dtype=np.float64)[15:29] - Q_READY[15:29]))
-        )
-        if ready_error_rad < 0.10:
-            set_pico_tracking_armed(True, "terminal r pending")
 
     def set_qp_reference_enabled(enabled: bool, source: str) -> None:
         nonlocal qp_reference_enabled
@@ -2071,8 +2045,6 @@ def main() -> int:
                     apply_state_request("teleop", "terminal r", tick_us)
                 if pico_tracking_armed:
                     log("terminal r: XR arm tracking is already active")
-                elif pico_arm_pending:
-                    log("terminal r: waiting for fresh hands and G1 Q_READY state")
                 else:
                     set_pico_tracking_armed(True, "terminal r")
             elif keyboard_command == TerminalKeyInput.RECORD:
@@ -2098,6 +2070,13 @@ def main() -> int:
                 quit_deadline = now + 1.5
                 log("terminal q: holding Q_READY briefly, then stopping PATH")
 
+            if pico_arm_pending and not pico_tracking_armed:
+                set_pico_tracking_armed(
+                    True,
+                    "MuJoCo XR auto-arm" if args.auto_arm_xr_tracking else "terminal r pending",
+                    log_pending=False,
+                )
+
             pico_body_age_sec = (
                 (tick_us - latest_pico_body_receive_us) / 1.0e6
                 if latest_pico_body_receive_us > 0
@@ -2118,8 +2097,6 @@ def main() -> int:
                 <= pico_source_age_sec
                 <= max(0.001, float(args.pico_body_gap_hold_ms) / 1000.0)
             )
-            try_complete_pico_arm_request(tick_us)
-
             hand_fresh = (
                 latest_hand_us > 0
                 and tick_us - latest_hand_us
@@ -3134,6 +3111,7 @@ def main() -> int:
                     f"state={current_state} xr_wrist_fresh={pico_body_fresh} "
                     f"xr_session={latest_pico_session_id}/"
                     f"{'teleop_tracking' if pico_tracking_armed else 'teleop_wait_ready'} "
+                    f"xr_arm_pending={pico_arm_pending} "
                     f"static_target={'fresh' if static_target_fresh else 'held' if static_target_usable else 'missing'} "
                     f"static_age={static_target_age_sec if np.isfinite(static_target_age_sec) else float('nan'):.2f}s "
                     f"static_rev={static_target_revision} "

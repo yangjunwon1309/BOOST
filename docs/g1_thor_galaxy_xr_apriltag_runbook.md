@@ -269,7 +269,9 @@ frame을 확인한다. Galaxy XR 컨트롤러 모드에서는 `input=controller`
 
 **T-C의 PATH 터미널에서** 아래 순서로 한 trial을 기록한다.
 
-1. `r` — 팔 tracking 시작 또는 재개. `r`은 recorder를 시작하지 않는다.
+1. `r` — 팔 tracking 시작 또는 재개. G1 팔 관절의 최대 준비 자세 오차가
+   0.150 rad 미만이고 양쪽 XR pose가 최신이면 `xr_session=…/teleop_tracking`으로 바뀐다.
+   `xr_arm_pending=True`이면 `r`을 다시 눌러 대기 원인을 확인할 수 있다.
 2. `s` — 새 trial 기록 시작.
 3. 약 30초 동안 원하는 동작을 수행한다. `30 sec`는 대기 시간이지 키 입력이 아니다.
 4. `s` — 현재 trial 기록을 닫고 파일을 저장한다.

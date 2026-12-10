@@ -147,11 +147,65 @@ class CameraClocks:
         self.thread.join(timeout=1)
 
 
-def snapshot(measurements, cameras, clocks, cfg, previous_sequences):
+class FramePairUnavailable(ValueError):
+    """Both feeds are fresh but no pair fits the synchronization limit yet."""
+
+
+class CameraFrameBuffer:
+    def __init__(self):
+        self.frames = {name: deque(maxlen=8) for name in CAMERAS}
+        self.lock = threading.Lock()
+
+    def append(self, name, frame):
+        with self.lock:
+            frames = self.frames[name]
+            if frames and (frame.sequence < frames[-1].sequence
+                           or frame.capture_monotonic_time_ns < frames[-1].capture_monotonic_time_ns):
+                frames.clear()
+            frames.append(frame)
+
+    def snapshot(self):
+        with self.lock:
+            return tuple(tuple(self.frames[name]) for name in CAMERAS)
+
+
+def match_camera_frames(buffers, clocks, cfg, previous_sequences, now):
+    max_age_ns = int(cfg["camera_max_age_ms"] * 1e6)
+    max_skew_ns = int(cfg["camera_skew_ms"] * 1e6)
+    candidates = []
+    for name, frames, old_seq in zip(CAMERAS, buffers, previous_sequences, strict=True):
+        if not frames:
+            raise ValueError(f"waiting for {name} TIM2")
+        if frames[-1].sequence < old_seq:
+            raise ValueError(f"{name} camera feed restarted")
+        fresh = []
+        for frame in frames:
+            if frame.sequence < old_seq or not 0 <= now - frame.receive_monotonic_ns <= max_age_ns:
+                continue
+            stamp, uncertainty = clocks.map(name, frame, now)
+            age = now - stamp
+            if -uncertainty <= age <= max_age_ns - uncertainty:
+                fresh.append((frame, stamp, uncertainty, age))
+        if not fresh:
+            raise ValueError(f"{name} camera missing or stale")
+        candidates.append(fresh)
+    pairs = [(head, wrist) for head in candidates[0] for wrist in candidates[1]
+             if abs(head[1] - wrist[1]) + head[2] + wrist[2] <= max_skew_ns]
+    if not pairs:
+        latest_skew = abs(candidates[0][-1][1] - candidates[1][-1][1]) / 1e6
+        raise FramePairUnavailable(f"waiting for aligned cameras (latest skew {latest_skew:.1f} ms)")
+    head, wrist = max(pairs, key=lambda pair: (
+        abs(pair[0][1] - pair[1][1]) + pair[0][2] + pair[1][2] <= 40_000_000,
+        min(pair[0][1], pair[1][1]), -abs(pair[0][1] - pair[1][1])
+    ))
+    return [head[0], wrist[0]], [head[3] / 1e6, wrist[3] / 1e6], abs(head[1] - wrist[1]) / 1e6
+
+
+def snapshot(measurements, camera_buffer, clocks, cfg, previous_sequences):
     robot = measurements.robot
     hand = measurements.hands.get("right")
     command = measurements.commands.get("right")
-    frames = [cameras.get_frame(name) for name in CAMERAS]
+    buffers = camera_buffer.snapshot()
     now = time.monotonic_ns()
     max_state = cfg["state_max_age_ms"] * 1e6
     for label, item in (("G1", robot), ("right Dex1", hand), ("right Dex1 command", command)):
@@ -160,20 +214,7 @@ def snapshot(measurements, cameras, clocks, cfg, previous_sequences):
     robot_stamp, uncertainty = clocks.robot_stamp(robot[1], now)
     if not -uncertainty <= now - robot_stamp <= max_state - uncertainty:
         raise ValueError("G1 bridge timestamp outside freshness limit")
-    if any(frame is None for frame in frames):
-        raise ValueError("waiting for head and right wrist TIM2")
-    stamps = [clocks.map(name, frame, now) for name, frame in zip(CAMERAS, frames, strict=True)]
-    ages = [(now - stamp) / 1e6 for stamp, _ in stamps]
-    for frame, age, (_, uncertainty), old_seq in zip(frames, ages, stamps, previous_sequences, strict=True):
-        if frame.sequence < old_seq:
-            raise ValueError("camera feed restarted")
-        if not 0 <= now - frame.receive_monotonic_ns <= cfg["camera_max_age_ms"] * 1e6:
-            raise ValueError("camera packet stale")
-        if age < -uncertainty / 1e6 or age + uncertainty / 1e6 > cfg["camera_max_age_ms"]:
-            raise ValueError("camera capture age outside limit")
-    skew_ms = abs(stamps[0][0] - stamps[1][0]) / 1e6
-    if skew_ms + (stamps[0][1] + stamps[1][1]) / 1e6 > cfg["camera_skew_ms"]:
-        raise ValueError(f"camera capture skew {skew_ms:.1f} ms")
+    frames, ages, skew_ms = match_camera_frames(buffers, clocks, cfg, previous_sequences, now)
     return now, robot[1], hand[1], command[1][0], frames, ages, skew_ms
 
 
@@ -181,7 +222,7 @@ class ObservationFeed:
     def __init__(self, measurements, cameras, clocks, config):
         self.args = measurements, cameras, clocks, config
         self.samples = ()
-        self.error = "waiting for observations"
+        self.error = ValueError("waiting for observations")
         self.invalid_since_ns = 0
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -204,11 +245,14 @@ class ObservationFeed:
                     self.error = None
             except ValueError as exc:
                 cached.clear()
-                sequences = [-1, -1]
+                temporary = isinstance(exc, FramePairUnavailable)
+                if not temporary:
+                    sequences = [-1, -1]
                 with self.lock:
                     self.samples = ()
-                    self.error = str(exc)
-                    self.invalid_since_ns = time.monotonic_ns()
+                    self.error = exc
+                    if not temporary:
+                        self.invalid_since_ns = time.monotonic_ns()
             deadline = max(deadline + TICK_NS, time.monotonic_ns())
             self.stop.wait(max(0, (deadline - time.monotonic_ns()) / 1e9))
 
@@ -264,13 +308,17 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         if not camera_cfg.get(camera, {}).get("enable_recording_zmq"):
             raise ValueError(f"enable TIM2 recording frames for {camera}")
     with ExitStack() as stack:
-        cameras = RecordingImageClient(hosts, camera_cfg, cameras=CAMERAS, decode_cameras=CAMERAS)
+        camera_buffer = CameraFrameBuffer()
+        cameras = RecordingImageClient(
+            hosts, camera_cfg, cameras=CAMERAS, decode_cameras=CAMERAS,
+            frame_callback=camera_buffer.append, subscriber_hwm=4,
+        )
         stack.callback(cameras.close)
         clocks = CameraClocks(hosts)
         stack.callback(clocks.close)
         measurements = Measurements(args.lcm_url, args.state_channel, args.dds_interface)
         stack.callback(measurements.close)
-        observations = ObservationFeed(measurements, cameras, clocks, cfg)
+        observations = ObservationFeed(measurements, camera_buffer, clocks, cfg)
         stack.callback(observations.close)
         publisher = feedback_socket = None
         if args.publish:
@@ -321,8 +369,10 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 next_decision_ns = 0
             try:
                 history, sensor_error, last_invalid_ns = observations.latest()
-                if sensor_error or (session and last_invalid_ns >= session_began_ns):
-                    raise ValueError(sensor_error or "an observation was lost during GC control")
+                if session and last_invalid_ns >= session_began_ns:
+                    raise ValueError(str(sensor_error or "an observation was lost during GC control"))
+                if sensor_error:
+                    raise sensor_error
                 obs, robot, hand, applied_grip, frames, ages, skew = history[-1]
                 if now - obs > 60_000_000:
                     raise ValueError("observation collector stalled")
@@ -387,8 +437,10 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         ready_until_ns = 0
                     if session:
                         _, sensor_error, last_invalid_ns = observations.latest()
-                        if sensor_error or last_invalid_ns >= session_began_ns:
-                            raise ValueError(sensor_error or "observation lost during inference")
+                        if last_invalid_ns >= session_began_ns:
+                            raise ValueError(str(sensor_error or "observation lost during inference"))
+                        if sensor_error:
+                            raise sensor_error
                         seq += 1
                         send(publisher, {
                             "schema": PLAN_SCHEMA, "session": session, "sequence": seq,
@@ -402,6 +454,12 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         "ready": True, "config_id": config_id(cfg), "time_ns": obs,
                         "hand_grips": current_hand_grips(measurements, time.monotonic_ns()),
                     })
+            except FramePairUnavailable as exc:
+                ready_until_ns = 0
+                next_decision_ns = 0
+                if str(exc) != latest_error:
+                    latest_error = str(exc)
+                    log({"type": "camera_pair_wait", "time_ns": now, "session": session, "reason": latest_error})
             except (ValueError, RuntimeError, ArithmeticError) as exc:
                 ready_until_ns = 0
                 if session:

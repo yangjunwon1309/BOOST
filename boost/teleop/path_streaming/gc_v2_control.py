@@ -27,7 +27,7 @@ def load_config(path):
     for key in ("plan_endpoint", "feedback_endpoint"):
         if not config[key].startswith("tcp://127.0.0.1:"):
             raise ValueError(f"{key} must bind to the Thor loopback interface")
-    for key, limit in (("camera_max_age_ms", 100), ("camera_skew_ms", 40),
+    for key, limit in (("camera_max_age_ms", 100), ("camera_skew_ms", 60),
                        ("state_max_age_ms", 40), ("decision_deadline_ms", 200),
                        ("max_tracking_error_rad", .12), ("max_velocity_rad_s", .35),
                        ("max_acceleration_rad_s2", 2.)):

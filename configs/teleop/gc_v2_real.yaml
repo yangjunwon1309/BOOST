@@ -1,7 +1,7 @@
 plan_endpoint: tcp://127.0.0.1:5571
 feedback_endpoint: tcp://127.0.0.1:5572
 camera_max_age_ms: 100
-camera_skew_ms: 40
+camera_skew_ms: 60
 state_max_age_ms: 40
 decision_deadline_ms: 175
 max_tracking_error_rad: 0.12

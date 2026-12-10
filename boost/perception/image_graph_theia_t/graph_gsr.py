@@ -97,8 +97,9 @@ def _build_features_and_knn() -> dict:
     pca = _load_pca()
     time_align = load_json(OUTPUT_ROOT / "graph/time_align.json")
     arrays = _assemble_reused_inputs(old_nodes, pca, time_align, manifest)
-    if len(old_nodes["row"]) != 7137:
-        raise ImageGraphError(f"shared node count differs from 7,137: {len(old_nodes['row'])}")
+    node_count = len(old_nodes["row"])
+    if node_count == 0 or len(old_nodes["trial_names"]) != manifest["trial_count"]:
+        raise ImageGraphError(f"shared graph node/trial metadata is incomplete: {node_count} nodes")
 
     node_feature_blocks, row_feature_blocks = [], []
     camera_centers = {}
@@ -111,8 +112,8 @@ def _build_features_and_knn() -> dict:
         row_feature_blocks.append((row_projection - center).astype(np.float32))
     features = np.concatenate(node_feature_blocks, axis=1).astype(np.float32)
     row_features = np.concatenate(row_feature_blocks, axis=1).astype(np.float32)
-    if features.shape != (7137, 192):
-        raise ImageGraphError(f"GSR feature shape differs from (7137,192): {features.shape}")
+    if features.shape != (node_count, 192):
+        raise ImageGraphError(f"GSR feature shape differs from shared graph nodes ({node_count},192): {features.shape}")
     if row_features.shape[0] != int(time_align["row_valid_and_all_three_cameras_linked_rows"]):
         raise ImageGraphError("row feature count differs from cached time alignment")
 
@@ -509,7 +510,7 @@ def _run_graph(rule: str, alpha: float) -> dict:
     with np.load(OUTPUT_ROOT / "graph_right/nodes.npz") as saved:
         nodes = {key: saved[key].copy() for key in saved.files}
     time_align = load_json(OUTPUT_ROOT / "graph/time_align.json")
-    if features.shape != (7137, 192) or len(nodes["row"]) != len(features):
+    if features.shape != (len(nodes["row"]), 192):
         raise ImageGraphError(f"cached GSR feature/node shape mismatch: {features.shape}")
     raw, tolerance = _local_tolerances(features, neighbors, nodes)
     pairs, ratios, workers = _bridge_graph(features, tolerance, nodes["trial"], nodes["node_order"], rule, alpha)

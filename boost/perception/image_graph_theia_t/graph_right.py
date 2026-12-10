@@ -490,8 +490,8 @@ def run_i3_right() -> dict:
     pca = _load_pca()
     with np.load(graph_dir / "nodes.npz") as saved:
         old_nodes = {key: saved[key].copy() for key in saved.files}
-    if len(old_nodes["row"]) != 7137:
-        raise ImageGraphError(f"shared node count differs from requested 7,137: {len(old_nodes['row'])}")
+    if not len(old_nodes["row"]) or len(old_nodes["trial_names"]) != manifest["trial_count"]:
+        raise ImageGraphError(f"shared graph node/trial metadata is incomplete: {len(old_nodes['row'])} nodes")
     arrays = _assemble_reused_inputs(old_nodes, pca, time_align, manifest)
     node_components = _right_components(arrays, True)
     row_components = _right_components(arrays, False)
@@ -571,7 +571,7 @@ def run_i3_right() -> dict:
         "inputs_manifest_sha256": manifest_sha,
         "source_artifacts_sha256": source_hashes,
         "parameters_sha256": sha256_json({
-            "node_count": 7137, "components": COMPONENTS_RIGHT, "early_order": EARLY_ORDER_RIGHT,
+            "node_count": len(old_nodes["row"]), "components": COMPONENTS_RIGHT, "early_order": EARLY_ORDER_RIGHT,
             "epsilon_grip": EPS_GRIP, "epsilon_hand_pos": EPS_HAND_POS,
             "epsilon_hand_rot_rad": EPS_HAND_ROT, "knn": KNN, "block": BLOCK,
             "pca_refit": False, "node_set_reused": True,

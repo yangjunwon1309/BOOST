@@ -407,7 +407,7 @@ def _input_equality_check(theia_model, gc_model, device: torch.device,
         goal_rotation_diffs_deg.append(rotation_error)
         per_pair.append({
             "pair_id": int(pair["id"]), "trial": str(pair["trial"]),
-            "row": int(pair["_source_row"]), "max_abs_state_difference": state_diff,
+            "row": int(pair_row["_source_row"]), "max_abs_state_difference": state_diff,
             "gc_T_goal_position_difference_mm": position_error,
             "gc_T_goal_rotation_difference_deg": rotation_error,
         })

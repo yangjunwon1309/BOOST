@@ -48,9 +48,13 @@ def _inputs() -> list[Path]:
         ANALYSIS_ROOT / "report/apriltag_failure_files.json",
         ANALYSIS_ROOT / "report/gray_manifest_summary.json",
         ANALYSIS_ROOT / "report/gray_grasp_segments_summary.json",
+        ANALYSIS_ROOT / "grasp_rule/summary.json",
         ANALYSIS_ROOT / "report/orange_grasp_segments_validation.json",
         ANALYSIS_ROOT / "report/implementation_fix_notes.json",
         ANALYSIS_ROOT / "report/policy_v2/sim_data_real_input_diag.json",
+        ANALYSIS_ROOT / "report/policy_v2/bc_reuse.json",
+        ANALYSIS_ROOT / "report/policy_v2/sim_calib_comparison.json",
+        ANALYSIS_ROOT / "superseded/phase_thr2p7/phase_thr2p7_baseline.json",
         U1_ANALYSIS_SUMMARY, GATE_IMAGE,
         DERIVED_ROOT / "img_graph_theia_t/I1.done.json",
         DERIVED_ROOT / "img_graph_theia_t/I2.done.json",
@@ -181,6 +185,10 @@ def _build_report() -> str:
     eligibility = read_json(ANALYSIS_ROOT / "trial_eligibility.json")
     manifest_summary = read_json(ANALYSIS_ROOT / "report/gray_manifest_summary.json")
     grasp_summary = read_json(ANALYSIS_ROOT / "report/gray_grasp_segments_summary.json")
+    grasp_rule = read_json(ANALYSIS_ROOT / "grasp_rule/summary.json")
+    prior_baseline = read_json(ANALYSIS_ROOT / "superseded/phase_thr2p7/phase_thr2p7_baseline.json")
+    bc_reuse = read_json(ANALYSIS_ROOT / "report/policy_v2/bc_reuse.json")
+    sim_calib_comparison = read_json(ANALYSIS_ROOT / "report/policy_v2/sim_calib_comparison.json")
     failed_apriltag = read_json(ANALYSIS_ROOT / "report/apriltag_failure_files.json")
     implementation_fix_notes_path = ANALYSIS_ROOT / "report/implementation_fix_notes.json"
     try:
@@ -240,6 +248,52 @@ def _build_report() -> str:
         [item["head_crop_pixel_mean_abs_difference"] for item in real_input_diag["pairs"]],
         dtype=np.float64,
     )
+    grasp_dist_rows = []
+    for label, key in (("fixed 2.7 (previous)", "previous_fixed_2p7"),
+                       ("trial relative midpoint", "trial_relative_mid")):
+        item = grasp_rule[key]
+        grasp_dist_rows.append([
+            label, item["total_segment_count"],
+            item["per_trial_segment_count_distribution"],
+            item["right_hand_segment_count_distribution"],
+        ])
+    old_eval = prior_baseline["held_out_100k"]
+    new_eval_100k = {
+        "bc": evaluation["bc"]["100000"]["five_row_future_by_decision_phase"],
+        "gc_abs": evaluation["gc_abs"]["100000"]["policy_goal"]["by_phase"],
+    }
+    threshold_eval_rows = []
+    for phase in ("0", "1", "2"):
+        old_bc, new_bc = old_eval["bc"][phase], new_eval_100k["bc"][phase]
+        for label, old_key, new_key in (
+            ("BC arm RMSE rad", "arm_rmse_rad", "right_arm_rmse_rad_mean"),
+            ("BC grip RMSE rad", "grip_rmse_rad", "dex1_gripper_rmse_rad"),
+        ):
+            threshold_eval_rows.append([
+                label, phase, old_bc["rows"], old_bc[old_key], new_bc["count"], new_bc[new_key],
+            ])
+        old_gc, new_gc = old_eval["gc_abs"][phase], new_eval_100k["gc_abs"][phase]
+        for label, old_key, new_key, stat in (
+            ("GC abs position p50 mm", "position_p50_mm", "ee_target_position_error_mm", "p50"),
+            ("GC abs position p90 mm", "position_p90_mm", "ee_target_position_error_mm", "p90"),
+            ("GC abs rotation p50 deg", "rotation_p50_deg", "ee_target_rotation_error_deg", "p50"),
+            ("GC abs rotation p90 deg", "rotation_p90_deg", "ee_target_rotation_error_deg", "p90"),
+            ("GC abs grip RMSE rad", "grip_rmse_rad", "gripper_goal_rmse_rad", None),
+            ("GC abs IK arm RMSE rad", "ik_arm_rmse_rad", "ik_goal_right_arm_rmse_rad_mean", None),
+            ("GC abs IK failure rate", "ik_failure_rate", "ik_failure_rate", None),
+        ):
+            value = new_gc[new_key][stat] if stat is not None else new_gc[new_key]
+            threshold_eval_rows.append([
+                label, phase, old_gc["rows"], old_gc[old_key], new_gc["count"], value,
+            ])
+    old_dual = prior_baseline["dual_nolw_a1_5_graph"]
+    new_dual = next(row for row in graph_nodes if row[0] == "dual′ α=1.5")
+    dual_threshold_rows = [
+        ["fixed 2.7", old_dual["cross_trial_bridges"], old_dual["same_trial_bridges"],
+         old_dual["phase_bridges"], old_dual["C_lt_C_own_fraction"], old_dual["phase_match_fraction"],
+         old_dual["error_fraction"]],
+        ["trial relative", new_dual[2], new_dual[3], new_dual[6], new_dual[8], new_dual[10], new_dual[13]],
+    ]
     orange_rows = [
         ["101 trials", "EXPECTED_TRIAL_COUNT from dataset_config; orange remains 101; gray uses present trials with at least 120 data.csv frames"],
         ["91/10", "split.json train/held-out lengths; orange rule random10_seed0"],
@@ -269,6 +323,21 @@ def _build_report() -> str:
         f"U1: {u1['trial_count']} eligible trials; rotated={u1['rotated_count']}; already rotated before resume={u1['skipped_after_count']}; pixel-check max difference={u1['pixel_check_max_abs_difference']} (limit 2).",
         f"Tag-free inputs manifest: {manifest_summary['trial_count']} trials, required={manifest_summary['required_files']}; P0 tag processing and P1/P2/P4 object association were not run.",
         f"Grasp segments: {grasp_summary['trial_count']} trials and {grasp_summary['segment_count']} segments from gripper command only; orange comparison {grasp_summary['orange_validation_summary_sha256']}.",
+        "",
+        "## Previous 2.7 threshold comparison",
+        "",
+        "The segment distribution below compares the preserved fixed-2.7 run with the trial-relative midpoint rerun. The align′ head now reports the eligible train-trial count from its phase-coordinate selection. The graph table below includes the rebuilt dual′ α=1.5 result.",
+        "",
+        _table(["Grasp rule", "Total segments", "Segments per trial", "Right-hand segments per trial"], grasp_dist_rows),
+        "",
+        f"Align′ eligible training trials: previous fixed 2.7 = {prior_baseline['head_eligible_train_trial_count']}; rebuilt trial-relative = {head['phase_coordinate']['eligible_train_trial_count']} (train split only). BC reuse: {bc_reuse['decision']} ({bc_reuse.get('reason', 'array hash comparison')}).",
+        "",
+        _table(["Grasp rule", "Cross-trial bridges", "Same-trial bridges", "Phase bridges", "C<C_own", "Phase match", "Error fraction"], dual_threshold_rows),
+        "",
+        _table(["Held-out metric (100k)", "Phase", "Fixed 2.7 rows", "Fixed 2.7", "Trial relative rows", "Trial relative"], threshold_eval_rows),
+        "",
+        f"sim_calib fitted-parameter arrays equal the fixed-2.7 run: {sim_calib_comparison['fitted_parameter_arrays_equal']}; maximum absolute difference={sim_calib_comparison['max_abs_difference']:.8g}. Whole params.npz array equality={sim_calib_comparison['all_arrays_equal']}; changed keys={sim_calib_comparison['changed_keys']} (provenance only={sim_calib_comparison['changed_keys_are_provenance_only']}).",
+        "",
         f"The failed AprilTag re-extraction created {failed_apriltag['trial_apriltag_head_offline_csv_count']} trial CSV files; none were deleted.",
         "",
         f"![Gray head orientation and left-eye crop gate]({asset_link})",

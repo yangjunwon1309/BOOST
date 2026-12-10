@@ -27,6 +27,7 @@ class DatasetSettings:
     expected_trial_count: int
     held_out_rule: str
     required_files: tuple[str, ...]
+    grasp_rule: str
 
 
 _DATASETS = {
@@ -42,6 +43,7 @@ _DATASETS = {
         required_files=("data.csv", "summary.json", "apriltag_head_offline.csv",
                        "apriltag_head_offline_upright.csv", "apriltag.csv",
                        "images_index.csv", "images"),
+        grasp_rule="fixed_2p7",
     ),
     "gray": DatasetSettings(
         name="gray",
@@ -53,6 +55,7 @@ _DATASETS = {
         expected_trial_count=110,
         held_out_rule="stratified10_seed0",
         required_files=("data.csv", "summary.json", "images_index.csv", "images"),
+        grasp_rule="trial_relative_mid",
     ),
 }
 
@@ -78,6 +81,7 @@ PARCEL_NAME = SETTINGS.parcel_name
 BASE_EXPECTED_TRIAL_COUNT = SETTINGS.expected_trial_count
 HELD_OUT_RULE = SETTINGS.held_out_rule
 REQUIRED_FILES = SETTINGS.required_files
+GRASP_RULE = SETTINGS.grasp_rule
 TRIAL_GRADES_PATH = DERIVED_ROOT / "trial_grades.json"
 GRAY_ELIGIBILITY_PATH = DERIVED_ROOT / "report/gray_trial_eligibility.json"
 ANALYSIS_ROOT = (
@@ -132,6 +136,7 @@ def shell_exports() -> str:
         "ANALYSIS_ROOT": str(ANALYSIS_ROOT),
         "HELD_OUT_RULE": HELD_OUT_RULE,
         "REQUIRED_FILES": ",".join(REQUIRED_FILES),
+        "GRASP_RULE": GRASP_RULE,
         "GRAY_ELIGIBILITY_PATH": str(GRAY_ELIGIBILITY_PATH),
     }
     return "\n".join(f"export {key}={shlex.quote(value)}" for key, value in values.items())
@@ -158,6 +163,7 @@ if __name__ == "__main__":
                     ("ANALYSIS_ROOT", ANALYSIS_ROOT),
                     ("HELD_OUT_RULE", HELD_OUT_RULE),
                     ("REQUIRED_FILES", ",".join(REQUIRED_FILES)),
+                    ("GRASP_RULE", GRASP_RULE),
                     ("GRAY_ELIGIBILITY_PATH", GRAY_ELIGIBILITY_PATH),
                 )
             )

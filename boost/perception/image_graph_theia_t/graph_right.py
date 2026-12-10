@@ -477,7 +477,11 @@ def run_i3_right() -> dict:
     manifest, manifest_sha = load_inputs_manifest()
     root = OUTPUT_ROOT
     graph_dir, right_dir = root / "graph", root / "graph_right"
-    if right_dir.exists():
+    if right_dir.exists() and not right_dir.is_dir():
+        raise ImageGraphError(f"graph_right output path is not a directory: {right_dir}")
+    if right_dir.is_dir() and not any(right_dir.iterdir()):
+        right_dir.rmdir()
+    elif right_dir.exists():
         raise ImageGraphError(f"graph_right output already exists; refusing overwrite: {right_dir}")
     for name in ("I1.done.json", "I2.done.json", "I3.done.json"):
         if not (root / name).is_file():

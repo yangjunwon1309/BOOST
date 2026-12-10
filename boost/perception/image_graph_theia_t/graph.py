@@ -704,6 +704,10 @@ def run_i3() -> dict:
         with done.open(encoding="utf-8") as stream: saved=json.load(stream)
         if saved.get("signature")!=signature or any(not p.is_file() for p in expected): raise ImageGraphError("I3 done marker invalid or output missing")
         return {**saved["result"],"skipped":True}
+    if graph_dir.exists() and not graph_dir.is_dir():
+        raise ImageGraphError(f"graph output path is not a directory: {graph_dir}")
+    if graph_dir.is_dir() and not any(graph_dir.iterdir()):
+        graph_dir.rmdir()
     if graph_dir.exists():
         missing=[str(path) for path in graph_outputs if not path.is_file()]
         # Existing output files are retained; only the missing montage/done work is resumed.

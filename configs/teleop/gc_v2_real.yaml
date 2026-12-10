@@ -1,0 +1,15 @@
+plan_endpoint: tcp://127.0.0.1:5571
+feedback_endpoint: tcp://127.0.0.1:5572
+camera_max_age_ms: 100
+camera_skew_ms: 40
+state_max_age_ms: 40
+decision_deadline_ms: 175
+max_tracking_error_rad: 0.12
+max_velocity_rad_s: 0.35
+max_acceleration_rad_s2: 2.0
+joint_margin_rad: 0.02
+grip_close_rad: 2.4
+grip_open_rad: 3.0
+grip_confirm_decisions: 2
+# Supply a separately reviewed pelvis-frame workspace profile for live mode.
+workspace: null

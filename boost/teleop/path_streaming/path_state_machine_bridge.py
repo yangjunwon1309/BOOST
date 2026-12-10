@@ -64,6 +64,7 @@ from boost.io.path_transport.path_schema import (
     qp_none_reference,
     qp_sample_reference,
 )
+from boost.teleop.path_streaming.gc_v2_control import PolicyGate, load_config as load_gc_config
 from boost.io.path_transport.zmq_bus import pack_topic, unpack_topic
 from boost.control.arm.path_planning.unitree_arm_nonlinear_ik import UnitreeG1ArmNonlinearIK
 from boost.teleop.path_core.references.damped_se3 import DampedSE3Reference, so3_log
@@ -132,6 +133,8 @@ def rotation_matrix_to_quaternion_wxyz(rotation: np.ndarray) -> np.ndarray:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", choices=sorted(VALID_STATES), default="teleop")
+    parser.add_argument("--gc-v2-config", type=Path,
+                        help="Enable GC mode with explicit terminal arming; start with command ownership released.")
     parser.add_argument("--fps", type=float, default=50.0)
     parser.add_argument(
         "--reference-config",
@@ -491,7 +494,7 @@ class TerminalKeyInput:
         key = sys.stdin.read(1)
         if key == "\x03":
             raise KeyboardInterrupt
-        return self.KEY_TO_COMMAND.get(key.lower())
+        return self.KEY_TO_COMMAND.get(key.lower(), key.lower() if key.lower() in {"g", "x"} else None)
 
 
 class DirectLcmRobotStateSubscriber:
@@ -1023,6 +1026,15 @@ def target_arm_prior_from_ik(
 
 def main() -> int:
     args = parse_args()
+    gc_config = None
+    if args.gc_v2_config:
+        if os.environ.get("BOOST_ALLOW_HARDWARE_CONTROL") != "1" or not sys.stdin.isatty() or args.no_keyboard:
+            raise ValueError("GC PATH requires an interactive terminal and BOOST_ALLOW_HARDWARE_CONTROL=1")
+        if not args.direct_lcm_state or args.auto_arm_xr_tracking or args.end_effector_model != "dex1":
+            raise ValueError("GC PATH requires direct G1 telemetry, manual enable and the Dex1 model")
+        gc_config = load_gc_config(args.gc_v2_config)
+        if not gc_config["workspace"]:
+            raise ValueError("GC PATH requires a surveyed workspace configuration")
     if not 0.0 <= float(args.shared_position_alpha) <= 1.0:
         raise ValueError("--shared-position-alpha must be within [0, 1]")
     hand_axis_local_override = args.hand_axis_local is not None
@@ -1090,6 +1102,10 @@ def main() -> int:
         if args.direct_lcm_state
         else None
     )
+    gc_gate = PolicyGate(ctx, gc_config) if gc_config else None
+    last_sent_grips = None
+    gc_state_counter = None
+    gc_state_rx_us = 0
 
     qp = ctx.socket(zmq.PUB)
     qp.setsockopt(zmq.SNDHWM, 2)
@@ -1770,6 +1786,8 @@ def main() -> int:
     log(f"QP reference gate initial state: {'ON' if qp_reference_enabled else 'OFF'}")
     log("PATH publishes arm joints only; DreamWaQ owns base, legs, and waist")
 
+    if gc_gate is not None:
+        log("GC controls: g=enable policy, x=release arm ownership, r=manual XR, q=quit")
     next_deadline = time.monotonic()
     try:
         while True:
@@ -1964,6 +1982,9 @@ def main() -> int:
                     latest_robot_base_accel = lcm_state.base_accel.copy()
                     latest_robot_base_gyro = lcm_state.base_gyro.copy()
                     latest_robot_state_us = int(lcm_state_received_us)
+                    if lcm_state.lowstate_sequence != gc_state_counter:
+                        gc_state_counter = lcm_state.lowstate_sequence
+                        gc_state_rx_us = int(lcm_state_received_us)
 
             if latest_robot_q is not None and not xr_reference_initialized:
                 initial_left_tf, initial_right_tf = (
@@ -2011,7 +2032,31 @@ def main() -> int:
                 pass
 
             keyboard_command = keyboard.poll_command()
-            if keyboard_command == TerminalKeyInput.START:
+            if gc_gate is not None and keyboard_command == "g":
+                if gc_gate.mode != "policy":
+                    try:
+                        age = now_us() - gc_state_rx_us
+                        if (latest_robot_q is None or not np.isfinite(latest_robot_q).all()
+                                or not 0 <= age <= gc_config["state_max_age_ms"] * 1000):
+                            raise ValueError("G1 joint state stale")
+                        gc_gate.arm(latest_robot_q, latest_robot_base_quat, time.monotonic_ns(), last_sent_grips)
+                        set_pico_tracking_armed(False, "terminal g")
+                        log("GC policy enabled")
+                    except ValueError as exc:
+                        log(f"GC enable rejected: {exc}")
+            elif gc_gate is not None and keyboard_command in {"x", TerminalKeyInput.QUIT}:
+                gc_gate.stop("operator stop")
+                log("GC arm ownership released")
+                if keyboard_command == TerminalKeyInput.QUIT:
+                    if recording_active:
+                        publish_record_toggle()
+                    break
+                set_pico_tracking_armed(False, "terminal x")
+            elif gc_gate is not None and keyboard_command == TerminalKeyInput.START and gc_gate.mode == "policy":
+                log("Press x to release GC, then r to start manual XR")
+            elif keyboard_command == TerminalKeyInput.START:
+                if gc_gate is not None:
+                    gc_gate.mode = "manual"
                 if current_state != "teleop":
                     apply_state_request("teleop", "terminal r", tick_us)
                 if pico_tracking_armed:
@@ -2129,7 +2174,19 @@ def main() -> int:
             # not retain an old command: a stale visual marker looks like a
             # tracking error to the operator.
             control_visual_hands: dict[str, dict] = {}
-            if latest_robot_q is not None and current_state in {"teleop", "intention"}:
+            gc_q = None
+            if gc_gate is not None:
+                before = gc_gate.mode
+                gc_q = gc_gate.tick(latest_robot_q, latest_robot_base_quat, latest_robot_base_gyro,
+                                    now_us() - gc_state_rx_us, time.monotonic_ns())
+                if before == "policy" and gc_gate.mode == "idle":
+                    log(f"GC arm ownership released: {gc_gate.fault}")
+            if gc_q is not None:
+                qp_payload = qp_sample_reference(
+                    gc_q, state=current_state, source="gc_v2", control_mode="gc_v2",
+                    feasible=True, timestamp_us=tick_us,
+                )
+            elif (gc_gate is None or gc_gate.mode == "manual") and latest_robot_q is not None and current_state in {"teleop", "intention"}:
                 if current_state == "teleop" and not pico_tracking_armed:
                     # Ease to FK(Q_READY); never send an arm command before the
                     # first fresh G1 state has initialized the SE(3) references.
@@ -2827,11 +2884,11 @@ def main() -> int:
             # Direct path: Thor owns *only* IPOPT arm q/dq/tau. DreamWaQ owns
             # the waist and legs; PATH sends no command for those joints.
             direct_command_sent = False
-            direct_left_grip = grasp_commanded["left"]
-            direct_right_grip = grasp_commanded["right"]
+            direct_left_grip = gc_gate.left_grip if gc_q is not None else grasp_commanded["left"]
+            direct_right_grip = gc_gate.right_grip if gc_q is not None else grasp_commanded["right"]
             if (
                 qp_payload is not None
-                and qp_payload.get("schema") == "path.ipopt_arm_reference.v1"
+                and (gc_q is not None or qp_payload.get("schema") == "path.ipopt_arm_reference.v1")
                 and bool(qp_payload.get("feasible", False))
                 and qp_payload.get("q_ref") is not None
             ):
@@ -2857,6 +2914,7 @@ def main() -> int:
                         ),
                     )
                     direct_command_sent = True
+                    last_sent_grips = (direct_left_grip, direct_right_grip)
                 except Exception as exc:
                     log(f"direct upper command publish failed: {exc}")
             if qp_payload is not None:
@@ -3118,6 +3176,8 @@ def main() -> int:
         shared_hand_pub.close()
         if direct_state is not None:
             direct_state.close()
+        if gc_gate is not None:
+            gc_gate.close()
         keyboard.close()
 
 

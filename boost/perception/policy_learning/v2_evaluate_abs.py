@@ -39,7 +39,7 @@ def _input_paths() -> list:
         DUAL_ROOT / "align/graph/D_raw.npy", DUAL_ROOT / "align/graph/D.npy",
         DUAL_ROOT / "align/graph/tau_kappa.json", DUAL_ROOT / "pca/graph/features.npy",
         DUAL_ROOT / "pca/graph/D_raw.npy", DUAL_ROOT / "pca/graph/D.npy",
-        DUAL_ROOT / "a1.5/graph/done.json", V2_ROOT / "bc.done.json",
+        DUAL_ROOT / "a1.5/graph/done.json", V2_ROOT / "bc_training.done.json",
         V2_ROOT / "gc_abs.done.json",
     ]
     paths.extend(V2_ROOT / "bc" / f"ema_{step}.pt" for step in CHECKPOINTS)

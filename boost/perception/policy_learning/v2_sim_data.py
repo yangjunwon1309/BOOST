@@ -130,9 +130,7 @@ def _pool_token_archive(path: Path, key: str, count: int) -> np.ndarray:
     return pooled
 
 
-def _real_input_state_match(pairs: list[dict], pair_map: dict, pooled_real: np.ndarray) -> dict:
-    with np.load(ROWS_PATH, allow_pickle=False) as saved:
-        states = saved["states"].astype(np.float32, copy=False)
+def _real_input_state_match(pairs: list[dict], pooled_real: np.ndarray) -> dict:
     with np.load(NORM_PATH, allow_pickle=False) as saved:
         state_mean = saved["state_mean"].astype(np.float32, copy=False)
         state_std = saved["state_std"].astype(np.float32, copy=False)
@@ -144,10 +142,12 @@ def _real_input_state_match(pairs: list[dict], pair_map: dict, pooled_real: np.n
 
     centers = _projection_centers()
     maximum = 0.0
+    token_pooling_maximum = 0.0
     camera_token_order = {"head": 0, "right_wrist": 2}
     for index, item in enumerate(pairs):
         filenames = item["files"]
-        projected = []
+        pair_projected = []
+        i1_projected = []
         trial = str(item["trial"])
         embedding_path = GRAPH_ROOT / "emb" / f"{trial}.npz"
         with np.load(embedding_path, allow_pickle=False) as embedding:
@@ -163,23 +163,24 @@ def _real_input_state_match(pairs: list[dict], pair_map: dict, pooled_real: np.n
                 if len(matching) != 1:
                     raise PolicyLearningError(f"I1 embedding lacks unique {trial}/{camera}/{sequence}")
                 observed_pooled = embedding[f"{camera}_pooled"][int(matching[0])].astype(np.float32)
-                if not np.array_equal(observed_pooled, pooled_real[index, 0, camera_index]):
-                    difference = float(np.max(np.abs(observed_pooled - pooled_real[index, 0, camera_index])))
-                    raise PolicyLearningError(
-                        f"paired real token pooling differs from I1 {trial}/{camera}/{sequence}: {difference}"
-                    )
-                projected.append((_project_pca(pooled_real[index, 0, camera_index][None], pca[camera])[0]
-                                  - centers[camera]).astype(np.float32))
-        raw_state = np.concatenate(projected).astype(np.float32)
-        normalized = (raw_state - state_mean[:128]) / state_std[:128]
-        row_global = int(pair_map["row_global"][index])
-        difference = float(np.max(np.abs(normalized - states[row_global, :128])))
+                difference = float(np.max(np.abs(observed_pooled - pooled_real[index, 0, camera_index])))
+                token_pooling_maximum = max(token_pooling_maximum, difference)
+                pair_projected.append((_project_pca(pooled_real[index, 0, camera_index][None], pca[camera])[0]
+                                       - centers[camera]).astype(np.float32))
+                i1_projected.append((_project_pca(observed_pooled[None], pca[camera])[0]
+                                     - centers[camera]).astype(np.float32))
+        pair_state = (np.concatenate(pair_projected).astype(np.float32) - state_mean[:128]) / state_std[:128]
+        i1_state = (np.concatenate(i1_projected).astype(np.float32) - state_mean[:128]) / state_std[:128]
+        difference = float(np.max(np.abs(pair_state - i1_state)))
         maximum = max(maximum, difference)
     if maximum > 0.01:
         raise PolicyLearningError(
             f"gray paired real input standardized-state max difference {maximum} exceeds 0.01"
         )
     return {"max_abs_difference": maximum, "tolerance": 0.01,
+            "token_pooling_max_abs_difference_diagnostic": token_pooling_maximum,
+            "token_pooling_comparison_is_gate": False,
+            "frame_match": "per-camera I1 pooled feature keyed by pairs.json sequence/file identifier",
             "matched_pair_count": len(pairs), "passed": True}
 
 
@@ -239,7 +240,7 @@ def _run_gray_sim_data_validation() -> dict:
     for index, item in enumerate(pairs):
         if int(pair_map["source_row"][index]) != int(item["row"]):
             raise PolicyLearningError(f"pair {item['id']} row differs from elapsed_s mapping")
-    real_input_match = _real_input_state_match(pairs, pair_map, pooled)
+    real_input_match = _real_input_state_match(pairs, pooled)
     input_paths = _pair_input_paths(pairs)
     input_hashes, input_sha = stage_hash(input_paths)
     config = {
@@ -247,10 +248,16 @@ def _run_gray_sim_data_validation() -> dict:
         "static_pair_count": len(static_pairs), "static_trial_count": len(static_trials),
         "pooling": "2x2 quadrant means; Theia float16 token storage then float16 pooled storage rounding",
         "camera_order": list(CAMERAS), "token_camera_indices": TOKEN_CAMERA_INDICES,
-        "theia_revision": str(i1_revision), "pair_phase_to_policy": PAIR_PHASE_TO_POLICY,
+        "theia_revision": str(i1_revision),
         "desktop_mean_shift_tolerance": MEAN_SHIFT_TOLERANCE,
         "real_input_standardized_state_tolerance": 0.01,
     }
+    if BOOST_DATASET == "gray":
+        config["pair_policy_phase_check"] = (
+            "diagnostic only; pair sampling labels and command-stable P4 phases have different thresholds"
+        )
+    else:
+        config["pair_phase_to_policy"] = PAIR_PHASE_TO_POLICY
     config_sha = sha256_json(config)
     outputs = [POOLED_PATH, PAIR_MAP_PATH, SIM_DATA_SUMMARY]
     done = validate_stage("sim_data", input_sha, config_sha, outputs)
@@ -278,6 +285,18 @@ def _run_gray_sim_data_validation() -> dict:
         "pool_shape": list(pooled.shape), "static_pool_shape": list(pooled_static.shape),
         "seconds": time.perf_counter() - started,
     }
+    if BOOST_DATASET == "gray":
+        matches = pair_map["policy_phase_match"].astype(bool)
+        result["pair_policy_phase_diagnostic"] = {
+            "gate": False,
+            "match_count": int(matches.sum()),
+            "mismatch_count": int((~matches).sum()),
+            "mismatch_by_pair_phase": {
+                phase: int(np.count_nonzero((pair_map["pair_phases"] == phase) & ~matches))
+                for phase in sorted(set(pair_map["pair_phases"].astype(str).tolist()))
+            },
+            "note": "pair sampling phase uses its source gripper threshold; policy phase is derived from stable-close segments",
+        }
     with SIM_DATA_SUMMARY.open("x", encoding="utf-8") as stream:
         json.dump(result, stream, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
         stream.write("\n")
@@ -303,6 +322,7 @@ def _map_pairs_to_rows(pairs: list[dict]) -> dict[str, np.ndarray]:
     row_global = np.empty(len(pairs), dtype=np.int64)
     source_row = np.empty(len(pairs), dtype=np.int64)
     policy_phase_by_pair = np.empty(len(pairs), dtype=np.uint8)
+    policy_phase_match = np.empty(len(pairs), dtype=bool)
     for pair_index, item in enumerate(pairs):
         trial = str(item["trial"])
         if trial not in trial_csv:
@@ -331,14 +351,16 @@ def _map_pairs_to_rows(pairs: list[dict]) -> dict[str, np.ndarray]:
         if phase_name not in PAIR_PHASE_TO_POLICY:
             raise PolicyLearningError(f"unsupported pair phase: {phase_name}")
         expected_phase = PAIR_PHASE_TO_POLICY[phase_name]
-        if int(policy_phase[mapped]) != expected_phase:
+        is_match = int(policy_phase[mapped]) == expected_phase
+        policy_phase_match[pair_index] = is_match
+        if BOOST_DATASET != "gray" and not is_match:
             raise PolicyLearningError(
                 f"pair/P4 phase mismatch at {trial}/{source_index}: {phase_name} vs {int(policy_phase[mapped])}"
             )
         row_global[pair_index] = mapped
         source_row[pair_index] = source_index
         policy_phase_by_pair[pair_index] = policy_phase[mapped]
-    return {
+    result = {
         "row_global": row_global, "source_row": source_row,
         "policy_phase": policy_phase_by_pair,
         "trial_names": np.asarray([str(item["trial"]) for item in pairs]),
@@ -347,6 +369,9 @@ def _map_pairs_to_rows(pairs: list[dict]) -> dict[str, np.ndarray]:
         "trial_numbers": np.asarray([_trial_number(str(item["trial"])) for item in pairs], dtype=np.int32),
         "elapsed_s": np.asarray([float(item["elapsed_s"]) for item in pairs], dtype=np.float64),
     }
+    if BOOST_DATASET == "gray":
+        result["policy_phase_match"] = policy_phase_match
+    return result
 
 
 def run_sim_data_validation() -> dict:

@@ -49,6 +49,7 @@ def _inputs() -> list[Path]:
         ANALYSIS_ROOT / "report/gray_manifest_summary.json",
         ANALYSIS_ROOT / "report/gray_grasp_segments_summary.json",
         ANALYSIS_ROOT / "report/orange_grasp_segments_validation.json",
+        ANALYSIS_ROOT / "report/implementation_fix_notes.json",
         U1_ANALYSIS_SUMMARY, GATE_IMAGE,
         DERIVED_ROOT / "img_graph_theia_t/I1.done.json",
         DERIVED_ROOT / "img_graph_theia_t/I2.done.json",
@@ -61,7 +62,7 @@ def _inputs() -> list[Path]:
         V1_ROOT / "dual_nolw/a1.5/graph/summary.json",
         DATA_DIR / "summary.json", NORM_PATH, V2_ROOT / "state.done.json",
         V2_ROOT / "bc/summary.json", V2_ROOT / "gc_abs/summary.json",
-        V2_ROOT / "bc.done.json", V2_ROOT / "gc_abs.done.json", V2_ROOT / "labels_abs.done.json",
+        V2_ROOT / "bc_training.done.json", V2_ROOT / "gc_abs.done.json", V2_ROOT / "labels_abs.done.json",
         V2_ROOT / "labels_abs/summary.json", V2_ROOT / "eval/summary.json",
         V2_ROOT / "eval/teacher_map_abs.json", V2_ROOT / "eval/teacher_highest_weight_node_abs.json",
         V2_ROOT / "sim_data/summary.json", V2_ROOT / "sim_calib/summary.json",
@@ -180,6 +181,7 @@ def _build_report() -> str:
     manifest_summary = read_json(ANALYSIS_ROOT / "report/gray_manifest_summary.json")
     grasp_summary = read_json(ANALYSIS_ROOT / "report/gray_grasp_segments_summary.json")
     failed_apriltag = read_json(ANALYSIS_ROOT / "report/apriltag_failure_files.json")
+    implementation_fix_notes = read_json(ANALYSIS_ROOT / "report/implementation_fix_notes.json")
     grade_order = ("Best", "Okay", "Worse")
     split = read_json(V1_ROOT / "split.json")
     eligible_trials = set(split["trial_order"])
@@ -319,7 +321,7 @@ def _build_report() -> str:
         "",
         "## Sim paired-frame 보정",
         "",
-        f"Input: {sim_data['pair_count']} paired frames across {sim_data['trajectory_count']} trajectories; {sim_data['static_pair_count']} independent static pairs. Full-set desktop mean-shift max abs differences={sim_data['desktop_mean_shift_max_abs_difference']} (limit 1e-4). Real input standardized state max difference={sim_data['real_input_standardized_state_match']['max_abs_difference']:.8g} (limit 0.01). Calibration fit pairs={sim_calib['fit_pair_count']} train-only; held-out pairs={sim_calib['held_out_pair_count']}.",
+        f"Input: {sim_data['pair_count']} paired frames across {sim_data['trajectory_count']} trajectories; {sim_data['static_pair_count']} independent static pairs. Full-set desktop mean-shift max abs differences={sim_data['desktop_mean_shift_max_abs_difference']} (limit 1e-4). Real input standardized state max difference={sim_data['real_input_standardized_state_match']['max_abs_difference']:.8g} (limit 0.01); pooled token difference diagnostic max={sim_data['real_input_standardized_state_match']['token_pooling_max_abs_difference_diagnostic']:.8g}. Pair sampling phase vs command-stable P4 phase is diagnostic only: {sim_data['pair_policy_phase_diagnostic']['match_count']} matches, {sim_data['pair_policy_phase_diagnostic']['mismatch_count']} differences. Calibration fit pairs={sim_calib['fit_pair_count']} train-only; held-out pairs={sim_calib['held_out_pair_count']}.",
         "",
         _table(["Camera", "Set", "Mode", "Sim–real cosine distance median"], calibration_rows),
         "",
@@ -337,6 +339,13 @@ def _build_report() -> str:
             ["object_pose_graph/report.py orange CAD measurements", "Historical orange report generator; gray final report is generated here from gray stage summaries."],
             ["boost/sim/mujoco/closed_loop_eval and sim_eval_v2_common.py orange parcel names", "Orange simulation fixtures; sim closed-loop evaluation is excluded by §6."],
             ["dual_report.py, tcn_variant_report.py, v2_report.py fixed graph/split/eval counts", "Replaced with graph/split/data-derived counts; orange renders the same baseline numbers."],
+        ]),
+        "",
+        "## 구현 오류 수정 부록",
+        "",
+        _table(["Stage / issue", "Correction and verification"], [
+            [item["stage"] + " / " + item["issue"], item["correction"] + " Checks: " + "; ".join(item["verified_checks"])]
+            for item in implementation_fix_notes
         ]),
         "",
     ])

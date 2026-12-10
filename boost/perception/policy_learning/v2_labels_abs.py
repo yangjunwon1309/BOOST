@@ -523,6 +523,8 @@ def run_v2_labels_abs() -> dict:
         raise PolicyLearningError("policy_v2 norm.npz is missing ten-dimensional abs_mean/abs_std")
     with np.load(V1_ROOT / "graph_train/nodes.npz", allow_pickle=False) as saved:
         nodes = {name: saved[name].copy() for name in saved.files}
+    graph_train_summary = read_json(V1_ROOT / "graph_train/tau_kappa.json")
+    graph_train_node_count = int(graph_train_summary["result"]["node_count"])
     a_nodes = np.load(V1_ROOT / "dual_nolw/align/graph/features.npy", allow_pickle=False).astype(np.float32, copy=False)
     a_rows = np.load(V1_ROOT / "dual_nolw/align/features_rows.npy", mmap_mode="r", allow_pickle=False)
     a_raw = np.load(V1_ROOT / "dual_nolw/align/graph/D_raw.npy", allow_pickle=False).astype(np.float32, copy=False)
@@ -540,8 +542,18 @@ def run_v2_labels_abs() -> dict:
         raise PolicyLearningError("v2 labels split counts differ from EXPECTED_TRIAL_COUNT")
     names = rows["trial_names"].astype(str).tolist()
     train_names = nodes["trial_names"].astype(str).tolist()
-    if len(nodes["row"]) != len(train_names) or set(train_names) != set(split["train_trials"]):
-        raise PolicyLearningError("v2 labels graph nodes differ from graph_train/nodes.npz or split.json")
+    node_count = len(nodes["row"])
+    if node_count != graph_train_node_count:
+        raise PolicyLearningError(
+            f"v2 labels graph node count differs from graph_train summary: "
+            f"nodes.npz={node_count}, graph_train={graph_train_node_count}"
+        )
+    node_trial_ids = np.asarray(nodes["trial"], dtype=np.int64)
+    if (node_trial_ids.shape != (node_count,) or np.any(node_trial_ids < 0)
+            or np.any(node_trial_ids >= len(train_names))):
+        raise PolicyLearningError("v2 labels node trial indices fall outside trial_names range")
+    if set(train_names) != set(split["train_trials"]):
+        raise PolicyLearningError("v2 labels node trial-name set differs from split train trials")
     train_local = {name: index for index, name in enumerate(train_names)}
     train_mask = rows["train_mask"].astype(bool)
     train_rows = np.flatnonzero(train_mask)

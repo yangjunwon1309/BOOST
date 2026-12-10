@@ -76,8 +76,25 @@ def training_absolute_stats(rows: dict) -> tuple[np.ndarray, np.ndarray, dict]:
 def node_absolute_targets(rows: dict, nodes: dict) -> tuple[np.ndarray, dict]:
     """Compute and hard-check node pose+grip targets from relative graph labels."""
     source_global = np.asarray(nodes["source_global_node_id"], dtype=np.int64)
-    node_trial = np.asarray(nodes["trial"], dtype=np.int32)
+    node_trial_local = np.asarray(nodes["trial"], dtype=np.int32)
     node_row = np.asarray(nodes["row"], dtype=np.int64)
+    if (source_global.shape != node_row.shape or node_trial_local.shape != node_row.shape
+            or np.any(source_global < 0) or np.any(source_global >= len(rows["node_row"]))):
+        raise PolicyLearningError("graph node source IDs or trial/row arrays have invalid shapes or ranges")
+    graph_trial_names = np.asarray(nodes["trial_names"]).astype(str)
+    data_trial_names = np.asarray(rows["trial_names"]).astype(str)
+    if np.any(node_trial_local < 0) or np.any(node_trial_local >= len(graph_trial_names)):
+        raise PolicyLearningError("graph node trial index falls outside graph trial_names")
+    data_trial_lookup = {name: index for index, name in enumerate(data_trial_names)}
+    node_names = graph_trial_names[node_trial_local]
+    missing_names = sorted(set(node_names.tolist()) - set(data_trial_lookup))
+    if missing_names:
+        raise PolicyLearningError(f"graph node trial names are absent from policy data: {missing_names}")
+    node_trial = np.asarray([data_trial_lookup[name] for name in node_names], dtype=np.int32)
+    source_node_trial = np.asarray(rows["node_trial"], dtype=np.int32)[source_global]
+    source_node_row = np.asarray(rows["node_row"], dtype=np.int64)[source_global]
+    if not np.array_equal(node_trial, source_node_trial) or not np.array_equal(node_row, source_node_row):
+        raise PolicyLearningError("graph node trial/row mapping differs from policy data source nodes")
     node_p = np.asarray(rows["node_hand_p"], dtype=np.float64)[source_global]
     node_r6 = np.asarray(rows["node_hand_r6"], dtype=np.float64)[source_global]
     node_z = np.asarray(rows["node_z_raw"], dtype=np.float64)[source_global]

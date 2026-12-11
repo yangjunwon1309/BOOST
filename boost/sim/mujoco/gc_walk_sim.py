@@ -50,6 +50,7 @@ from boost.sim.mujoco.unitree_sdk2py_bridge import UnitreeSdk2Bridge
 PHYSICS_DT = 0.002
 STEPS_PER_CYCLE = 20
 DEFAULT_ENDPOINT = "tcp://127.0.0.1:5591"
+GRAY_PARCEL_Y_STEP_M = 0.01
 
 
 def _joint_name(model: mujoco.MjModel, geom_id: int) -> str:
@@ -360,8 +361,17 @@ def run(args, repo_root: Path) -> int:
 
     viewer = None
     if not args.headless:
+        gray_parcel_y_moves: list[float] = []
+
         def on_key(key: int):
             nonlocal reset_objects, nonnormal_warning
+            if scene == "gray" and mode in ("NORMAL", "HOLD"):
+                if key == glfw.KEY_J:
+                    gray_parcel_y_moves.append(-GRAY_PARCEL_Y_STEP_M)
+                    return
+                if key == glfw.KEY_L:
+                    gray_parcel_y_moves.append(GRAY_PARCEL_Y_STEP_M)
+                    return
             if mode == "NORMAL":
                 if key == glfw.KEY_F5:
                     reset_objects = True
@@ -373,6 +383,11 @@ def run(args, repo_root: Path) -> int:
         viewer = TeleopViewer(
             model, data, key_callback=on_key, camera_preview=bool(args.camera_preview),
         )
+        if scene == "gray":
+            print(
+                "[GC walk sim] gray parcel Y: J moves -Y 1 cm; L moves +Y 1 cm per press.",
+                flush=True,
+            )
 
     def set_control():
         nonlocal dreamwaq_target_q15, dreamwaq_mode_name, dreamwaq_mode, dreamwaq_next_time
@@ -582,6 +597,18 @@ def run(args, repo_root: Path) -> int:
                 reset_objects = False
                 scene_objects.reset(model, data)
                 print("[GC walk sim] F5 restored the parcel and object state.", flush=True)
+            if scene == "gray" and viewer is not None and gray_parcel_y_moves:
+                delta_y = float(sum(gray_parcel_y_moves))
+                gray_parcel_y_moves.clear()
+                if delta_y:
+                    parcel_y = EpisodeObjects.translate_gray_y(
+                        model, data, gray_flex_id, delta_y,
+                    )
+                    print(
+                        f"[GC walk sim] gray parcel Y {delta_y:+.3f} m; "
+                        f"center Y={parcel_y:+.4f} m.",
+                        flush=True,
+                    )
             events = dict(poller.poll(0))
             if socket in events and events[socket] & zmq.POLLIN:
                 frames = socket.recv_multipart()

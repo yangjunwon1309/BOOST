@@ -99,3 +99,26 @@ class EpisodeObjects:
         data.qvel[self._velocities] = self._initial_qvel
         data.qacc_warmstart[self._velocities] = 0
         mujoco.mj_forward(model, data)
+
+    @staticmethod
+    def translate_gray_y(
+        model: mujoco.MjModel, data: mujoco.MjData, flex_id: int, delta_y_m: float,
+    ) -> float:
+        """Translate every gray parcel flex node along world Y and return its center Y."""
+        if not np.isfinite(delta_y_m):
+            raise ValueError("gray parcel Y translation must be finite")
+        if flex_id < 0 or flex_id >= model.nflex:
+            raise ValueError(f"invalid gray parcel flex id: {flex_id}")
+        start = int(model.flex_vertadr[flex_id])
+        stop = start + int(model.flex_vertnum[flex_id])
+        node_bodies = model.flex_vertbodyid[start:stop]
+        if not len(node_bodies) or np.any(model.body_jntnum[node_bodies] < 3):
+            raise RuntimeError("gray parcel flex nodes must each have three slide joints")
+        joints = model.body_jntadr[node_bodies, None] + np.arange(3)
+        qpos = model.jnt_qposadr[joints]
+        dofs = model.jnt_dofadr[joints]
+        data.qpos[qpos[:, 1]] += float(delta_y_m)
+        data.qvel[dofs[:, 1]] = 0.0
+        data.qacc_warmstart[dofs[:, 1]] = 0.0
+        mujoco.mj_forward(model, data)
+        return float(np.mean(data.flexvert_xpos[start:stop, 1]))

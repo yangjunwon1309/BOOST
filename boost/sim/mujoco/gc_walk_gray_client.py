@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import cv2
 import json
 import math
 import os
@@ -25,6 +26,9 @@ import zmq
 from scipy.spatial.transform import Rotation
 
 from boost.perception.dataset_config import ANALYSIS_ROOT, DATA_ROOT
+from boost.perception.image_graph_theia_t.embedding import (
+    _prepare_image, _read_image_index, _safe_image_path,
+)
 from boost.perception.image_graph_theia_t.common import OUTPUT_ROOT as IMAGE_ROOT
 from boost.perception.image_graph_theia_t.embedding import load_theia_model
 from boost.perception.image_graph_theia_t.graph_right import _link_rows
@@ -33,6 +37,11 @@ from boost.perception.policy_learning.flow_model import ConditionalFlowVectorFie
 from boost.perception.policy_learning.ik import G1Dex1Model, RIGHT_ARM_JOINT_NAMES
 from boost.perception.policy_learning.v2_absolute import transform_from_absolute
 from boost.perception.policy_learning.v2_dataset import NORM_PATH, ROWS_PATH
+from boost.perception.policy_learning.gc_v2_inference import PolicyInference, project_camera
+from boost.perception.policy_learning.v3_common import BUNDLE_ROOT as V3_BUNDLE_ROOT, V3_ROOT as V3_POLICY_ROOT
+from boost.perception.policy_learning.v3_head import head_view, head_view_from_rgb
+from boost.perception.policy_learning.gray_real_bundle_v3 import verify_bundle
+from boost.perception.policy_learning.v2_absolute import absolute_pose_errors, transform_from_absolute
 from boost.perception.policy_learning.v2_runtime import (
     _load_norm, _state_from_pooled, gc_abs_act,
 )
@@ -57,6 +66,7 @@ V1_ROWS_PATH = V1_ROOT / "data/rows.npz"
 V1_NORM_PATH = V1_ROOT / "norm.npz"
 TIME_ALIGN_PATH = GRAPH_ROOT / "graph/time_align.json"
 GRASP_RULE_PATH = ANALYSIS_ROOT / "grasp_rule/summary.json"
+GRAY_V3_REPORT_PATH = Path(__file__).resolve().parents[3] / "docs/reports/boost_sim_gray_v3_walk.md"
 DECISION_CYCLES = 5
 PHYSICS_STEPS_PER_CYCLE = 20
 LIFT_THRESHOLD_M = 0.03
@@ -145,6 +155,7 @@ def _gray_input_equality_check() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         timestamp = int(rows["row_times_ns"][global_row])
         trial_root = DATA_ROOT / trial
         pooled_obs: dict[str, np.ndarray] = {}
+        linked_sequences: dict[str, int] = {}
         for camera, obs_key in (("head", "head_pooled"), ("right_wrist", "right_wrist_pooled")):
             path = IMAGE_ROOT / "emb" / f"{trial}.npz"
             with np.load(path, allow_pickle=False) as saved:
@@ -158,7 +169,17 @@ def _gray_input_equality_check() -> tuple[dict[str, Any], list[dict[str, Any]]]:
                 if not bool(valid[0]):
                     raise RuntimeError(f"gray row has no aligned {camera} embedding: {trial}/{row_id}")
                 lookup = {int(value): index for index, value in enumerate(sequence_values)}
-                pooled_obs[obs_key] = pooled_values[lookup[int(sequence[0])]].copy()
+                linked_sequence = int(sequence[0])
+                linked_sequences[camera] = linked_sequence
+                pooled_obs[obs_key] = pooled_values[lookup[linked_sequence]].copy()
+        image_entries = _read_image_index(trial_root / "images_index.csv")
+        image_paths = {}
+        for camera, sequence in linked_sequences.items():
+            entry = next((item for item in image_entries[camera]
+                          if int(item["frame_sequence"]) == sequence), None)
+            if entry is None:
+                raise RuntimeError(f"gray input check image index lacks {camera}/{sequence} in {trial}")
+            image_paths[camera] = str(_safe_image_path(trial_root, entry["image_file"]))
         proprio = rows["state_raw"][global_row, 128:].astype(np.float32, copy=True)
         observation = {**pooled_obs, "proprio": proprio}
         reproduced = _state_from_pooled(observation, norm, "raw")
@@ -177,6 +198,11 @@ def _gray_input_equality_check() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         samples.append({
             "row_index": int(global_row), "trial": trial, "row": row_id,
             "observation": observation,
+            "image_paths": image_paths,
+            "head_sequence": linked_sequences["head"],
+            "wrist_sequence": linked_sequences["right_wrist"],
+            "state_reference": rows["states"][global_row].astype(np.float32, copy=True),
+            "state_raw": rows["state_raw"][global_row].astype(np.float32, copy=True),
             "q_now29": rows["q29"][global_row].astype(np.float64),
             "zhat_raw": rows["zhat_raw"][global_row].astype(np.float32),
             "mprev": int(rows["mprev"][global_row]),
@@ -196,6 +222,153 @@ def _gray_input_equality_check() -> tuple[dict[str, Any], list[dict[str, Any]]]:
         "tolerance": 1e-5,
         "reference": str(V1_ROWS_PATH),
     }, samples)
+
+
+def _decode_head_views(payload: bytes, trial: str, sequence: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return the JPEG path and the upright RGB left-eye path used by the sim."""
+    from_jpeg = head_view(payload)
+    decoded = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if decoded is None or decoded.shape != (480, 1280, 3):
+        raise RuntimeError(f"cannot decode gray head JPEG {trial}/{sequence} as 1280x480 BGR")
+    left_eye_rgb = cv2.cvtColor(decoded[:, 640:1280], cv2.COLOR_BGR2RGB)
+    from_rgb = head_view_from_rgb(left_eye_rgb)
+    return from_jpeg, from_rgb
+
+
+def _v3_startup_checks(policy: PolicyInference, bundle: Path, norm: dict[str, np.ndarray],
+                       samples: list[dict[str, Any]]) -> dict[str, Any]:
+    identity_path = bundle / "identity.json"
+    identity = json.loads(identity_path.read_text(encoding="utf-8"))
+    identity_rows = identity.get("rows")
+    if not isinstance(identity_rows, list) or len(identity_rows) != 4:
+        raise RuntimeError(f"v3 identity.json must contain exactly four rows: {identity_path}")
+
+    view_equalities = []
+    real_path_rows = []
+    for item in identity_rows:
+        trial = str(item["trial"])
+        sequences = item["exact_training_sequences"]
+        trial_root = DATA_ROOT / trial
+        entries = _read_image_index(trial_root / "images_index.csv")
+        selected_paths = {}
+        for camera in ("head", "right_wrist"):
+            sequence = int(sequences[camera])
+            entry = next((row for row in entries[camera]
+                          if int(row["frame_sequence"]) == sequence), None)
+            if entry is None:
+                raise RuntimeError(f"identity image missing from index: {trial}/{camera}/{sequence}")
+            selected_paths[camera] = _safe_image_path(trial_root, entry["image_file"])
+            expected_hash = item["training_image_sha256"][camera]
+            actual_hash = _sha256(selected_paths[camera])
+            if actual_hash != expected_hash:
+                raise RuntimeError(
+                    f"identity source image hash differs: {trial}/{camera}/{sequence}"
+                )
+
+        head_payload = selected_paths["head"].read_bytes()
+        head_from_jpeg, head_from_rgb = _decode_head_views(
+            head_payload, trial, int(sequences["head"]),
+        )
+        equal = bool(np.array_equal(head_from_jpeg, head_from_rgb))
+        view_equalities.append({
+            "trial": trial, "sequence": int(sequences["head"]), "byte_equal": equal,
+            "max_abs_difference": int(np.max(np.abs(
+                head_from_jpeg.astype(np.int16) - head_from_rgb.astype(np.int16)
+            ))),
+        })
+
+        wrist_payload = selected_paths["right_wrist"].read_bytes()
+        wrist_bgr = cv2.imdecode(np.frombuffer(wrist_payload, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if wrist_bgr is None:
+            raise RuntimeError(f"cannot decode identity wrist JPEG: {trial}/{sequences['right_wrist']}")
+        wrist_rgb = _prepare_image(wrist_bgr, "right_wrist")
+        if wrist_rgb is None:
+            raise RuntimeError(f"identity wrist JPEG dimensions differ: {trial}/{sequences['right_wrist']}")
+        features = policy.encode_v3(head_from_rgb, wrist_rgb)
+        reference_input = item["reference"]
+        condition = policy.state(
+            features,
+            np.asarray(reference_input["proprio"], dtype=np.float32),
+        )
+        predicted = policy.predict_v3(
+            condition,
+            np.asarray(reference_input["previous"], dtype=np.float32),
+            bool(reference_input["valid"]),
+        )
+        reference = np.asarray(item["baseline_output"][policy.policy], dtype=np.float32)
+        if predicted.shape != (5, 10) or reference.shape != (5, 10):
+            raise RuntimeError(f"v3 identity output shape differs for {trial}: {predicted.shape}/{reference.shape}")
+        position_mm, rotation_deg = absolute_pose_errors(
+            predicted[0], reference[0, :3], reference[0, 3:9],
+        )
+        grip_error = float(abs(predicted[0, 9] - reference[0, 9]))
+        real_path_rows.append({
+            "trial": trial, "global_row": int(item["global_row"]),
+            "waypoint1_position_mm": float(position_mm),
+            "waypoint1_rotation_deg": float(rotation_deg),
+            "waypoint1_grip_abs_error_rad": grip_error,
+        })
+
+    v1_pass = len(view_equalities) == 4 and all(row["byte_equal"] for row in view_equalities)
+    position_max = max(row["waypoint1_position_mm"] for row in real_path_rows)
+    rotation_max = max(row["waypoint1_rotation_deg"] for row in real_path_rows)
+    grip_max = max(row["waypoint1_grip_abs_error_rad"] for row in real_path_rows)
+    v2_pass = position_max <= 1.0 and rotation_max <= 0.5 and grip_max <= 0.01
+
+    rest_errors = []
+    condition_errors = []
+    for sample in samples:
+        row_id = int(sample["row_index"])
+        observation = sample["observation"]
+        raw_rest = _state_from_pooled(observation, norm, "raw")[64:156]
+        row_rest = np.asarray(sample["state_reference"], dtype=np.float32)[64:156]
+        rest_errors.append(float(np.max(np.abs(raw_rest - row_rest))))
+
+        image_paths = sample["image_paths"]
+        head_payload = Path(image_paths["head"]).read_bytes()
+        head_jpeg_view, head_rgb_view = _decode_head_views(
+            head_payload, sample["trial"], int(sample["head_sequence"]),
+        )
+        if not np.array_equal(head_jpeg_view, head_rgb_view):
+            raise RuntimeError(f"V4 head view differs for train row {row_id}")
+        head_feature = policy.head_feature_v3(head_rgb_view)
+        wrist_pca = project_camera(
+            np.asarray(observation["right_wrist_pooled"], dtype=np.float32)[None],
+            policy.pca_right, policy.center_right,
+        )[0]
+        features = np.concatenate((head_feature, wrist_pca)).astype(np.float32)
+        proprio = np.asarray(sample["state_raw"][128:], dtype=np.float32)
+        policy_rest = policy.state(features, proprio)[128:]
+        condition_errors.append(float(np.max(np.abs(policy_rest - raw_rest))))
+
+    rest_max = max(rest_errors, default=0.0)
+    condition_max = max(condition_errors, default=0.0)
+    checks = {
+        "V1_head_view": {
+            "pass": bool(v1_pass), "rows_checked": len(view_equalities),
+            "rows": view_equalities, "criterion": "byte-for-byte equal",
+        },
+        "V2_real_path": {
+            "pass": bool(v2_pass), "policy": policy.policy, "rows_checked": len(real_path_rows),
+            "max_position_mm": position_max, "max_rotation_deg": rotation_max,
+            "max_grip_error_rad": grip_max,
+            "tolerance": {"position_mm": 1.0, "rotation_deg": 0.5, "grip_rad": 0.01},
+            "rows": real_path_rows,
+        },
+        "V3_sim_rest": {
+            "pass": rest_max <= 1e-5, "rows_checked": len(rest_errors),
+            "row_indices": [int(sample["row_index"]) for sample in samples],
+            "max_abs_difference": rest_max, "tolerance": 1e-5,
+        },
+        "V4_condition": {
+            "pass": condition_max <= 1e-5, "rows_checked": len(condition_errors),
+            "max_abs_difference": condition_max, "tolerance": 1e-5,
+        },
+    }
+    checks["pass"] = all(check["pass"] for key, check in checks.items() if key != "pass")
+    if not checks["pass"]:
+        raise RuntimeError(f"gray v3 startup checks failed: {json.dumps(checks, sort_keys=True)}")
+    return checks
 
 
 def _right_threshold() -> dict[str, Any]:
@@ -454,9 +627,10 @@ def _gc_abs_equivalence_check(samples: list[dict[str, Any]], norm: dict[str, np.
 
 class GrayClient:
     def __init__(self, endpoint: str, *, policy: str, checkpoint_path: Path,
-                 calib: str, output_root: Path = OUTPUT_ROOT):
-        if policy not in ("bc", "gc_abs"):
-            raise ValueError("gray policy must be bc or gc_abs")
+                 calib: str, v3_bundle_path: Path = V3_BUNDLE_ROOT,
+                 output_root: Path = OUTPUT_ROOT):
+        if policy not in ("bc", "gc_abs", "bc_v3", "gc_v3"):
+            raise ValueError("gray policy must be bc, gc_abs, bc_v3, or gc_v3")
         if calib not in ("mean_shift", "raw", "hybrid"):
             raise ValueError("calib must be mean_shift, raw, or hybrid")
         torch.set_num_threads(1)
@@ -464,9 +638,12 @@ class GrayClient:
         if not torch.cuda.is_available():
             raise RuntimeError("gray policy inference requires CUDA")
         self.policy_name = policy
+        self.is_v3 = policy in ("bc_v3", "gc_v3")
         self.calib = calib
-        self.decision_interval = DECISION_CYCLES if policy == "gc_abs" else 1
+        self.decision_interval = DECISION_CYCLES if policy in ("gc_abs", "gc_v3") else 1
         self.checkpoint = checkpoint_path.expanduser().resolve()
+        self.v3_bundle = v3_bundle_path.expanduser().resolve()
+        self.v3_bundle_grip_threshold = verify_bundle(self.v3_bundle) if self.is_v3 else None
         self.device = torch.device("cuda", torch.cuda.current_device())
         torch.cuda.set_per_process_memory_fraction(0.5, device=self.device)
         self.gpu = preflight_gpu_and_kernel()
@@ -505,15 +682,30 @@ class GrayClient:
             float(stroke_config["closed_m"]), float(stroke_config["open_m"]),
         )
         self.grasp_threshold = _right_threshold()
-        self.theia = load_theia_model()
-        self.policy_model = _strict_load(self.checkpoint, policy, self.device)
         self.input_equality, self.input_samples = _gray_input_equality_check()
+        self.v3_policy = None
+        self.v3_startup_checks = None
+        if self.is_v3:
+            self.v3_policy = PolicyInference(
+                input_dir=self.v3_bundle, encoder_dir=None, checkpoint=self.checkpoint,
+                policy=policy, device=self.device,
+                head_encoder_dir=self.v3_bundle / "models/theia-base",
+            )
+            self.theia = self.v3_policy.encoder
+            self.policy_model = None
+            self.v3_startup_checks = _v3_startup_checks(
+                self.v3_policy, self.v3_bundle, self.norm, self.input_samples,
+            )
+            self.gc_abs_check = None
+        else:
+            self.theia = load_theia_model()
+            self.policy_model = _strict_load(self.checkpoint, policy, self.device)
         if policy == "gc_abs":
             self.gc_abs_check = _gc_abs_equivalence_check(
                 self.input_samples, self.norm, calib, self.policy_model, self.device,
                 self.kinematics, self.hand,
             )
-        else:
+        elif not self.is_v3:
             self.gc_abs_check = None
         hello, _ = self.request("hello")
         if hello.get("scene") != "gray":
@@ -536,6 +728,12 @@ class GrayClient:
             "sim_calib_sha256": _sha256(self._sim_calib_path()),
             "input_equality": self.input_equality,
             "gc_abs_equivalence": self.gc_abs_check,
+            "v3_bundle": ({
+                "path": str(self.v3_bundle), "verified": True,
+                "grip_close_threshold_rad": self.v3_bundle_grip_threshold,
+            } if self.is_v3 else None),
+            "head_calib": "none" if self.is_v3 else None,
+            "v3_startup_checks": self.v3_startup_checks,
             "grasp_rule_closed_threshold": self.grasp_threshold,
             "gpu_preflight": {key: value for key, value in self.gpu.items()
                               if key != "baseline_kernel_lines"},
@@ -577,6 +775,21 @@ class GrayClient:
         pooled = _encode_theia_pair(self.theia, head, wrist)
         proprio = _proprio_from_sim(self.model, self.data, self.hand, self.sim)
         return {**pooled, "proprio": proprio}
+
+    def _v3_condition(self) -> np.ndarray:
+        if self.v3_policy is None:
+            raise RuntimeError("v3 observation requested for a non-v3 policy")
+        head = _render_rgb(self.renderer, self.data, "head_camera_left")
+        wrist = _render_rgb(self.renderer, self.data, "right_wrist_camera")
+        head_feature = self.v3_policy.head_feature_v3(head_view_from_rgb(head))
+        pooled = _encode_theia_pair(self.theia, head, wrist)
+        proprio = _proprio_from_sim(self.model, self.data, self.hand, self.sim)
+        observation = {**pooled, "proprio": proprio}
+        normalized_rest = _state_from_pooled(observation, self.norm, self.calib)[64:156]
+        base = np.concatenate((head_feature, normalized_rest)).astype(np.float32)
+        if base.shape != (220,) or not np.all(np.isfinite(base)):
+            raise RuntimeError(f"gray v3 condition is invalid: shape={base.shape}")
+        return base
 
     def _bc_action(self, observation: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
         state = _state_from_pooled(observation, self.norm, self.calib)
@@ -667,6 +880,10 @@ class GrayClient:
         ik_errors_mm: list[float] = []
         ik_errors_deg: list[float] = []
         target_movement_mm: list[float] = []
+        target_movement_deg: list[float] = []
+        decision_latency_ms: list[float] = []
+        grip_raw_values: list[float] = []
+        grip_sent_values: list[float] = []
         prior_hand_pose = None
         active_arm_command = None
         cycle = 0
@@ -694,9 +911,76 @@ class GrayClient:
                     stop_status = "cycle_limit"
                     break
                 if cycle % self.decision_interval == 0:
-                    observation = self._observation()
-                    q29 = _q29_from_sim(self.model, self.data).astype(np.float64)
-                    if self.policy_name == "bc":
+                    if self.is_v3:
+                        decision_started = time.perf_counter()
+                        base = self._v3_condition()
+                        q29 = _q29_from_sim(self.model, self.data).astype(np.float64)
+                        if self.policy_name == "gc_v3" and prior_hand_pose is not None:
+                            p_prev, R_prev = prior_hand_pose
+                            p_now, R_now = self._hand_pose_pelvis()
+                            zhat = np.r_[
+                                R_prev.T @ (p_now - p_prev),
+                                Rotation.from_matrix(R_prev.T @ R_now).as_rotvec(),
+                                grip_command,
+                            ].astype(np.float32)
+                            mprev = 1
+                        else:
+                            zhat = np.zeros(7, dtype=np.float32)
+                            mprev = 0
+                        chunk = self.v3_policy.predict_v3(base, zhat, mprev)
+                        if chunk.shape != (5, 10) or not np.all(np.isfinite(chunk)):
+                            raise RuntimeError(f"gray v3 action chunk is invalid: {chunk.shape}")
+                        wp1 = chunk[0]
+                        target = transform_from_absolute(wp1)
+                        solution = self.kinematics.ik_right_arm(q29, target)
+                        latency = float((time.perf_counter() - decision_started) * 1000.0)
+                        decision_latency_ms.append(latency)
+                        active_arm_command = np.clip(
+                            solution.q_arm7, self.kinematics.arm_lower, self.kinematics.arm_upper,
+                        ).astype(np.float64)
+                        grip_raw = float(wp1[9])
+                        grip_command = float(np.clip(
+                            grip_raw, min(self.stroke.closed_rad, self.stroke.open_rad),
+                            max(self.stroke.closed_rad, self.stroke.open_rad),
+                        ))
+                        grip_raw_values.append(grip_raw)
+                        grip_sent_values.append(grip_command)
+                        grip_values.append(grip_raw)
+                        current_transform = self.kinematics.forward(q29)
+                        movement_mm = float(np.linalg.norm(
+                            target[:3, 3] - current_transform[:3, 3],
+                        ) * 1000.0)
+                        movement_deg = float(np.degrees(Rotation.from_matrix(
+                            current_transform[:3, :3].T @ target[:3, :3],
+                        ).magnitude()))
+                        target_movement_mm.append(movement_mm)
+                        target_movement_deg.append(movement_deg)
+                        ik_errors_mm.append(float(solution.position_error_m * 1000.0))
+                        ik_errors_deg.append(float(np.degrees(solution.rotation_error_rad)))
+                        ik_failed_count += int(bool(solution.failed))
+                        decisions.append({
+                            "time_s": float(self.data.time - started),
+                            "chunk_50": chunk.astype(float).tolist(),
+                            "waypoint1": wp1.astype(float).tolist(),
+                            "T_goal": target.astype(float).tolist(),
+                            "ik_failed": bool(solution.failed),
+                            "ik_iterations": int(solution.iterations),
+                            "ik_position_error_mm": float(solution.position_error_m * 1000.0),
+                            "ik_rotation_error_deg": float(np.degrees(solution.rotation_error_rad)),
+                            "target_movement_mm": movement_mm,
+                            "target_movement_deg": movement_deg,
+                            "grip_raw_rad": grip_raw,
+                            "grip_command_sent_rad": grip_command,
+                            "diagnostic_closed": grip_raw < float(self.v3_bundle_grip_threshold),
+                            "zhat": zhat.astype(float).tolist(), "mprev": mprev,
+                            "decision_latency_ms": latency,
+                        })
+                        if self.policy_name == "gc_v3":
+                            prior_hand_pose = self._hand_pose_pelvis()
+                    else:
+                        observation = self._observation()
+                        q29 = _q29_from_sim(self.model, self.data).astype(np.float64)
+                    if not self.is_v3 and self.policy_name == "bc":
                         action, _state = self._bc_action(observation)
                         active_arm_command = action[:7].copy()
                         grip_command = float(action[7])
@@ -707,7 +991,7 @@ class GrayClient:
                             "grip_command_sent_rad": grip_command,
                             "diagnostic_closed": grip_command <= self.grasp_threshold["theta_median_rad"],
                         })
-                    else:
+                    elif not self.is_v3:
                         if prior_hand_pose is None:
                             zhat = np.zeros(7, dtype=np.float32)
                             mprev = 0
@@ -873,14 +1157,38 @@ class GrayClient:
             "policy_grip_output_min_rad": min(grip_values) if grip_values else None,
             "closed_decision_fraction": closed_cycles / max(1, len(cycle_values["sim_time"])),
             "gripper_open_close_transition_count": transitions,
-            "gc_ik_failure_count": ik_failed_count if self.policy_name == "gc_abs" else None,
-            "gc_ik_failure_rate": ik_failed_count / len(decisions) if self.policy_name == "gc_abs" and decisions else None,
-            "gc_ik_position_error_mm_p50": _finite_percentiles(ik_errors_mm)["p50"] if self.policy_name == "gc_abs" else None,
-            "gc_ik_position_error_mm_p90": _finite_percentiles(ik_errors_mm)["p90"] if self.policy_name == "gc_abs" else None,
-            "gc_ik_rotation_error_deg_p50": _finite_percentiles(ik_errors_deg)["p50"] if self.policy_name == "gc_abs" else None,
-            "gc_ik_rotation_error_deg_p90": _finite_percentiles(ik_errors_deg)["p90"] if self.policy_name == "gc_abs" else None,
-            "gc_target_movement_mm_p50": _finite_percentiles(target_movement_mm)["p50"] if self.policy_name == "gc_abs" else None,
+            "ik_failure_count": ik_failed_count if self.is_v3 or self.policy_name == "gc_abs" else None,
+            "ik_failure_rate": (ik_failed_count / len(decisions)
+                                if (self.is_v3 or self.policy_name == "gc_abs") and decisions else None),
+            "ik_position_error_mm_p50": _finite_percentiles(ik_errors_mm)["p50"] if self.is_v3 else None,
+            "ik_position_error_mm_p90": _finite_percentiles(ik_errors_mm)["p90"] if self.is_v3 else None,
+            "ik_rotation_error_deg_p50": _finite_percentiles(ik_errors_deg)["p50"] if self.is_v3 else None,
+            "ik_rotation_error_deg_p90": _finite_percentiles(ik_errors_deg)["p90"] if self.is_v3 else None,
+            "target_movement_mm_p50": _finite_percentiles(target_movement_mm)["p50"] if self.is_v3 else None,
+            "target_movement_mm_p90": _finite_percentiles(target_movement_mm)["p90"] if self.is_v3 else None,
+            "target_movement_deg_p50": _finite_percentiles(target_movement_deg)["p50"] if self.is_v3 else None,
+            "target_movement_deg_p90": _finite_percentiles(target_movement_deg)["p90"] if self.is_v3 else None,
+            "decision_latency_ms_p50": _finite_percentiles(decision_latency_ms)["p50"] if self.is_v3 else None,
+            "decision_latency_ms_p90": _finite_percentiles(decision_latency_ms)["p90"] if self.is_v3 else None,
+            "grip_raw_min_rad": min(grip_raw_values) if grip_raw_values else None,
+            "grip_raw_max_rad": max(grip_raw_values) if grip_raw_values else None,
+            "grip_sent_min_rad": min(grip_sent_values) if grip_sent_values else None,
+            "grip_sent_max_rad": max(grip_sent_values) if grip_sent_values else None,
+            "gc_ik_failure_count": ik_failed_count if self.policy_name in ("gc_abs", "gc_v3") else None,
+            "gc_ik_failure_rate": (ik_failed_count / len(decisions)
+                                   if self.policy_name in ("gc_abs", "gc_v3") and decisions else None),
+            "gc_ik_position_error_mm_p50": _finite_percentiles(ik_errors_mm)["p50"]
+            if self.policy_name in ("gc_abs", "gc_v3") else None,
+            "gc_ik_position_error_mm_p90": _finite_percentiles(ik_errors_mm)["p90"]
+            if self.policy_name in ("gc_abs", "gc_v3") else None,
+            "gc_ik_rotation_error_deg_p50": _finite_percentiles(ik_errors_deg)["p50"]
+            if self.policy_name in ("gc_abs", "gc_v3") else None,
+            "gc_ik_rotation_error_deg_p90": _finite_percentiles(ik_errors_deg)["p90"]
+            if self.policy_name in ("gc_abs", "gc_v3") else None,
+            "gc_target_movement_mm_p50": _finite_percentiles(target_movement_mm)["p50"]
+            if self.policy_name in ("gc_abs", "gc_v3") else None,
             "gc_decision_count": len(decisions),
+            "decision_count": len(decisions),
             "begin_pelvis_xyz_m": begin_pelvis_xyz.tolist(),
             "begin_contacts": _contact_names(before, arrays),
             "wall_time_s": float(time.perf_counter() - wall_started),
@@ -888,7 +1196,10 @@ class GrayClient:
         stem = f"episode_{self.seed}_r01"
         write_json_atomic(self.run_dir / f"{stem}_decisions.json", {
             "scene": "gray", "policy": self.policy_name, "checkpoint": str(self.checkpoint),
-            "calib": self.calib, "seed": self.seed, "decisions": decisions,
+            "calib": self.calib, "seed": self.seed,
+            "head_calib": "none" if self.is_v3 else None,
+            "v3_bundle": str(self.v3_bundle) if self.is_v3 else None,
+            "decisions": decisions,
         })
         _atomic_npz(self.run_dir / f"{stem}_cycles.npz", **{
             key: np.asarray(value) for key, value in cycle_values.items()
@@ -948,7 +1259,8 @@ def _report(root: Path, out: Path) -> None:
         "seed", "policy", "checkpoint", "calib", "status", "cycles", "grasp", "transport",
         "success", "failure", "close surface mm", "close center mm", "finger contacts max",
         "finger force max N", "closed slip 1s mm", "min hand surface mm", "IK fail rate",
-        "target movement p50 mm", "gripper transitions", "wall s",
+        "target movement p50 mm", "decision latency p50 ms", "decision latency p90 ms",
+        "gripper transitions", "wall s",
     )
     lines = ["# BOOST sim 평가 — gray parcel walk 추론", "", f"결과 root: `{root}`", "",
              "| " + " | ".join(headers) + " |", "|" + "|".join(["---"] * len(headers)) + "|"]
@@ -963,12 +1275,14 @@ def _report(root: Path, out: Path) -> None:
             item.get("right_finger_parcel_normal_force_max_n"),
             item.get("closed_relative_slip_1s_mm"),
             item.get("episode_min_hand_parcel_surface_distance_mm"),
-            item.get("gc_ik_failure_rate"), item.get("gc_target_movement_mm_p50"),
+            item.get("ik_failure_rate", item.get("gc_ik_failure_rate")),
+            item.get("target_movement_mm_p50", item.get("gc_target_movement_mm_p50")),
+            item.get("decision_latency_ms_p50"), item.get("decision_latency_ms_p90"),
             item.get("gripper_open_close_transition_count"), item.get("wall_time_s"),
         )
         lines.append("| " + " | ".join("—" if value is None else str(value) for value in values) + " |")
     lines += ["", "## 정책별 결과", "", "| policy | runs | grasp | transport | success | failure causes |", "|---|---:|---:|---:|---:|---|"]
-    for policy in ("bc", "gc_abs"):
+    for policy in ("bc", "gc_abs", "bc_v3", "gc_v3"):
         selected = [item for item in episodes if item.get("policy") == policy]
         causes: dict[str, int] = {}
         for item in selected:
@@ -990,6 +1304,8 @@ def _report(root: Path, out: Path) -> None:
         ("episode minimum surface distance mm", lambda x: x.get("episode_min_hand_parcel_surface_distance_mm")),
         ("GC IK failure rate", lambda x: x.get("gc_ik_failure_rate")),
         ("GC target movement p50 mm", lambda x: x.get("gc_target_movement_mm_p50")),
+        ("v3 target movement p50 mm", lambda x: x.get("target_movement_mm_p50")),
+        ("v3 decision latency ms", lambda x: x.get("decision_latency_ms_p50")),
         ("wall time s", lambda x: x.get("wall_time_s")),
     )
     lines += ["", "## 요약 p50 / p90", "", "| metric | p50 | p90 | n |", "|---|---:|---:|---:|"]
@@ -1005,9 +1321,47 @@ def _report(root: Path, out: Path) -> None:
             f"calib={record.get('calib')}; model_signature=`{record.get('model_signature')}`; "
             f"input equality={record.get('input_equality', {}).get('pass')}; "
             f"GC abs equality={(record.get('gc_abs_equivalence') or {}).get('pass')}; "
+            f"v3 checks={(record.get('v3_startup_checks') or {}).get('pass')}; "
+            f"head calib={record.get('head_calib')}; "
             f"contact profile={config.get('profile')}; mutated={config.get('mutated')}; "
             f"contact config=`{json.dumps(config, sort_keys=True)}`"
         )
+    lines += [
+        "", "## v3 시작 점검", "",
+        "| policy | V1 byte-equal rows | V1 max diff | V2 position max mm | V2 rotation max deg | V2 grip max rad | V3 max diff | V4 max diff |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    v3_runs = [record for record in runs if record.get("policy") in ("bc_v3", "gc_v3")]
+    for record in v3_runs:
+        checks = record.get("v3_startup_checks") or {}
+        v1_rows = (checks.get("V1_head_view") or {}).get("rows", [])
+        v1_equal = sum(bool(row.get("byte_equal")) for row in v1_rows)
+        v1_diff = max((int(row.get("max_abs_difference", 0)) for row in v1_rows), default=None)
+        v2 = checks.get("V2_real_path") or {}
+        v3 = checks.get("V3_sim_rest") or {}
+        v4 = checks.get("V4_condition") or {}
+        lines.append(
+            f"| {record.get('policy')} | {v1_equal}/{len(v1_rows)} | {v1_diff} "
+            f"| {v2.get('max_position_mm')} | {v2.get('max_rotation_deg')} "
+            f"| {v2.get('max_grip_error_rad')} | {v3.get('max_abs_difference')} "
+            f"| {v4.get('max_abs_difference')} |"
+        )
+    lines += ["", "## v3 smoke 진단", "", "| policy | decisions | IK failures | target movement p50 mm | latency p50 ms | latency p90 ms | grip raw min rad | grip raw max rad |", "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    v3_episodes = [item for item in episodes if item.get("policy") in ("bc_v3", "gc_v3")]
+    for item in v3_episodes:
+        lines.append(
+            f"| {item.get('policy')} | {item.get('decision_count')} | {item.get('ik_failure_count')} "
+            f"| {item.get('target_movement_mm_p50')} | {item.get('decision_latency_ms_p50')} "
+            f"| {item.get('decision_latency_ms_p90')} | {item.get('grip_raw_min_rad')} "
+            f"| {item.get('grip_raw_max_rad')} |"
+        )
+    if not v3_episodes:
+        lines.append("| smoke 미실행 | — | — | — | — | — | — | — |")
+    lines += [
+        "", "## 부록: 수정한 오류", "",
+        "- V4 첫 검사에서 임베딩 cache 대신 원본 wrist JPEG를 다시 인코딩해 비교하여 max 차이 0.00561773777이 발생했다. 같은 train 행의 저장된 emb pooled 값을 사용하도록 고친 뒤 BC v3와 GC v3 모두 max 차이 9.53674316e-7로 통과했다.",
+        "- 첫 standalone 검사 실행이 v3 번들의 HF dynamic-module 경로에 Python bytecode를 생성해 bundle manifest를 불일치시켰다. 이번 실행에서 생성된 두 `.pyc`만 제거했고 `client-gray`에 `PYTHONDONTWRITEBYTECODE=1`을 설정했다. 이후 `verify_bundle` 통과를 확인했다.",
+    ]
     lines += ["", "## Health samples", "", "| run | samples | GPU max °C | GPU memory max MiB | RSS max bytes | auto-stop |", "|---|---:|---:|---:|---:|---|"]
     for record in runs:
         run_path = next((path for path in root.rglob("run.json")
@@ -1026,15 +1380,22 @@ def _report(root: Path, out: Path) -> None:
             f"| {maximum('gpu_memory_used_mib')} | {maximum('rss_bytes')} | {stops} |"
         )
     lines.append("")
+    report_text = "\n".join(lines)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text("\n".join(lines), encoding="utf-8")
+    out.write_text(report_text, encoding="utf-8")
+    GRAY_V3_REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    GRAY_V3_REPORT_PATH.write_text(report_text, encoding="utf-8")
     print(out)
 
 
 def main(args) -> int:
     checkpoint = args.checkpoint
     if checkpoint is None:
-        if args.policy == "bc":
+        if args.policy == "bc_v3":
+            checkpoint = V3_POLICY_ROOT / "bc/ema_100000.pt"
+        elif args.policy == "gc_v3":
+            checkpoint = V3_POLICY_ROOT / "gc/ema_100000.pt"
+        elif args.policy == "bc":
             checkpoint = NORM_PATH.parent / "bc/ema_100000.pt"
         else:
             gc_dir = NORM_PATH.parent / "gc_abs"
@@ -1044,8 +1405,10 @@ def main(args) -> int:
             if not candidates:
                 raise FileNotFoundError(f"no 100k EMA checkpoint in {gc_dir}")
             checkpoint = candidates[0]
-    client = GrayClient(args.endpoint, policy=args.policy, checkpoint_path=checkpoint,
-                        calib=args.calib)
+    client = GrayClient(
+        args.endpoint, policy=args.policy, checkpoint_path=checkpoint,
+        calib=args.calib, v3_bundle_path=getattr(args, "v3_bundle", None) or V3_BUNDLE_ROOT,
+    )
     try:
         print("Commands: check | run [--yes] [--max-cycles N] | release | quit", flush=True)
         print("The run command has no default duration limit; type stop to end it.", flush=True)

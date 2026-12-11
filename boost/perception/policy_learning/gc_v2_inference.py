@@ -233,19 +233,24 @@ class PolicyInference:
         self.hashes = {str(path): sha256_file(path) for path in files}
         self.hashes["theia_tiny_model_id"] = MODEL_ID
 
-    def encode_v3(self, head_view_rgb, wrist_image_rgb):
+    def head_feature_v3(self, head_view_rgb):
         if not self.is_v3:
-            raise RuntimeError("encode_v3 is available only for v3 policies")
+            raise RuntimeError("head_feature_v3 is available only for v3 policies")
         head = np.asarray(head_view_rgb)
-        wrist = np.asarray(wrist_image_rgb)
         if head.shape != (192, 256, 3) or head.dtype != np.uint8:
             raise ValueError(f"head view must be RGB uint8 192x256, got {head.shape}/{head.dtype}")
-        if wrist.shape != (224, 224, 3) or wrist.dtype != np.uint8:
-            raise ValueError(f"wrist image must be RGB uint8 224x224, got {wrist.shape}/{wrist.dtype}")
         view_tensor = torch.from_numpy(head[None].copy()).to(device=self.device, dtype=torch.uint8)
         tokens = tokens_from_views(self.head_encoder, view_tensor, (0, 0, 256, 192), device=self.device)
         with torch.no_grad():
-            h = self.pool(tokens)[0].float().cpu().numpy()
+            return self.pool(tokens)[0].float().cpu().numpy()
+
+    def encode_v3(self, head_view_rgb, wrist_image_rgb):
+        if not self.is_v3:
+            raise RuntimeError("encode_v3 is available only for v3 policies")
+        wrist = np.asarray(wrist_image_rgb)
+        if wrist.shape != (224, 224, 3) or wrist.dtype != np.uint8:
+            raise ValueError(f"wrist image must be RGB uint8 224x224, got {wrist.shape}/{wrist.dtype}")
+        h = self.head_feature_v3(head_view_rgb)
         wrist_pooled = _forward_batch(self.encoder, [wrist])[0].astype(np.float32)
         wrist_pca = project_camera(wrist_pooled[None], self.pca_right, self.center_right)[0]
         return np.concatenate((h, wrist_pca)).astype(np.float32)

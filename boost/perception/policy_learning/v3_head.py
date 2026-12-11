@@ -26,6 +26,16 @@ def head_view_bgr(image: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
 
 
+def head_view_from_rgb(left_eye_rgb: np.ndarray) -> np.ndarray:
+    """Resize an already upright left-eye RGB frame to the shared head view."""
+    value = np.asarray(left_eye_rgb)
+    if value.shape != (480, 640, 3) or value.dtype != np.uint8:
+        raise PolicyLearningError(
+            f"left-eye frame must be uint8 RGB 640x480, got {value.shape}/{value.dtype}"
+        )
+    return cv2.resize(value, (VIEW_WIDTH, VIEW_HEIGHT), interpolation=cv2.INTER_AREA)
+
+
 def head_view(jpeg_bytes: bytes) -> np.ndarray:
     payload = np.frombuffer(jpeg_bytes, dtype=np.uint8)
     image = cv2.imdecode(payload, cv2.IMREAD_COLOR)

@@ -900,24 +900,28 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
     parser.add_argument("--scene", choices=("orange", "gray"), default="orange")
-    parser.add_argument("--policy", choices=("gc", "bc", "gc_abs"), default=None,
+    parser.add_argument("--policy", choices=("gc", "bc", "gc_abs", "bc_v3", "gc_v3"), default=None,
                         help="policy family (default: gc)")
     parser.add_argument("--calib", choices=("mean_shift", "raw", "hybrid"), default="mean_shift")
     parser.add_argument(
         "--checkpoint", type=Path, default=None,
         help="checkpoint path; defaults to GC EMA 100k or BC EMA 25k by policy",
     )
+    parser.add_argument("--v3-bundle", type=Path, default=None,
+                        help="gray v3 input bundle (defaults to the attached SSD bundle)")
     args = parser.parse_args()
     if not NORM_PATH.is_file():
         raise FileNotFoundError(f"policy v2 norm is missing: {NORM_PATH}")
     if args.scene == "gray":
-        if args.policy not in ("bc", "gc_abs"):
-            parser.error("--scene gray requires --policy bc or --policy gc_abs")
+        if args.policy not in ("bc", "gc_abs", "bc_v3", "gc_v3"):
+            parser.error("--scene gray requires --policy bc, gc_abs, bc_v3, or gc_v3")
         from boost.sim.mujoco.gc_walk_gray_client import main as gray_main
 
         return gray_main(args)
     if args.policy == "gc_abs":
         parser.error("--policy gc_abs is only available with --scene gray")
+    if args.policy in ("bc_v3", "gc_v3"):
+        parser.error("v3 policies are only available with --scene gray")
     if args.calib != "mean_shift":
         parser.error("--calib is only configurable with --scene gray")
     policy = args.policy or "gc"

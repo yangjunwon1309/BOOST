@@ -7,7 +7,7 @@ EXTRA_PYTHON="/home/yjw/.cache/boost-sim-eval-v3/site-packages"
 PIXI_ENV="/home/yjw/.cache/boost-sim-eval-v3/.pixi/envs/default/bin"
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--camera-preview]|client-gray --policy {bc,gc_abs} [options]|report-gray}" >&2
+  echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--camera-preview]|client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D]|report-gray}" >&2
   exit 2
 fi
 action="$1"
@@ -128,7 +128,7 @@ case "${action}" in
       fi
     done
     if (( ! policy_set )); then
-      echo "usage: $0 client-gray --policy {bc,gc_abs} [--checkpoint P] [--calib M]" >&2
+      echo "usage: $0 client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D]" >&2
       exit 2
     fi
     memory_max_bytes="$((available_kib * 1024 * 55 / 100))"
@@ -143,7 +143,7 @@ case "${action}" in
       -p "MemoryMax=${memory_max_bytes}" \
       -p "CPUQuota=200%" \
       env OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
-      MUJOCO_GL=egl PYTHONUNBUFFERED=1 PYTHONPATH="${PYTHONPATH}" PATH="${PATH}" \
+      MUJOCO_GL=egl PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${PYTHONPATH}" PATH="${PATH}" \
       BOOST_SIM_EVAL_MEMORY_MAX_BYTES="${memory_max_bytes}" \
       "${client_env[@]}" \
       "${PYTHON}" -m boost.sim.mujoco.gc_walk_client "${client_args[@]}"
@@ -152,7 +152,7 @@ case "${action}" in
     exec env BOOST_DATASET=gray "${PYTHON}" -m boost.sim.mujoco.gc_walk_client report-gray "$@"
     ;;
   *)
-    echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--camera-preview]|client-gray --policy {bc,gc_abs} [options]|report-gray}" >&2
+    echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--camera-preview]|client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D]|report-gray}" >&2
     exit 2
     ;;
 esac

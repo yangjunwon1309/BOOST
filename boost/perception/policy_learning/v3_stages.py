@@ -67,6 +67,7 @@ IMPLEMENTATION_ERRORS = [
     "theia_base first run: moved HF cache environment setup before transformer imports and added recovery for the already-saved model files",
     "head_tokens first verification: compare the recomputed and cached values at FP16 storage precision; the initial FP32-to-FP16 comparison exceeded the tolerance due to rounding",
     "head_tokens second verification: recalculate selected frames in their original 256-frame encoder batches so the verification follows the cache-generation path",
+    "gc_v3 data indexing: use the label file's global row_index for cached head tokens and state; 19,870 of 20,474 label-local indices differ from global row indices",
 ]
 
 
@@ -544,6 +545,64 @@ def _read_cached_tokens_sorted(cache: np.ndarray, frame_indices: np.ndarray) -> 
     return values
 
 
+def _mem_available_bytes() -> int:
+    with Path("/proc/meminfo").open("r", encoding="utf-8") as stream:
+        for line in stream:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    raise PolicyLearningError("MemAvailable is missing from /proc/meminfo")
+
+
+def _preload_head_tokens(path: Path, device: torch.device) -> tuple[torch.Tensor | np.ndarray, str, dict]:
+    cache = np.load(path, mmap_mode="r", allow_pickle=False)
+    if cache.ndim != 3 or tuple(cache.shape[1:]) != (196, 768) or cache.dtype != np.float16:
+        raise PolicyLearningError(f"head token cache has invalid shape/dtype: {cache.shape}/{cache.dtype}")
+    token_bytes = int(cache.nbytes)
+    cuda_free, cuda_total = torch.cuda.mem_get_info(device)
+    host_available = _mem_available_bytes()
+    gpu_threshold = token_bytes + 3 * 1024**3
+    host_threshold = token_bytes + 2 * 1024**3
+    load_started = time.perf_counter()
+    mode = "memmap_fp16"
+    reason = None
+    storage: torch.Tensor | np.ndarray = cache
+    if cuda_free >= gpu_threshold:
+        mode = "gpu_fp16"
+        storage = torch.empty(cache.shape, dtype=torch.float16, device=device)
+        for start in range(0, len(cache), 64):
+            end = min(len(cache), start + 64)
+            chunk = torch.from_numpy(np.array(cache[start:end], copy=True))
+            storage[start:end].copy_(chunk.to(device=device, dtype=torch.float16))
+        del cache
+    elif host_available >= host_threshold:
+        try:
+            storage = torch.empty(cache.shape, dtype=torch.float16, device="cpu", pin_memory=True)
+        except RuntimeError as exc:
+            reason = f"pinned allocation failed: {type(exc).__name__}: {exc}"
+            storage = cache
+            mode = "memmap_fp16"
+        else:
+            mode = "pinned_cpu_fp16"
+            for start in range(0, len(cache), 64):
+                end = min(len(cache), start + 64)
+                chunk = torch.from_numpy(np.array(cache[start:end], copy=True))
+                storage[start:end].copy_(chunk)
+            del cache
+    else:
+        reason = "MemAvailable below token bytes + 2 GiB"
+    info = {
+        "mode": mode, "token_bytes": token_bytes,
+        "cuda_free_bytes_before": int(cuda_free), "cuda_total_bytes": int(cuda_total),
+        "cuda_threshold_bytes": int(gpu_threshold),
+        "mem_available_bytes_before": int(host_available),
+        "mem_available_threshold_bytes": int(host_threshold),
+        "load_seconds": time.perf_counter() - load_started,
+    }
+    if reason:
+        info["fallback_reason"] = reason
+    return storage, mode, info
+
+
 def _load_cmd_and_labels_inputs():
     rows = _load_npz(ROWS)
     cmd = _load_npz(CMD_FILE)
@@ -702,7 +761,6 @@ def _train_v3(policy: str) -> dict:
     torch.set_num_interop_threads(1)
     torch.manual_seed(0)
     torch.cuda.manual_seed_all(0)
-    rng = np.random.default_rng(0)
     device = torch.device("cuda")
     torch.cuda.reset_peak_memory_stats(device)
     pool = HeadTokenPool().to(device)
@@ -712,67 +770,100 @@ def _train_v3(policy: str) -> dict:
     ema_pool = {n: p.detach().clone() for n, p in pool.state_dict().items()}
     ema_flow = {n: p.detach().clone() for n, p in flow.state_dict().items()}
     beta_dist = torch.distributions.Beta(torch.tensor(1.5, device=device), torch.tensor(1.0, device=device))
+    sample_generator = torch.Generator(device=device)
+    sample_generator.manual_seed(0)
     rows = _load_npz(ROWS, ("states", "train_mask", "row_trial", "row_ids", "trial_names", "zhat_raw", "mprev"))
     cmd = _load_npz(CMD_FILE, ("chunks", "future_indices"))
     cmd_norm = _load_npz(CMD_MEAN_STD)
     row_frame = np.load(HEAD_ROW_FRAME, mmap_mode="r", allow_pickle=False)
-    cached_tokens = np.load(token_path, mmap_mode="r", allow_pickle=False)
-    if cached_tokens.ndim != 3 or tuple(cached_tokens.shape[1:]) != (196, 768) or cached_tokens.dtype != np.float16:
-        raise PolicyLearningError(f"head token cache has invalid shape/dtype: {cached_tokens.shape}/{cached_tokens.dtype}")
+    token_store, token_storage_mode, token_storage_info = _preload_head_tokens(token_path, device)
+    print(f"{stage} token_storage={token_storage_mode} bytes={token_storage_info['token_bytes']} "
+          f"load_seconds={token_storage_info['load_seconds']:.2f}", flush=True)
+    if len(row_frame) != len(rows["states"]) or np.max(row_frame, initial=-1) >= token_store.shape[0]:
+        raise PolicyLearningError("row_frame contains an invalid head token frame index")
+    row_frame_gpu = torch.as_tensor(np.array(row_frame, copy=True), dtype=torch.long, device=device)
+    rest_gpu = torch.as_tensor(rows["states"][:, 64:156].copy(), dtype=torch.float32, device=device)
     if policy == "bc":
         valid_rows = np.flatnonzero(rows["train_mask"] & (cmd["future_indices"] >= 0))
         targets = ((cmd["chunks"][cmd["future_indices"][valid_rows]].reshape(len(valid_rows), 50) -
                     np.tile(cmd_norm["cmd_mean"], 5)) / np.tile(cmd_norm["cmd_std"], 5)).astype(np.float32)
-        labels = None
+        valid_rows_gpu = torch.as_tensor(valid_rows, dtype=torch.long, device=device)
+        targets_gpu = torch.as_tensor(targets, dtype=torch.float32, device=device)
+        label_row_gpu = None
+        weights_gpu = goals_gpu = zhat_gpu = mprev_gpu = None
     else:
-        label_index = np.load(LABEL_DIR / "row_index.npy", mmap_mode="r", allow_pickle=False)
+        label_index = np.asarray(np.load(LABEL_DIR / "row_index.npy", mmap_mode="r", allow_pickle=False), dtype=np.int64)
         goals = np.load(LABEL_DIR / "goals.npy", mmap_mode="r", allow_pickle=False)
         weights = np.load(LABEL_DIR / "weights.npy", mmap_mode="r", allow_pickle=False)
         zhat = np.load(LABEL_DIR / "zhat.npy", mmap_mode="r", allow_pickle=False)
         mprev = np.load(LABEL_DIR / "mprev.npy", mmap_mode="r", allow_pickle=False)
-        labels = label_index, goals, weights, zhat, mprev
-        valid_rows = np.arange(len(label_index), dtype=np.int64)
-        targets = None
-    count = len(valid_rows)
+        if len(label_index) == 0 or np.any(label_index < 0) or np.any(label_index >= len(rows["states"])):
+            raise PolicyLearningError("GC label row_index contains an invalid global data row")
+        valid_rows_gpu = torch.arange(len(label_index), dtype=torch.long, device=device)
+        label_row_gpu = torch.as_tensor(label_index, dtype=torch.long, device=device)
+        goals_gpu = torch.as_tensor(np.array(goals, copy=True), dtype=torch.float32, device=device)
+        weights_gpu = torch.as_tensor(np.array(weights, copy=True), dtype=torch.float32, device=device)
+        zhat_gpu = torch.as_tensor(np.array(zhat, copy=True), dtype=torch.float32, device=device)
+        mprev_gpu = torch.as_tensor(np.array(mprev, copy=True), dtype=torch.float32, device=device)
+        targets_gpu = None
+        del label_index, goals, weights, zhat, mprev
+    count = len(valid_rows_gpu)
     if count == 0:
         raise PolicyLearningError(f"{policy} v3 training has no valid rows")
     loss_curve = []
-    sampled_map = 0
+    sampled_map = torch.zeros((), dtype=torch.long, device=device)
     sampled_rows = 0
     training_started = time.perf_counter()
     interval_started = time.perf_counter()
+    last_log_step = 0
+    pinned_batch = (torch.empty((FLOW_BATCH, 196, 768), dtype=torch.float16, device="cpu", pin_memory=True)
+                    if token_storage_mode == "pinned_cpu_fp16" else None)
+    token_copy_event = None
     for step in range(FLOW_STEPS):
-        chosen_local = rng.integers(0, count, size=FLOW_BATCH)
-        chosen_rows = valid_rows[chosen_local]
-        row_order = np.argsort(chosen_rows, kind="stable")
-        sorted_rows = chosen_rows[row_order]
-        frame_indices = np.asarray(row_frame[sorted_rows], dtype=np.int64)
-        sorted_token_batch = np.asarray(cached_tokens[frame_indices], dtype=np.float32)
-        token_values = np.empty_like(sorted_token_batch)
-        token_values[row_order] = sorted_token_batch
-        token_batch = torch.from_numpy(token_values).to(device=device, dtype=torch.float32)
-        crop_params = _sample_token_crop_params(rng, FLOW_BATCH)
+        if token_copy_event is not None:
+            token_copy_event.synchronize()
+        chosen_local = torch.randint(count, (FLOW_BATCH,), generator=sample_generator, device=device)
+        chosen_rows = (valid_rows_gpu[chosen_local] if policy == "bc" else label_row_gpu[chosen_local])
+        frame_indices = row_frame_gpu[chosen_rows]
+        if token_storage_mode == "gpu_fp16":
+            token_half = token_store.index_select(0, frame_indices)
+        elif token_storage_mode == "pinned_cpu_fp16":
+            frame_indices_cpu = frame_indices.cpu()
+            torch.index_select(token_store, 0, frame_indices_cpu, out=pinned_batch)
+            token_half = pinned_batch.to(device=device, dtype=torch.float16, non_blocking=True)
+            token_copy_event = torch.cuda.Event()
+            token_copy_event.record(torch.cuda.current_stream(device))
+        else:
+            frame_indices_cpu = frame_indices.cpu().numpy()
+            order = np.argsort(frame_indices_cpu, kind="stable")
+            sorted_tokens = np.array(token_store[frame_indices_cpu[order]], dtype=np.float16, copy=True)
+            sorted_gpu = torch.from_numpy(sorted_tokens).to(device=device, dtype=torch.float16)
+            token_half = torch.empty_like(sorted_gpu)
+            token_half.index_copy_(0, torch.as_tensor(order, dtype=torch.long, device=device), sorted_gpu)
+        token_batch = token_half.to(dtype=torch.float32)
+        scale = 0.85 + 0.15 * torch.rand(FLOW_BATCH, device=device, generator=sample_generator)
+        span = 1.0 - scale
+        cx = (2.0 * torch.rand(FLOW_BATCH, device=device, generator=sample_generator) - 1.0) * span
+        cy = (2.0 * torch.rand(FLOW_BATCH, device=device, generator=sample_generator) - 1.0) * span
+        crop_params = torch.stack((scale, cx, cy), dim=1)
         augmented_tokens = token_grid_affine_crop(token_batch, crop_params)
         h = pool(augmented_tokens)
-        rest = torch.as_tensor(rows["states"][chosen_rows, 64:156], dtype=torch.float32, device=device)
+        rest = rest_gpu[chosen_rows]
         if policy == "bc":
             condition = torch.cat((h, rest), dim=1)
-            target = torch.as_tensor(targets[chosen_local], dtype=torch.float32, device=device)
+            target = targets_gpu[chosen_local]
         else:
-            label_index, goals, weights, zhat, mprev = labels
-            probabilities = np.asarray(weights[chosen_local], dtype=np.float64)
-            cumulative = np.cumsum(probabilities, axis=1)
-            uniforms = rng.random(FLOW_BATCH)[:, None] * cumulative[:, -1:]
-            slots = np.count_nonzero(cumulative <= uniforms, axis=1)
-            if np.any(slots >= 65):
-                raise PolicyLearningError("GC v3 sampled an invalid candidate slot")
-            sampled_map += int(np.count_nonzero(slots == 64))
+            probabilities = weights_gpu[chosen_local]
+            cumulative = torch.cumsum(probabilities, dim=1)
+            uniforms = torch.rand((FLOW_BATCH, 1), device=device, generator=sample_generator) * cumulative[:, -1:]
+            slots = torch.sum(cumulative <= uniforms, dim=1)
+            sampled_map.add_((slots == 64).sum())
             sampled_rows += FLOW_BATCH
-            goal_batch = np.asarray(goals[chosen_local, slots], dtype=np.float32)
-            z_batch = torch.as_tensor(zhat[chosen_local], dtype=torch.float32, device=device)
-            m_batch = torch.as_tensor(mprev[chosen_local, None], dtype=torch.float32, device=device)
+            goal_batch = goals_gpu[chosen_local, slots]
+            z_batch = zhat_gpu[chosen_local]
+            m_batch = mprev_gpu[chosen_local, None]
             condition = torch.cat((h, rest, z_batch * m_batch, m_batch), dim=1)
-            target = torch.as_tensor(goal_batch, dtype=torch.float32, device=device)
+            target = goal_batch
         noise = torch.randn(target.shape, dtype=torch.float32, device=device)
         beta = beta_dist.sample((FLOW_BATCH, 1))
         times = 0.999 * (1.0 - beta)
@@ -793,10 +884,11 @@ def _train_v3(policy: str) -> dict:
             for name, value in flow.state_dict().items():
                 ema_flow[name].mul_(decay).add_(value, alpha=1.0 - decay)
         completed = step + 1
-        if completed % 5000 == 0:
+        if completed == 1000 or completed % 5000 == 0:
             loss_value = float(loss.detach().cpu())
             interval_seconds = time.perf_counter() - interval_started
-            average_step_seconds = interval_seconds / 5000.0
+            interval_steps = completed - last_log_step
+            average_step_seconds = interval_seconds / interval_steps
             training_elapsed = time.perf_counter() - training_started
             eta_seconds = training_elapsed / completed * (FLOW_STEPS - completed)
             loss_curve.append({"step": completed, "mse": loss_value,
@@ -805,6 +897,7 @@ def _train_v3(policy: str) -> dict:
             print(f"{stage} step={completed}/{FLOW_STEPS} mse={loss_value:.8g} "
                   f"step_seconds={average_step_seconds:.6f} eta_seconds={eta_seconds:.1f}", flush=True)
             interval_started = time.perf_counter()
+            last_log_step = completed
         if completed in FLOW_CHECKPOINTS:
             # Retain CPU copies only at mandated checkpoints; the model remains training on GPU.
             if "checkpoints" not in locals():
@@ -818,15 +911,18 @@ def _train_v3(policy: str) -> dict:
                          for step in FLOW_CHECKPOINTS}
     summary = {
         "stage": stage, "policy": policy, "training_rows": int(count), "condition_dim": 220 if policy == "bc" else 228,
-        "action_dim": 50, "steps": FLOW_STEPS, "loss_every_5000": loss_curve,
-        "sampled_map_slot_fraction": sampled_map / max(1, sampled_rows),
+        "action_dim": 50, "steps": FLOW_STEPS, "loss_and_timing": loss_curve,
+        "sampled_map_slot_fraction": float(sampled_map.item()) / max(1, sampled_rows),
         "checkpoint_sha256": checkpoint_hashes, "torch_version": torch.__version__,
         "device": torch.cuda.get_device_name(device), "gpu_peak_allocated_bytes": int(torch.cuda.max_memory_allocated(device)),
         "gpu_peak_reserved_bytes": int(torch.cuda.max_memory_reserved(device)), "seconds": time.perf_counter() - started,
+        "token_storage": token_storage_info,
         "config": config,
     }
     json_once(output_dir / "summary.json", summary)
-    del cached_tokens, pool, flow
+    if token_copy_event is not None:
+        token_copy_event.synchronize()
+    del token_store, pool, flow, rest_gpu, row_frame_gpu
     torch.cuda.empty_cache()
     return finish_stage(stage, input_sha, config_sha, outputs, summary)
 
@@ -1213,8 +1309,8 @@ def _write_gray_v3_report(summaries: dict, bundle_hash: str) -> str:
         r = adv["rotation_deg"]["by_phase"][phase]
         lines.append(f"| {phase} | {p['p50']:.3f}/{p['p90']:.3f} | {r['p50']:.3f}/{r['p90']:.3f} |")
     lines.extend(("", "## 학습 loss 요약", "", "| Step | BC MSE | GC MSE |", "|---:|---:|---:|"))
-    bc_loss = {item["step"]: item["mse"] for item in summaries["bc_v3"]["loss_every_5000"]}
-    gc_loss = {item["step"]: item["mse"] for item in summaries["gc_v3"]["loss_every_5000"]}
+    bc_loss = {item["step"]: item["mse"] for item in summaries["bc_v3"]["loss_and_timing"]}
+    gc_loss = {item["step"]: item["mse"] for item in summaries["gc_v3"]["loss_and_timing"]}
     for step in sorted(bc_loss.keys() | gc_loss.keys()):
         lines.append(f"| {step} | {bc_loss.get(step, float('nan')):.8g} | {gc_loss.get(step, float('nan')):.8g} |")
     lines.extend(("", "## head token cache 및 학습 시간", "",
@@ -1226,9 +1322,16 @@ def _write_gray_v3_report(summaries: dict, bundle_hash: str) -> str:
                   "", "| Policy | Step | MSE | 평균 step 시간 (s) | 해당 시점 예상 잔여 (s) |",
                   "|---|---:|---:|---:|---:|"))
     for policy, key in (("BC", "bc_v3"), ("GC", "gc_v3")):
-        for item in summaries[key]["loss_every_5000"]:
+        for item in summaries[key]["loss_and_timing"]:
             lines.append(f"| {policy} | {item['step']} | {item['mse']:.8g} | "
                          f"{item['step_seconds']:.6f} | {item['eta_seconds']:.1f} |")
+    lines.extend(("", "학습 토큰 데이터 경로:", "", "| Policy | 저장 방식 | 토큰 bytes | GPU free (시작) | MemAvailable (시작) | preload (s) |",
+                  "|---|---|---:|---:|---:|---:|"))
+    for policy, key in (("BC", "bc_v3"), ("GC", "gc_v3")):
+        storage = summaries[key]["token_storage"]
+        lines.append(f"| {policy} | {storage['mode']} | {storage['token_bytes']} | "
+                     f"{storage['cuda_free_bytes_before']} | {storage['mem_available_bytes_before']} | "
+                     f"{storage['load_seconds']:.2f} |")
     lines.extend(("", "## 토큰 보간 근사 확인", "",
                   f"seed {approximation['seed']}; frames {approximation['frame_count']}; "
                   f"crops/frame {approximation['crops_per_frame']}; samples {approximation['sample_count']}.",
@@ -1263,7 +1366,9 @@ def _write_gray_v3_report(summaries: dict, bundle_hash: str) -> str:
         lines.append(f"| {stage} | {summary.get('seconds', 0):.2f} | {summary.get('gpu_peak_allocated_bytes', 0)} | {summary.get('gpu_peak_reserved_bytes', 0)} |")
     lines.extend(("", "Bundle manifest verification: passed.", "", "## 부록 — 변경 및 고친 오류", "",
                   "- 개정 1: 학습 이미지 crop 대신 캐시된 Theia-base 토큰의 14×14 affine grid 보간을 적용.",
-                  "- 기존 이미지 augmentation bc_v3 시도는 19분 10초 후 개정 지시에 따라 중지; checkpoint와 bc 산출물 없음; 최대 PSS 5,314,660,352 bytes."))
+                  "- 개정 데이터 경로: 토큰을 시작 때 순차 preload; row/state/label 배열과 sampling·affine crop을 GPU에 배치; 변경 전 측정 0.185070 s/step.",
+                  "- 기존 이미지 augmentation bc_v3 시도는 19분 10초 후 개정 지시에 따라 중지; checkpoint와 bc 산출물 없음; 최대 PSS 5,314,660,352 bytes.",
+                  "- 토큰 memmap 학습 attempt2는 5,000 step, 0.185070 s/step 후 중지; checkpoint와 bc 산출물 없음; 최대 PSS 7,394,353,152 bytes."))
     lines.extend(f"- {error}." for error in IMPLEMENTATION_ERRORS)
     lines.append("")
     return "\n".join(lines)

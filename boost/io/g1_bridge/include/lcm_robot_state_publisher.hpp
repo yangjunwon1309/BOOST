@@ -54,7 +54,8 @@ class LcmRobotStatePublisher {
 
   bool Publish(const unitree_hg::msg::dds_::LowState_& low_state,
                const std::optional<unitree_hg::msg::dds_::IMUState_>& torso_imu,
-               uint64_t lowstate_sequence) {
+               uint64_t lowstate_sequence,
+               std::optional<uint16_t> dex1_target_flags) {
 #ifdef G1_HAS_LCM
     if (!lcm_) {
       return false;
@@ -62,6 +63,9 @@ class LcmRobotStatePublisher {
 
     g1_lcm::RobotStatePacket packet;
     packet.flags |= g1_lcm::kStateFlagArmLpfOverride;
+    if (dex1_target_flags) {
+      packet.flags |= g1_lcm::kStateFlagHasDex1Targets | *dex1_target_flags;
+    }
     packet.sequence = sequence_++;
     packet.lowstate_sequence = lowstate_sequence;
     packet.send_time_us = NowUnixMicros();
@@ -97,6 +101,7 @@ class LcmRobotStatePublisher {
     (void)low_state;
     (void)torso_imu;
     (void)lowstate_sequence;
+    (void)dex1_target_flags;
     return false;
 #endif
   }

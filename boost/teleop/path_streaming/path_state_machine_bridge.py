@@ -472,12 +472,13 @@ def log(message: str) -> None:
 
 
 class TerminalKeyInput:
-    """Non-blocking r/s/q terminal input for the PATH session."""
+    """Non-blocking terminal input for the PATH session."""
 
     START = "start"
     RECORD = "record"
     QUIT = "quit"
-    KEY_TO_COMMAND = {"r": START, "s": RECORD, "q": QUIT}
+    READY = "return_ready"
+    KEY_TO_COMMAND = {"r": START, "s": RECORD, "q": QUIT, "z": READY}
 
     def __init__(self, enabled: bool):
         self.enabled = bool(enabled and sys.stdin.isatty())
@@ -1232,6 +1233,7 @@ def main() -> int:
     static_target_hold_plan_id = -1
     static_target_hold_side = ""
     latest_robot_q: np.ndarray | None = None
+    latest_robot_grip_targets: tuple[bool, bool] | None = None
     latest_robot_dq: np.ndarray | None = None
     latest_robot_base_quat = np.array(
         [1.0, 0.0, 0.0, 0.0], dtype=np.float64
@@ -1765,7 +1767,8 @@ def main() -> int:
     log("PATH publishes arm joints only; DreamWaQ owns base, legs, and waist")
 
     if gc_gate is not None:
-        log("Policy controls: g=enable, x=release arms, r=manual XR, q=quit; c=right close, o=open, p=policy grip")
+        log("Policy controls: g=enable, z=return both arms to Q_READY, x=release arms, "
+            "r=manual XR, q=quit; c=right close, o=open, p=policy grip")
     next_deadline = time.monotonic()
     try:
         while True:
@@ -1955,6 +1958,7 @@ def main() -> int:
                     and tick_us - lcm_state_received_us <= 200_000
                 ):
                     latest_robot_q = lcm_state.q.copy()
+                    latest_robot_grip_targets = lcm_state.dex1_grip_targets
                     latest_robot_dq = lcm_state.dq.copy()
                     latest_robot_base_quat = lcm_state.base_quat_wxyz.copy()
                     latest_robot_base_accel = lcm_state.base_accel.copy()
@@ -2010,14 +2014,27 @@ def main() -> int:
                 pass
 
             keyboard_command = keyboard.poll_command()
-            if gc_gate is not None and keyboard_command == "g":
+            known_grip_targets = last_sent_grips if last_sent_grips is not None else latest_robot_grip_targets
+            if gc_gate is not None and keyboard_command == TerminalKeyInput.READY:
+                try:
+                    duration = gc_gate.return_to_ready(
+                        latest_robot_q, Q_READY, now_us() - gc_state_rx_us,
+                        time.monotonic_ns(), known_grip_targets,
+                    )
+                except ValueError as exc:
+                    log(f"Q_READY return rejected: {exc}")
+                else:
+                    pico_arm_pending = False
+                    set_pico_tracking_armed(False, "terminal z")
+                    log(f"Returning both arms to Q_READY (0 rad) over {duration:.1f}s")
+            elif gc_gate is not None and keyboard_command == "g":
                 if gc_gate.mode != "policy":
                     try:
                         age = now_us() - gc_state_rx_us
                         if (latest_robot_q is None or not np.isfinite(latest_robot_q).all()
                                 or not 0 <= age <= gc_config["state_max_age_ms"] * 1000):
                             raise ValueError("G1 joint state stale")
-                        gc_gate.arm(latest_robot_q, latest_robot_base_quat, time.monotonic_ns(), last_sent_grips)
+                        gc_gate.arm(latest_robot_q, latest_robot_base_quat, time.monotonic_ns(), known_grip_targets)
                         set_pico_tracking_armed(False, "terminal g")
                         log(f"{gc_gate.policy.upper()} v2 policy enabled")
                     except ValueError as exc:
@@ -2040,6 +2057,8 @@ def main() -> int:
                 log("Press x to release GC, then r to start manual XR")
             elif keyboard_command == TerminalKeyInput.START:
                 if gc_gate is not None:
+                    if gc_gate.mode == "return_ready":
+                        gc_gate.stop(None)
                     gc_gate.mode = "manual"
                 if current_state != "teleop":
                     apply_state_request("teleop", "terminal r", tick_us)
@@ -2164,15 +2183,22 @@ def main() -> int:
             gc_q = None
             if gc_gate is not None:
                 before_fault = gc_gate.fault
+                was_returning = gc_gate.mode == "return_ready"
+                was_ready = gc_gate.ready_reached
                 gc_q = gc_gate.tick(latest_robot_q, latest_robot_base_quat, latest_robot_base_gyro,
                                     now_us() - gc_state_rx_us, time.monotonic_ns())
+                if was_returning:
+                    if gc_gate.mode != "return_ready":
+                        log(f"Q_READY return stopped: {gc_gate.fault}")
+                    elif gc_gate.ready_reached and not was_ready:
+                        log("Holding both arms at Q_READY (0 rad); g enables policy, x releases arms")
                 if gc_gate.mode == "policy" and gc_gate.fault != before_fault:
                     if gc_gate.fault:
                         log(f"Policy target held: {gc_gate.fault}")
                     else:
                         log("Policy targets resumed")
             if gc_q is not None:
-                policy_mode = f"{gc_gate.policy}_v2"
+                policy_mode = f"{gc_gate.policy}_v2" if gc_gate.mode == "policy" else "arms_ready"
                 qp_payload = qp_sample_reference(
                     gc_q, state=current_state, source=policy_mode, control_mode=policy_mode,
                     feasible=True, timestamp_us=tick_us,

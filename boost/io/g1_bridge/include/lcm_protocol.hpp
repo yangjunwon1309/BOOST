@@ -13,6 +13,9 @@ constexpr uint32_t kRobotStateMagic = 0x31545347U;  // "GST1" little-endian.
 constexpr uint16_t kProtocolVersion = 1;
 constexpr uint16_t kStateFlagHasTorsoImu = 1U << 0;
 constexpr uint16_t kStateFlagArmLpfOverride = 1U << 1;
+constexpr uint16_t kStateFlagHasDex1Targets = 1U << 2;
+constexpr uint16_t kStateFlagDex1LeftClosed = 1U << 3;
+constexpr uint16_t kStateFlagDex1RightClosed = 1U << 4;
 
 #pragma pack(push, 1)
 struct RobotStatePacket {

@@ -28,6 +28,9 @@ ROBOT_STATE_MAGIC = 0x31545347
 ROBOT_STATE_VERSION = 1
 ROBOT_STATE_FLAG_HAS_TORSO_IMU = 1 << 0
 ROBOT_STATE_FLAG_ARM_LPF_OVERRIDE = 1 << 1
+ROBOT_STATE_FLAG_HAS_DEX1_TARGETS = 1 << 2
+ROBOT_STATE_FLAG_DEX1_LEFT_CLOSED = 1 << 3
+ROBOT_STATE_FLAG_DEX1_RIGHT_CLOSED = 1 << 4
 
 FLAG_LEFT_GRIP = 1 << 1
 FLAG_RIGHT_GRIP = 1 << 2
@@ -97,6 +100,7 @@ class RobotState:
     lowstate_sequence: int = 0
     mode_machine: int = 0
     arm_lpf_override_supported: bool = False
+    dex1_grip_targets: tuple[bool, bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -158,6 +162,7 @@ def pack_robot_state(
     q: Sequence[float] | np.ndarray,
     dq: Sequence[float] | np.ndarray,
     tau_est: Sequence[float] | np.ndarray,
+    dex1_grip_targets: tuple[bool, bool] | None = None,
 ) -> bytes:
     """Encode the packed GST1 telemetry format consumed by PATH and DreamWaQ."""
     has_torso_imu = torso_quat_wxyz is not None
@@ -182,6 +187,13 @@ def pack_robot_state(
         + _float_vector(tau_est, NUM_MOTORS, "tau_est").tolist()
     )
     flags = ROBOT_STATE_FLAG_HAS_TORSO_IMU if has_torso_imu else 0
+    if dex1_grip_targets is not None:
+        left, right = dex1_grip_targets
+        flags |= ROBOT_STATE_FLAG_HAS_DEX1_TARGETS
+        if left:
+            flags |= ROBOT_STATE_FLAG_DEX1_LEFT_CLOSED
+        if right:
+            flags |= ROBOT_STATE_FLAG_DEX1_RIGHT_CLOSED
     return _STATE_PACKET.pack(
         ROBOT_STATE_MAGIC,
         ROBOT_STATE_VERSION,
@@ -198,12 +210,16 @@ def unpack_robot_state(packet: bytes) -> RobotState:
     if len(packet) != _STATE_PACKET.size:
         raise ValueError(f"robot state packet size {len(packet)} != {_STATE_PACKET.size}")
     values = _STATE_PACKET.unpack(packet)
-    magic, version = values[:2]
+    magic, version, flags = values[:3]
     if magic != 0x31545347 or version != 1:  # GST1
         raise ValueError(f"unexpected robot state header magic=0x{magic:08x} version={version}")
     sequence = int(values[3])
     timestamp_us = int(values[5])
     floats = np.asarray(values[7:], dtype=np.float64)
+    dex1_grip_targets = None
+    if flags & ROBOT_STATE_FLAG_HAS_DEX1_TARGETS:
+        dex1_grip_targets = (bool(flags & ROBOT_STATE_FLAG_DEX1_LEFT_CLOSED),
+                             bool(flags & ROBOT_STATE_FLAG_DEX1_RIGHT_CLOSED))
     return RobotState(
         sequence=sequence,
         timestamp_us=timestamp_us,
@@ -215,5 +231,6 @@ def unpack_robot_state(packet: bytes) -> RobotState:
         tau_est=floats[78:107].copy(),
         lowstate_sequence=int(values[4]),
         mode_machine=int(values[6]),
-        arm_lpf_override_supported=bool(values[2] & ROBOT_STATE_FLAG_ARM_LPF_OVERRIDE),
+        arm_lpf_override_supported=bool(flags & ROBOT_STATE_FLAG_ARM_LPF_OVERRIDE),
+        dex1_grip_targets=dex1_grip_targets,
     )

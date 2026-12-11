@@ -11,7 +11,7 @@ import numpy as np
 import yaml
 import zmq
 
-from boost.io.path_transport.g1_direct_protocol import validate_arm_smoothing_tau
+from boost.io.path_transport.g1_direct_protocol import ARM_COUNT, ARM_START, validate_arm_smoothing_tau
 
 ROOT = Path(__file__).resolve().parents[3]
 URDF = ROOT / "assets/robot/g1_29dof_with_dex1.urdf"
@@ -25,6 +25,10 @@ MOTION_PROFILES = ("conservative", "responsive", "direct", "raw")
 DIRECT_IDLE_NS = 320_000_000
 RAW_TIMEOUT_MS = 1000
 RAW_TIMEOUT_NS = RAW_TIMEOUT_MS * 1_000_000
+READY_STATE_MAX_AGE_US = 200_000
+ARM_JOINTS = slice(ARM_START, ARM_START + ARM_COUNT)
+QUINTIC_PEAK_VELOCITY = 1.875
+QUINTIC_PEAK_ACCELERATION = 10 / np.sqrt(3)
 
 
 def load_config(path, motion_profile="conservative"):
@@ -111,8 +115,8 @@ def make_points(start, end):
 
 def max_move(config):
     # Peak first and second derivatives of the unit quintic.
-    return min(config["max_velocity_rad_s"] * .2 / 1.875,
-               config["max_acceleration_rad_s2"] * .2**2 / (10 / np.sqrt(3)))
+    return min(config["max_velocity_rad_s"] * .2 / QUINTIC_PEAK_VELOCITY,
+               config["max_acceleration_rad_s2"] * .2**2 / QUINTIC_PEAK_ACCELERATION)
 
 
 def max_direct_move(config, policy):
@@ -154,6 +158,8 @@ class PolicyGate:
         self.ready = None
         self.last_measured_q = None
         self.arm_smoothing_tau = None
+        self.ready_return = None
+        self.ready_reached = False
 
     def stop(self, reason):
         self.mode = "idle"
@@ -164,8 +170,45 @@ class PolicyGate:
         self.paused = False
         self.fault = reason
         self.arm_smoothing_tau = None
+        self.ready_return = None
+        self.ready_reached = False
+
+    def return_to_ready(self, q, target, robot_age_us, now_ns, current_grips):
+        if q is None or not np.isfinite(q).all() or not 0 <= robot_age_us <= READY_STATE_MAX_AGE_US:
+            raise ValueError("waiting for fresh G1 joint state")
+        if current_grips is None:
+            ready = self.ready
+            if ready is not None and 0 <= now_ns - ready["time_ns"] <= READY_STATE_MAX_AGE_US * 1000:
+                current_grips = ready.get("hand_grips")
+            if (not isinstance(current_grips, list) or len(current_grips) != 2
+                    or any(type(bit) is not bool for bit in current_grips)):
+                raise ValueError("waiting for fresh Dex1 open/close commands")
+
+        start, end = q[ARM_JOINTS].copy(), target[ARM_JOINTS].copy()
+        distance = float(np.max(np.abs(end - start)))
+        duration = max(PERIOD_NS / 1e9,
+                       QUINTIC_PEAK_VELOCITY * distance / self.config["max_velocity_rad_s"],
+                       np.sqrt(QUINTIC_PEAK_ACCELERATION * distance / self.config["max_acceleration_rad_s2"]))
+        self.stop(None)
+        self.mode = "return_ready"
+        self.left_grip, self.right_grip = current_grips
+        self.ready_return = start, end, now_ns, int(np.ceil(duration * 1e9))
+        return duration
+
+    def _tick_ready_return(self, q, robot_age_us, now_ns):
+        if q is None or not np.isfinite(q).all() or not 0 <= robot_age_us <= READY_STATE_MAX_AGE_US:
+            self.stop("G1 joint state stale during ready return")
+            return None
+        start, end, started_ns, duration_ns = self.ready_return
+        phase = float(np.clip((now_ns - started_ns) / duration_ns, 0.0, 1.0))
+        self.ready_reached = phase >= 1.0
+        command = q.copy()
+        command[ARM_JOINTS] = end if self.ready_reached else start + blend(phase) * (end - start)
+        return command
 
     def arm(self, q, base_quat, now_ns, current_grips):
+        if self.mode == "return_ready" and not self.ready_reached:
+            raise ValueError("arms are still returning to Q_READY")
         ready = self.ready
         max_age_ns = RAW_TIMEOUT_NS if self.raw else 200_000_000
         if ready is None or not 0 <= now_ns - ready["time_ns"] <= max_age_ns:
@@ -200,6 +243,8 @@ class PolicyGate:
         self.mode = "policy"
         self.fault = None
         self.arm_smoothing_tau = None
+        self.ready_return = None
+        self.ready_reached = False
 
     def set_grip_override(self, value):
         self.grip_override = value
@@ -315,6 +360,10 @@ class PolicyGate:
         if (isinstance(msg, dict) and msg.get("ready") is True
                 and msg.get("config_id") == self.config_id and type(msg.get("time_ns")) is int):
             self.ready = msg
+        if self.mode == "return_ready":
+            command = self._tick_ready_return(q, robot_age_us, now_ns)
+            self._send_feedback(now_ns)
+            return command
         if self.raw:
             command = self._tick_raw(msg, q, robot_age_us, now_ns) if self.mode == "policy" else None
             self._send_feedback(now_ns)

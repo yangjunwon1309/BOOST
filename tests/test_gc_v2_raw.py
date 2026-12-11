@@ -129,6 +129,57 @@ def test_raw_lpf_override_lasts_only_while_policy_target_is_active(gate):
     assert gate.arm_smoothing_tau is None
 
 
+def test_ready_return_replaces_policy_and_holds_both_arms_at_zero(gate):
+    gate, q = gate
+    q[:15] = .2
+    q[control.LEFT] = -.4
+    obsolete_plan = plan(gate, gate.hi, 1, NOW)
+    zero = np.zeros(29)
+    duration = gate.return_to_ready(q, zero, 0, NOW, (True, False))
+    assert gate.mode == "return_ready" and gate.session is None
+    assert (gate.left_grip, gate.right_grip) == (True, False)
+    assert gate.arm_smoothing_tau is None
+    np.testing.assert_array_equal(tick(gate, q, NOW), q)
+
+    with pytest.raises(ValueError, match="still returning"):
+        gate.arm(q, QUAT, NOW, (True, False))
+    gate.inbox.incoming = obsolete_plan
+    halfway = tick(gate, q, NOW + int(duration * 5e8))
+    np.testing.assert_allclose(halfway[control.ARM_JOINTS], q[control.ARM_JOINTS] / 2., atol=1e-8)
+    np.testing.assert_array_equal(halfway[:15], q[:15])
+    assert gate.outbox.last["mode"] == "return_ready"
+
+    reached = NOW + int(duration * 1e9) + 1
+    np.testing.assert_array_equal(tick(gate, q, reached)[control.ARM_JOINTS], np.zeros(14))
+    assert gate.ready_reached
+    np.testing.assert_array_equal(tick(gate, q, reached + 2_000_000)[control.ARM_JOINTS], np.zeros(14))
+    gate.ready["time_ns"] = reached
+    gate.arm(q, QUAT, reached, (True, False))
+    assert gate.mode == "policy" and gate.session != obsolete_plan["session"]
+
+
+def test_ready_return_requires_fresh_state_and_clears_on_stop(gate):
+    gate, q = gate
+    with pytest.raises(ValueError, match="fresh G1"):
+        gate.return_to_ready(q, np.zeros(29), control.READY_STATE_MAX_AGE_US + 1, NOW, None)
+    assert gate.mode == "policy"
+    gate.return_to_ready(q, np.zeros(29), 0, NOW, None)
+    assert tick(gate, q, NOW + 1, age=control.READY_STATE_MAX_AGE_US + 1) is None
+    assert gate.fault == "G1 joint state stale during ready return" and gate.mode == "idle"
+    gate.return_to_ready(q, np.zeros(29), 0, NOW, None)
+    gate.stop("operator stop")
+    assert tick(gate, q, NOW + 1) is None
+
+
+def test_ready_return_accepts_bridge_grip_targets_before_policy_messages(gate):
+    gate, q = gate
+    gate.stop("new PATH session")
+    gate.ready = None
+    gate.return_to_ready(q, np.zeros(29), 0, NOW, (False, True))
+    np.testing.assert_array_equal(tick(gate, q, NOW), q)
+    assert (gate.left_grip, gate.right_grip) == (False, True)
+
+
 def test_policy_raw_fault_only_on_stale_input(monkeypatch):
     from boost.teleop.path_streaming import gc_v2_policy_source as source
 

@@ -284,9 +284,14 @@ class G1LowLevelBridge {
     if (!maybe_low_state) {
       return;
     }
+    std::optional<uint16_t> dex1_target_flags;
+    if (options_.hand_backend == "dex1" && !options_.dry_run_actions) {
+      dex1_target_flags = dex1_target_flags_.load();
+    }
     lcm_state_publisher_->Publish(*maybe_low_state,
                                   imu_torso_buffer_.Get(),
-                                  lowstate_count_.load());
+                                  lowstate_count_.load(),
+                                  dex1_target_flags);
   }
 
   bool InitializeHands() {
@@ -305,18 +310,21 @@ class G1LowLevelBridge {
   void UpdateGripCommands(const ActionCommand& command) {
     if (options_.hand_backend != "dex1") return;
 
-    if (command.left_grip != last_left_grip_) {
+    const uint16_t next_flags =
+        (command.left_grip ? g1_lcm::kStateFlagDex1LeftClosed : 0) |
+        (command.right_grip ? g1_lcm::kStateFlagDex1RightClosed : 0);
+    const uint16_t changed = next_flags ^ dex1_target_flags_.load();
+    if (changed & g1_lcm::kStateFlagDex1LeftClosed) {
       dex1_hands_.SetGripCommand(true, command.left_grip);
-      last_left_grip_ = command.left_grip;
       std::cout << "[bridge] Dex1 left hand: "
                 << (command.left_grip ? "CLOSE" : "OPEN") << '\n';
     }
-    if (command.right_grip != last_right_grip_) {
+    if (changed & g1_lcm::kStateFlagDex1RightClosed) {
       dex1_hands_.SetGripCommand(false, command.right_grip);
-      last_right_grip_ = command.right_grip;
       std::cout << "[bridge] Dex1 right hand: "
                 << (command.right_grip ? "CLOSE" : "OPEN") << '\n';
     }
+    if (changed) dex1_target_flags_.store(next_flags);
   }
 
   void UpdateCommandFromActionSource() {
@@ -458,8 +466,7 @@ class G1LowLevelBridge {
   std::atomic<uint64_t> action_applied_count_{0};
   std::atomic<uint64_t> crc_error_count_{0};
   std::atomic_bool arm_sdk_armed_{false};
-  bool last_left_grip_ = false;
-  bool last_right_grip_ = false;
+  std::atomic<uint16_t> dex1_target_flags_{0};  // OPEN until PATH requests otherwise.
 };
 
 void PrintUsage(const char* argv0) {

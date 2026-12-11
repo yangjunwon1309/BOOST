@@ -8,10 +8,13 @@ import numpy as np
 import pytest
 
 from boost.io.path_transport.g1_direct_protocol import (
+    pack_robot_state,
     pack_upper_command,
+    unpack_robot_state,
     unpack_upper_command,
 )
 from boost.teleop.path_streaming.path_state_machine_bridge import (
+    TerminalKeyInput,
     hand_control_from_fields,
 )
 
@@ -80,6 +83,27 @@ def test_hand_control_fields_and_pdu1_grip_flag_round_trip() -> None:
     assert command.left_grip
     assert not command.right_grip
     assert len(packet) == 192 and command.arm_smoothing_tau is None
+
+
+@pytest.mark.parametrize("key", ["z", "Z"])
+def test_path_terminal_ready_key(monkeypatch, key):
+    keyboard = TerminalKeyInput(enabled=False)
+    keyboard.enabled = True
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(read=lambda _: key))
+    monkeypatch.setattr("select.select", lambda *args: ([object()], [], []))
+    assert keyboard.poll_command() == TerminalKeyInput.READY
+
+
+@pytest.mark.parametrize("targets", [None, (False, False), (False, True), (True, False), (True, True)])
+def test_robot_state_preserves_dex1_grip_targets(targets):
+    packet = pack_robot_state(
+        sequence=7, lowstate_sequence=3, timestamp_us=123456, mode_machine=0,
+        base_quat_wxyz=[1., 0., 0., 0.], base_gyro=np.zeros(3), base_accel=np.zeros(3),
+        torso_quat_wxyz=None, torso_gyro=None, torso_accel=None,
+        q=np.zeros(29), dq=np.zeros(29), tau_est=np.zeros(29), dex1_grip_targets=targets,
+    )
+    assert len(packet) == 461
+    assert unpack_robot_state(packet).dex1_grip_targets == targets
 
 
 @pytest.mark.parametrize("tau", [0.0, 0.02])

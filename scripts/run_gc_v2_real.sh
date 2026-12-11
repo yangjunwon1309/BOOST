@@ -18,7 +18,10 @@ if [[ ! -x "$python" ]]; then
   echo "Thor Pixi environment is missing at $python" >&2
   exit 2
 fi
-export PYTHONPATH="$input_root/preflight_tools/cv411:$extra:$extra/cmeel.prefix/lib/python3.12/site-packages:$analysis/deps:$PWD/external/g1_arm_teleop:${PYTHONPATH:-}"
+cv_dir="$input_root/preflight_tools/cv411"
+[[ -d "$extra" ]] || extra="$data_root/boost_eval_in/runtime_deps"
+[[ -d "$cv_dir" ]] || cv_dir="$data_root/boost_eval_in/preflight_tools/cv411"
+export PYTHONPATH="$cv_dir:$extra:$extra/cmeel.prefix/lib/python3.12/site-packages:$analysis/deps:$PWD/external/g1_arm_teleop:${PYTHONPATH:-}"
 export HF_MODULES_CACHE="$analysis/hf_modules"
 export HF_HUB_CACHE="$analysis/hf_cache"
 export HF_HUB_OFFLINE=1

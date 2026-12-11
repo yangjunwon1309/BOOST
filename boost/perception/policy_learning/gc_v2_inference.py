@@ -1,6 +1,5 @@
 """Frozen GC and BC v2 feature and flow inference, independent of robot I/O."""
 
-import hashlib
 from pathlib import Path
 
 import numpy as np
@@ -9,9 +8,11 @@ from transformers import AutoModel
 
 from boost.perception.image_graph_theia_t.embedding import _forward_batch
 from boost.perception.image_graph_theia_t.graph_right import _project_pca
+from .common import sha256_file
 from .flow_model import ConditionalFlowVectorField, flow_sample
 
 CAMERAS = ("head", "right_wrist")
+POLICY_LAYOUTS = {"bc": (156, 8, "action"), "gc": (164, 7, "z"), "gc_abs": (164, 10, "abs")}
 
 
 def load_arrays(path):
@@ -41,16 +42,12 @@ def sample_flow(model, condition, norm, device, prefix="z"):
 
 
 class PolicyInference:
-    def __init__(self, input_dir, encoder_dir, checkpoint, policy="gc"):
-        if policy not in ("gc", "bc"):
+    def __init__(self, input_dir, encoder_dir, checkpoint, policy="gc", *, device=None):
+        if policy not in POLICY_LAYOUTS:
             raise ValueError(f"Unknown v2 policy: {policy}")
         self.policy = policy
-        self.prefix = "z" if policy == "gc" else "action"
-        condition_width, action_width = (164, 7) if policy == "gc" else (156, 8)
+        condition_width, action_width, self.prefix = POLICY_LAYOUTS[policy]
         input_dir = Path(input_dir)
-        encoder_dir = Path(encoder_dir).resolve()
-        if not encoder_dir.is_dir():
-            raise FileNotFoundError(encoder_dir)
         policy_dir = input_dir / "policy_v2"
         checkpoint = Path(checkpoint)
         if str(checkpoint).isdigit():
@@ -65,7 +62,10 @@ class PolicyInference:
         graph = load_arrays(centers_path)
         blocks = np.split(graph["mu"], np.cumsum(graph["component_dims"])[:-1])
         self.centers = [blocks[i].astype(np.float32) for i in (2, 4)]
-        for name, width in (("state", 156), (self.prefix, action_width)):
+        stats = [("state", 156), (self.prefix, action_width)]
+        if policy == "gc_abs":
+            stats.append(("z", 7))
+        for name, width in stats:
             for key in ("mean", "std"):
                 values = self.norm[f"{name}_{key}"]
                 if values.shape != (width,) or not np.isfinite(values).all() or (key == "std" and np.any(values <= 0)):
@@ -78,26 +78,37 @@ class PolicyInference:
                 raise ValueError("Invalid real feature calibration")
 
         self.hashes = {}
-        encoder_files = sorted(path for path in encoder_dir.rglob("*") if path.is_file())
-        if not encoder_files:
-            raise FileNotFoundError(f"No Theia artifacts under {encoder_dir}")
+        encoder_files = []
+        if encoder_dir is not None:
+            encoder_dir = Path(encoder_dir).resolve()
+            encoder_files = sorted(path for path in encoder_dir.rglob("*") if path.is_file())
+            if not encoder_files:
+                raise FileNotFoundError(f"No Theia artifacts under {encoder_dir}")
         for path in [self.checkpoint, norm_path, centers_path, *pca_paths, *encoder_files]:
-            with path.open("rb") as stream:
-                self.hashes[str(path)] = hashlib.file_digest(stream, "sha256").hexdigest()
-        if not torch.cuda.is_available():
-            raise RuntimeError("Thor CUDA is required")
+            self.hashes[str(path)] = sha256_file(path)
+        if device is None:
+            if not torch.cuda.is_available():
+                raise RuntimeError("Thor CUDA is required")
+            device = "cuda"
         torch.set_num_threads(1)
-        self.device = torch.device("cuda")
+        self.device = torch.device(device)
         self.model = ConditionalFlowVectorField(condition_width, action_width).to(self.device)
         self.model.load_state_dict(torch.load(self.checkpoint, map_location=self.device, weights_only=True), strict=True)
         self.model.eval()
-        self.encoder = AutoModel.from_pretrained(
-            encoder_dir, local_files_only=True, trust_remote_code=True,
-            feature_reduce_method=None, use_safetensors=True,
-        ).eval().to(self.device)
+        self.encoder = None
+        if encoder_dir is not None:
+            self.encoder = AutoModel.from_pretrained(
+                encoder_dir, local_files_only=True, trust_remote_code=True,
+                feature_reduce_method=None, use_safetensors=True,
+            ).eval().to(self.device)
 
     def encode(self, images):
-        pooled = _forward_batch(self.encoder, images).astype(np.float32)
+        if self.encoder is None:
+            raise RuntimeError("This policy instance uses cached pooled features")
+        return self._project_pair(_forward_batch(self.encoder, images))
+
+    def _project_pair(self, pooled):
+        pooled = np.asarray(pooled, dtype=np.float32)
         if pooled.shape != (2, 768) or not np.isfinite(pooled).all():
             raise ValueError(f"Invalid Theia pooled pair: {pooled.shape}")
         return np.concatenate([
@@ -105,12 +116,18 @@ class PolicyInference:
             for value, pca, center in zip(pooled, self.pca, self.centers, strict=True)
         ])
 
+    def state_from_pooled(self, pooled_head, pooled_wrist, proprio):
+        proprio = np.asarray(proprio, dtype=np.float32)
+        if proprio.shape != (28,) or not np.isfinite(proprio).all():
+            raise ValueError("Expected finite raw proprioception with shape (28,)")
+        return self.state(self._project_pair((pooled_head, pooled_wrist)), proprio)
+
     def state(self, camera_features, proprio):
         raw = np.concatenate((camera_features, proprio)).astype(np.float32)
         return (raw - self.norm["state_mean"]) / self.norm["state_std"]
 
     def predict(self, state, previous, valid):
         condition = state[None]
-        if self.policy == "gc":
+        if self.policy in ("gc", "gc_abs"):
             condition = gc_condition(condition, previous[None], [valid], self.norm)
         return sample_flow(self.model, condition, self.norm, self.device, self.prefix)[0]

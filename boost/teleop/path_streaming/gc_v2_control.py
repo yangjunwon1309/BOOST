@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 import uuid
 import xml.etree.ElementTree as ET
@@ -18,8 +19,10 @@ HANDOFF_NS = 90_000_000
 RIGHT = slice(22, 29)
 LEFT = slice(15, 22)
 PLAN_SCHEMA = "path.gc_v2.plan.v1"
-MOTION_PROFILES = ("conservative", "responsive", "direct")
+MOTION_PROFILES = ("conservative", "responsive", "direct", "raw")
 DIRECT_IDLE_NS = 320_000_000
+RAW_TIMEOUT_MS = 1000
+RAW_TIMEOUT_NS = RAW_TIMEOUT_MS * 1_000_000
 
 
 def load_config(path, motion_profile="conservative"):
@@ -28,11 +31,12 @@ def load_config(path, motion_profile="conservative"):
     if Path(path) != CONFIG:
         overrides = yaml.safe_load(Path(path).read_text())
         config.update(overrides)
+    raw = motion_profile == "raw"
     faster = motion_profile in ("responsive", "direct")
     if faster:
         for key, limit in (("max_velocity_rad_s", .60), ("max_acceleration_rad_s2", 6.0)):
             config[key] = overrides.get(key, limit)
-    elif motion_profile != "conservative":
+    elif motion_profile not in ("conservative", "raw"):
         raise ValueError(f"unknown motion profile: {motion_profile}")
     for key in ("plan_endpoint", "feedback_endpoint"):
         if not config[key].startswith("tcp://127.0.0.1:"):
@@ -42,7 +46,9 @@ def load_config(path, motion_profile="conservative"):
                        ("max_tracking_error_rad", .12),
                        ("max_velocity_rad_s", .60 if faster else .35),
                        ("max_acceleration_rad_s2", 6. if faster else 2.)):
-        if not 0 < config[key] <= limit:
+        if raw and key in ("camera_max_age_ms", "state_max_age_ms", "decision_deadline_ms"):
+            config[key] = RAW_TIMEOUT_MS
+        elif not 0 < config[key] <= limit:
             raise ValueError(f"{key} must be positive and at most {limit}")
     if not .01 <= config["joint_margin_rad"] <= .1:
         raise ValueError("joint_margin_rad must be between .01 and .1")
@@ -50,7 +56,11 @@ def load_config(path, motion_profile="conservative"):
         raise ValueError("expected ordered Dex1 hysteresis thresholds within its stroke")
     if type(config["grip_confirm_decisions"]) is not int or config["grip_confirm_decisions"] < 2:
         raise ValueError("require at least two grip confirmations")
-    config["direct_updates"] = motion_profile == "direct"
+    config["direct_updates"] = motion_profile in ("direct", "raw")
+    if raw:
+        config["raw"] = True
+    else:
+        config.pop("raw", None)
     return config
 
 
@@ -110,6 +120,7 @@ def max_direct_move(config, policy):
 class PolicyGate:
     def __init__(self, context, config):
         self.config = config
+        self.raw = config.get("raw", False)
         self.config_id = config_id(config)
         self.inbox = socket_latest(context, zmq.SUB, config["plan_endpoint"])
         self.outbox = socket_latest(context, zmq.PUB, config["feedback_endpoint"])
@@ -139,6 +150,7 @@ class PolicyGate:
         self.last_publish_ns = 0
         self.fault = None
         self.ready = None
+        self.last_measured_q = None
 
     def stop(self, reason):
         self.mode = "idle"
@@ -151,10 +163,11 @@ class PolicyGate:
 
     def arm(self, q, base_quat, now_ns, current_grips):
         ready = self.ready
-        if ready is None or not 0 <= now_ns - ready["time_ns"] <= 200_000_000:
+        max_age_ns = RAW_TIMEOUT_NS if self.raw else 200_000_000
+        if ready is None or not 0 <= now_ns - ready["time_ns"] <= max_age_ns:
             raise ValueError("GC publisher is not ready or its configuration differs")
         policy = ready.get("policy", "gc")
-        if policy not in ("gc", "bc"):
+        if policy not in ("gc", "bc", "gc_abs"):
             raise ValueError("unsupported policy for PATH")
         if current_grips is None:
             current_grips = ready.get("hand_grips")
@@ -165,6 +178,8 @@ class PolicyGate:
         self.anchor_sequence = -1
         self.recovery_sequence = -1
         self.left = q[LEFT].copy()
+        if self.raw:
+            self.last_measured_q = q.copy()
         self.base_q = q[:15].copy()
         self.base_quat = np.asarray(base_quat).copy()
         self.left_grip, self.right_grip = current_grips
@@ -191,6 +206,12 @@ class PolicyGate:
     def _pause(self, reason, q=None):
         """Discard motion with an invalid basis and wait for a fresh proposal."""
         self.plan = self.queued = None
+        if self.raw:
+            if not self.paused or self.anchor is None:
+                self.anchor = q[RIGHT].copy() if q is not None else None
+            self.paused = True
+            self.fault = reason
+            return
         moved = q is not None and self.anchor is not None and np.max(np.abs(
             np.r_[q[RIGHT] - self.anchor, q[LEFT] - self.left]
         )) > self.config["max_tracking_error_rad"]
@@ -254,7 +275,7 @@ class PolicyGate:
             raise ValueError("plan exceeds velocity or acceleration limit")
         if not direct and not np.allclose(points, make_points(start, end), atol=1e-8, rtol=0):
             raise ValueError("unexpected interpolation")
-        if self.policy == "gc" and not (0 <= float(msg["ik_position_m"]) <= .001
+        if self.policy in ("gc", "gc_abs") and not (0 <= float(msg["ik_position_m"]) <= .001
                                        and 0 <= float(msg["ik_rotation_rad"]) <= np.deg2rad(.5)):
             raise ValueError("IK residual exceeds tolerance")
         reference = self.plan["end"] if self.plan else self.anchor
@@ -288,6 +309,10 @@ class PolicyGate:
         if (isinstance(msg, dict) and msg.get("ready") is True
                 and msg.get("config_id") == self.config_id and type(msg.get("time_ns")) is int):
             self.ready = msg
+        if self.raw:
+            command = self._tick_raw(msg, q, robot_age_us, now_ns) if self.mode == "policy" else None
+            self._send_feedback(now_ns)
+            return command
         command = None
         if self.mode == "policy":
             usable_state = False
@@ -366,6 +391,52 @@ class PolicyGate:
                     self.anchor = None
         self._send_feedback(now_ns)
         return command
+
+    def _tick_raw(self, msg, q, robot_age_us, now_ns):
+        usable = q is not None and np.isfinite(q).all()
+        if usable:
+            self.last_measured_q = q.copy()
+        if not usable or robot_age_us > RAW_TIMEOUT_MS * 1000:
+            self._pause("G1 joint state stale or invalid", self.last_measured_q)
+        elif isinstance(msg, dict) and msg.get("session") == self.session and msg.get("fault"):
+            self._pause(str(msg["fault"])[:150], q)
+        else:
+            candidate = self._decode_raw(msg, now_ns)
+            if candidate is not None:
+                self.sequence, self.anchor, grip = candidate
+                self.anchor_sequence = self.sequence
+                self.last_publish_ns = now_ns
+                if self.grip_override is None:
+                    self.right_grip = grip
+                self.paused, self.fault = False, None
+            elif now_ns - (self.last_publish_ns or self.armed_ns) > RAW_TIMEOUT_NS:
+                self._pause("waiting for a fresh policy target", q)
+        if self.last_publish_ns or self.paused or self.grip_override is not None:
+            command = self.last_measured_q.copy()
+            command[LEFT], command[RIGHT] = self.left, self.anchor
+            return command
+        return None
+
+    def _decode_raw(self, msg, now_ns):
+        if (not isinstance(msg, dict) or msg.get("session") != self.session
+                or msg.get("policy", "gc") != self.policy or msg.get("schema") != PLAN_SCHEMA):
+            return None
+        seq, obs, expires = (msg.get(key) for key in ("sequence", "obs_ns", "expires_ns"))
+        if (any(type(x) is not int for x in (seq, obs, expires)) or seq <= self.sequence
+                or not self.armed_ns <= obs <= now_ns <= expires or expires != obs + RAW_TIMEOUT_NS):
+            return None
+        try:
+            target = np.asarray(msg["target_q"], dtype=float)
+            grip = msg["right_grip"]
+            if (target.shape != (7,) or not np.isfinite(target).all() or type(grip) is not bool
+                    or not np.isfinite(float(msg["grip_rad"]))):
+                return None
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        clipped = np.clip(target, self.lo, self.hi)
+        if not np.array_equal(target, clipped):
+            logging.getLogger(__name__).warning("Clipped raw right-arm target at joint margins (plan %d)", seq)
+        return seq, clipped, grip
 
     def _send_feedback(self, now_ns):
         send(self.outbox, {

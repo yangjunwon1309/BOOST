@@ -11,5 +11,5 @@ joint_margin_rad: 0.02
 grip_close_rad: 2.4
 grip_open_rad: 3.0
 grip_confirm_decisions: 2
-# Optional pelvis-frame bounds and scene keepouts. Live mode always checks self-collision.
+# Optional pelvis-frame bounds and scene keepouts for the limited motion profiles.
 workspace: null

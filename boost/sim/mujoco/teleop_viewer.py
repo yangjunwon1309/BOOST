@@ -5,6 +5,7 @@ import time
 
 import glfw
 import mujoco
+import numpy as np
 
 
 PREVIEW_CAMERAS = (
@@ -19,7 +20,11 @@ class TeleopViewer:
     def __init__(
         self, model: mujoco.MjModel, data: mujoco.MjData, *,
         key_callback: Callable[[int], None], camera_preview: bool = False,
+        overlay_provider: Callable[[], tuple[str, str, list[dict]]] | None = None,
     ):
+        self._overlay_provider = overlay_provider
+        self._overlay_next = 0.0
+        self._overlay_data = ("", "", [])
         self._previews = []
         if camera_preview:
             for name, label in PREVIEW_CAMERAS:
@@ -88,12 +93,54 @@ class TeleopViewer:
     def is_running(self):
         return not glfw.window_should_close(self._window)
 
-    def _render(self, camera, viewport):
+    def _append_overlay_markers(self):
+        left_text, right_text, markers = self._overlay_data
+        capacity = len(self._scene.geoms)
+        if self._scene.ngeom + len(markers) > capacity:
+            raise RuntimeError(
+                f"viewer scene has room for {capacity - self._scene.ngeom} markers, "
+                f"but overlay requested {len(markers)}"
+            )
+        identity = np.eye(3, dtype=np.float64).reshape(-1)
+        for marker in markers:
+            position = np.asarray(marker["pos"], dtype=np.float64)
+            rgba = np.asarray(marker["rgba"], dtype=np.float32)
+            radius = float(marker["radius"])
+            if (position.shape != (3,) or rgba.shape != (4,) or not np.isfinite(radius)
+                    or radius <= 0.0 or not np.all(np.isfinite(position))
+                    or not np.all(np.isfinite(rgba))):
+                raise ValueError(f"invalid viewer overlay marker: {marker}")
+            geom = self._scene.geoms[self._scene.ngeom]
+            mujoco.mjv_initGeom(
+                geom, mujoco.mjtGeom.mjGEOM_SPHERE,
+                np.asarray([radius, 0.0, 0.0], dtype=np.float64),
+                position, identity, rgba,
+            )
+            self._scene.ngeom += 1
+
+    def _render(self, camera, viewport, *, main_view: bool = False):
         mujoco.mjv_updateScene(
             self._model, self._data, self._options, None, camera,
             mujoco.mjtCatBit.mjCAT_ALL, self._scene,
         )
+        if main_view and self._overlay_provider is not None:
+            now = time.monotonic()
+            if now >= self._overlay_next:
+                self._overlay_data = self._overlay_provider()
+                if (not isinstance(self._overlay_data, tuple) or len(self._overlay_data) != 3
+                        or not isinstance(self._overlay_data[0], str)
+                        or not isinstance(self._overlay_data[1], str)
+                        or not isinstance(self._overlay_data[2], list)):
+                    raise TypeError("overlay_provider must return (left_text, right_text, markers)")
+                self._overlay_next = now + 1.0 / 30.0
+            self._append_overlay_markers()
         mujoco.mjr_render(viewport, self._scene, self._context)
+        if main_view and self._overlay_provider is not None:
+            left_text, right_text, _ = self._overlay_data
+            mujoco.mjr_overlay(
+                mujoco.mjtFont.mjFONT_NORMAL, mujoco.mjtGridPos.mjGRID_TOPLEFT,
+                viewport, left_text, right_text, self._context,
+            )
 
     def _render_previews(self, width, height):
         gap = 4
@@ -129,7 +176,10 @@ class TeleopViewer:
                 preview_height = min(int(width / len(self._previews) / camera_aspect), height * 2 // 5)
             if preview_height:
                 self._render_previews(width, preview_height)
-            self._render(self._camera, mujoco.MjrRect(0, preview_height, width, height - preview_height))
+            self._render(
+                self._camera, mujoco.MjrRect(0, preview_height, width, height - preview_height),
+                main_view=True,
+            )
             glfw.swap_buffers(self._window)
 
     def close(self):

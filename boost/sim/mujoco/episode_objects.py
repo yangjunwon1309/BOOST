@@ -122,3 +122,116 @@ class EpisodeObjects:
         data.qacc_warmstart[dofs[:, 1]] = 0.0
         mujoco.mj_forward(model, data)
         return float(np.mean(data.flexvert_xpos[start:stop, 1]))
+
+    def place_gray_aligned(
+        self, model: mujoco.MjModel, data: mujoco.MjData, flex_id: int,
+        target_xy_world: np.ndarray, yaw_world: float,
+    ) -> dict:
+        """Reset the gray flex and place its vertex center at a world XY/yaw."""
+        target_xy = np.asarray(target_xy_world, dtype=np.float64)
+        if target_xy.shape != (2,) or not np.all(np.isfinite(target_xy)):
+            raise ValueError("gray parcel target_xy_world must be a finite 2-vector")
+        if not np.isfinite(yaw_world):
+            raise ValueError("gray parcel yaw_world must be finite")
+        if flex_id < 0 or flex_id >= model.nflex:
+            raise ValueError(f"invalid gray parcel flex id: {flex_id}")
+
+        # F5 first restores the complete saved spawn state. Rejection below
+        # rolls back to that same pre-placement state.
+        self.reset(model, data)
+        rollback_qpos = data.qpos[self._positions].copy()
+        rollback_qvel = data.qvel[self._velocities].copy()
+        rollback_warmstart = data.qacc_warmstart[self._velocities].copy()
+
+        start = int(model.flex_vertadr[flex_id])
+        stop = start + int(model.flex_vertnum[flex_id])
+        node_bodies = np.asarray(model.flex_vertbodyid[start:stop], dtype=np.int64)
+        vertices = np.asarray(data.flexvert_xpos[start:stop], dtype=np.float64).copy()
+        nodes = np.asarray(data.xpos[node_bodies], dtype=np.float64).copy()
+        if not len(node_bodies) or vertices.shape != (len(node_bodies), 3):
+            raise RuntimeError("gray parcel flex nodes/vertices are unavailable")
+        if not np.all(np.isfinite(vertices)) or not np.all(np.isfinite(nodes)):
+            raise RuntimeError("gray parcel flex contains non-finite positions")
+        if np.any(model.body_jntnum[node_bodies] < 3):
+            raise RuntimeError("gray parcel flex nodes must each have three slide joints")
+
+        node_joints = model.body_jntadr[node_bodies, None] + np.arange(3)
+        qpos_addr = model.jnt_qposadr[node_joints]
+        dof_addr = model.jnt_dofadr[node_joints]
+        center0 = vertices.mean(axis=0)
+        cosine, sine = np.cos(yaw_world), np.sin(yaw_world)
+        rotation_z = np.asarray([
+            [cosine, -sine, 0.0],
+            [sine, cosine, 0.0],
+            [0.0, 0.0, 1.0],
+        ])
+        target_center = np.asarray([target_xy[0], target_xy[1], center0[2]])
+        new_nodes = (nodes - center0) @ rotation_z.T + target_center
+        data.qpos[qpos_addr] += new_nodes - nodes
+        data.qvel[dof_addr] = 0.0
+        data.qacc_warmstart[dof_addr] = 0.0
+        mujoco.mj_forward(model, data)
+
+        table_id = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "tabletop"))
+        if table_id < 0:
+            raise RuntimeError("gray scene has no tabletop geom")
+        table_center = np.asarray(data.geom_xpos[table_id], dtype=np.float64)
+        table_rotation = np.asarray(data.geom_xmat[table_id], dtype=np.float64).reshape(3, 3)
+        table_size = np.asarray(model.geom_size[table_id], dtype=np.float64)
+        table_top = table_center + table_rotation[:, 2] * table_size[2]
+        target_on_table = np.asarray([target_xy[0], target_xy[1], table_top[2]])
+        target_local = table_rotation.T @ (target_on_table - table_center)
+        inside_tabletop = bool(
+            abs(target_local[0]) <= table_size[0]
+            and abs(target_local[1]) <= table_size[1]
+        )
+
+        collisions = []
+        if inside_tabletop:
+            for contact_index in range(data.ncon):
+                contact = data.contact[contact_index]
+                flex_ids = {
+                    int(value) for value in getattr(contact, "flex", ()) if int(value) >= 0
+                }
+                if flex_id not in flex_ids or float(contact.dist) >= -0.001:
+                    continue
+                other_geoms = [
+                    int(geom) for geom in (contact.geom1, contact.geom2)
+                    if int(geom) >= 0 and int(geom) != table_id
+                ]
+                if not other_geoms:
+                    continue
+                names = [
+                    mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) or str(geom)
+                    for geom in other_geoms
+                ]
+                collisions.append({
+                    "distance_m": float(contact.dist), "geoms": names,
+                })
+
+        reason = None
+        if not inside_tabletop:
+            reason = "target_xy_outside_tabletop"
+        elif collisions:
+            reason = "parcel_penetrates_non_table_geom"
+
+        if reason is not None:
+            data.qpos[self._positions] = rollback_qpos
+            data.qvel[self._velocities] = rollback_qvel
+            data.qacc_warmstart[self._velocities] = rollback_warmstart
+            mujoco.mj_forward(model, data)
+
+        final_vertices = np.asarray(data.flexvert_xpos[start:stop], dtype=np.float64)
+        final_center = final_vertices.mean(axis=0)
+        return {
+            "placed": reason is None,
+            "reason": reason,
+            "target_xy_world_m": target_xy.tolist(),
+            "target_center_world_m": target_center.tolist(),
+            "parcel_center_world_m": final_center.tolist(),
+            "center_error_xy_mm": float(np.linalg.norm(final_center[:2] - target_xy) * 1000.0)
+            if reason is None else None,
+            "target_inside_tabletop": inside_tabletop,
+            "contact_check": "passed" if not collisions else "rejected",
+            "collisions": collisions,
+        }

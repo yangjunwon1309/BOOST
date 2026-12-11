@@ -7,7 +7,7 @@ EXTRA_PYTHON="/home/yjw/.cache/boost-sim-eval-v3/site-packages"
 PIXI_ENV="/home/yjw/.cache/boost-sim-eval-v3/.pixi/envs/default/bin"
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--camera-preview]|client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D] [--diag-only --label NAME --k 20]|report-gray|report-gap}" >&2
+  echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--parcel-ref median|TRIAL] [--camera-preview]|align-ref|align-check|client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D] [--diag-only --label NAME --k 20]|report-gray|report-gap}" >&2
   exit 2
 fi
 action="$1"
@@ -82,15 +82,24 @@ case "${action}" in
     ;;
   sim-gray)
     seed=0
+    parcel_ref=median
     sim_args=()
     while (($#)); do
       case "$1" in
         --seed)
           if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
-            echo "usage: $0 sim-gray [--seed N] [--camera-preview]" >&2
+            echo "usage: $0 sim-gray [--seed N] [--parcel-ref median|TRIAL] [--camera-preview]" >&2
             exit 2
           fi
           seed="$2"
+          shift 2
+          ;;
+        --parcel-ref)
+          if [[ $# -lt 2 || -z "$2" ]]; then
+            echo "usage: $0 sim-gray [--seed N] [--parcel-ref median|TRIAL] [--camera-preview]" >&2
+            exit 2
+          fi
+          parcel_ref="$2"
           shift 2
           ;;
         --camera-preview)
@@ -98,7 +107,7 @@ case "${action}" in
           shift
           ;;
         *)
-          echo "usage: $0 sim-gray [--seed N] [--camera-preview]" >&2
+          echo "usage: $0 sim-gray [--seed N] [--parcel-ref median|TRIAL] [--camera-preview]" >&2
           exit 2
           ;;
       esac
@@ -106,6 +115,7 @@ case "${action}" in
     if [[ "${BOOST_GC_WALK_HEADLESS:-0}" == "1" ]]; then
       sim_args+=(--headless)
     fi
+    sim_args+=(--parcel-ref "${parcel_ref}")
     unset MUJOCO_GL
     memory_max_bytes="$((available_kib * 1024 * 25 / 100))"
     systemd-run --user --scope \
@@ -148,6 +158,12 @@ case "${action}" in
       "${client_env[@]}" \
       "${PYTHON}" -m boost.sim.mujoco.gc_walk_client "${client_args[@]}"
     ;;
+  align-ref)
+    exec env BOOST_DATASET=gray "${PYTHON}" -m boost.sim.mujoco.gray_alignment align-ref
+    ;;
+  align-check)
+    exec env BOOST_DATASET=gray MUJOCO_GL=egl "${PYTHON}" -m boost.sim.mujoco.gray_alignment align-check
+    ;;
   report-gap)
     exec env BOOST_DATASET=gray "${PYTHON}" -m boost.sim.mujoco.gc_walk_client report-gap "$@"
     ;;
@@ -155,7 +171,7 @@ case "${action}" in
     exec env BOOST_DATASET=gray "${PYTHON}" -m boost.sim.mujoco.gc_walk_client report-gray "$@"
     ;;
   *)
-    echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--camera-preview]|client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D] [--diag-only --label NAME --k 20]|report-gray|report-gap}" >&2
+    echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--parcel-ref median|TRIAL] [--camera-preview]|align-ref|align-check|client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D] [--diag-only --label NAME --k 20]|report-gray|report-gap}" >&2
     exit 2
     ;;
 esac

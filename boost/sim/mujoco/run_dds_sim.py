@@ -305,6 +305,10 @@ def parse_args() -> argparse.Namespace:
         help="gray walk scene parcel spawn seed",
     )
     parser.add_argument(
+        "--parcel-ref", default="median",
+        help="gray F5 alignment reference: median or a trial name in align_ref.json",
+    )
+    parser.add_argument(
         "--gc-endpoint", default="tcp://127.0.0.1:5591",
         help="ZMQ REP endpoint used by the v4 GC walk client",
     )

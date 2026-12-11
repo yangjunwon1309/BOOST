@@ -65,6 +65,7 @@ IMPLEMENTATION_ERRORS = [
     "head_cache first run: added row_ids to the selected row inputs after a KeyError; no stage artifacts were written",
     "head_cache second run: corrected access to the already-unwrapped per_trial time alignment map; no stage artifacts were written",
     "theia_base first run: moved HF cache environment setup before transformer imports and added recovery for the already-saved model files",
+    "head_tokens first verification: compare the recomputed and cached values at FP16 storage precision; the initial FP32-to-FP16 comparison exceeded the tolerance due to rounding",
 ]
 
 
@@ -468,7 +469,7 @@ def run_head_tokens() -> dict:
     model = _load_base_model(device=device)
     for start in range(next_frame, frame_count, 256):
         end = min(frame_count, start + 256)
-        view_batch = np.asarray(views[start:end])
+        view_batch = np.array(views[start:end], copy=True)
         view_tensor = torch.from_numpy(view_batch).to(device=device, dtype=torch.uint8)
         tokens = tokens_from_views(model, view_tensor, (0, 0, 256, 192), device=device)
         cache[start:end] = tokens.cpu().numpy().astype(np.float16)
@@ -476,10 +477,14 @@ def run_head_tokens() -> dict:
         _write_json_atomic(progress, {**progress_base, "next_frame": end})
     check_rng = np.random.default_rng(0)
     verify_ids = check_rng.choice(frame_count, size=min(8, frame_count), replace=False).astype(np.int64)
-    verify_views = torch.from_numpy(np.asarray(views[verify_ids])).to(device=device, dtype=torch.uint8)
+    verify_views = torch.from_numpy(np.array(views[verify_ids], copy=True)).to(device=device, dtype=torch.uint8)
     verify_tokens = tokens_from_views(model, verify_views, (0, 0, 256, 192), device=device).cpu().numpy()
-    cached_tokens = np.asarray(cache[verify_ids], dtype=np.float32)
-    max_abs = float(np.max(np.abs(verify_tokens - cached_tokens))) if len(verify_ids) else 0.0
+    cached_tokens = np.asarray(cache[verify_ids], dtype=np.float16)
+    verify_tokens_fp16 = verify_tokens.astype(np.float16)
+    max_abs = (float(np.max(np.abs(verify_tokens_fp16.astype(np.float32) - cached_tokens.astype(np.float32))))
+               if len(verify_ids) else 0.0)
+    raw_fp32_to_fp16_max_abs = (float(np.max(np.abs(verify_tokens - cached_tokens.astype(np.float32))))
+                                if len(verify_ids) else 0.0)
     if max_abs > 1e-2:
         raise PolicyLearningError(f"head token cache verification failed: max abs {max_abs} > 1e-2")
     del cache
@@ -491,6 +496,7 @@ def run_head_tokens() -> dict:
         "internal_free_bytes_before": internal_free, "space_threshold_bytes": minimum_free,
         "used_ssd_fallback": cache_path == HEAD_TOKENS_FALLBACK,
         "verification": {"frame_ids": verify_ids.tolist(), "max_abs_diff": max_abs,
+                         "raw_fp32_to_cached_fp16_max_abs_diff": raw_fp32_to_fp16_max_abs,
                          "limit": 1e-2, "passed": True},
         "gpu_peak_allocated_bytes": int(torch.cuda.max_memory_allocated(device)),
         "gpu_peak_reserved_bytes": int(torch.cuda.max_memory_reserved(device)),

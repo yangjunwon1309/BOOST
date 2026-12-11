@@ -12,12 +12,15 @@ sys.path.insert(0, str(ROOT))
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("stage", choices=("state", "bc", "labels", "gc", "labels_abs", "gc_abs", "eval_real",
+    parser.add_argument("stage", choices=("state", "bc", "labels", "gc", "labels_abs", "gc_abs",
+                                           "labels_abs_fullE", "gc_abs_fullE", "fullE_check", "eval_real",
                                            "sim_data", "sim_calib", "sim_eval", "report"))
     args = parser.parse_args()
     from boost.perception.dataset_config import BOOST_DATASET
     if BOOST_DATASET == "gray" and args.stage in ("labels", "gc", "sim_eval"):
         parser.error(f"stage {args.stage!r} is not part of the gray absolute campaign")
+    if BOOST_DATASET != "gray" and args.stage in ("labels_abs_fullE", "gc_abs_fullE", "fullE_check"):
+        parser.error(f"stage {args.stage!r} is only available for BOOST_DATASET=gray")
     if args.stage == "state":
         from boost.perception.policy_learning.v2_dataset import run_v2_state
         result = run_v2_state()
@@ -33,6 +36,15 @@ def main() -> int:
     elif args.stage == "gc_abs":
         from boost.perception.policy_learning.v2_gc_abs_training import run_v2_gc_abs_training
         result = run_v2_gc_abs_training()
+    elif args.stage == "labels_abs_fullE":
+        from boost.perception.policy_learning.v2_labels_abs_fullE import run_v2_labels_abs_fullE
+        result = run_v2_labels_abs_fullE()
+    elif args.stage == "gc_abs_fullE":
+        from boost.perception.policy_learning.v2_gc_abs_training import run_v2_gc_abs_training
+        result = run_v2_gc_abs_training(variant="fullE")
+    elif args.stage == "fullE_check":
+        from boost.perception.policy_learning.v2_fullE_check import run_v2_fullE_check
+        result = run_v2_fullE_check()
     elif args.stage == "labels":
         from boost.perception.policy_learning.v2_labels import run_v2_labels
         result = run_v2_labels()

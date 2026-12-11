@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Mapping
 
 import numpy as np
@@ -165,6 +166,21 @@ def _load_policy(policy: str) -> tuple[ConditionalFlowVectorField, torch.device]
     return model, device
 
 
+@lru_cache(maxsize=2)
+def _load_policy_checkpoint(checkpoint_path: str) -> tuple[ConditionalFlowVectorField, torch.device]:
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = ConditionalFlowVectorField(164, 10).to(device)
+    checkpoint = torch.load(Path(checkpoint_path), map_location=device, weights_only=True)
+    model.load_state_dict(checkpoint, strict=True)
+    model.eval()
+    return model, device
+
+
+@lru_cache(maxsize=1)
+def _checkpoint_kinematics() -> G1Dex1Model:
+    return G1Dex1Model()
+
+
 def _sample(model: ConditionalFlowVectorField, condition: np.ndarray, device: torch.device) -> np.ndarray:
     tensor = torch.as_tensor(condition[None], dtype=torch.float32, device=device)
     with torch.no_grad():
@@ -219,7 +235,8 @@ def gc_act(obs: Mapping[str, object], state: Mapping[str, object],
 def gc_abs_act(obs: Mapping[str, object], state: Mapping[str, object],
                calibration: str | Mapping[str, object] | None = None, *,
                policy_model: ConditionalFlowVectorField | None = None,
-               device: torch.device | None = None) -> dict:
+               device: torch.device | None = None,
+               checkpoint_path: str | Path | None = None) -> dict:
     """Return five interpolated arm commands for an absolute pose+grip target."""
     if calibration is None:
         calib_mode = "mean_shift"
@@ -247,7 +264,10 @@ def gc_abs_act(obs: Mapping[str, object], state: Mapping[str, object],
     condition = np.concatenate((state_normalized, mprev * zhat_normalized,
                                 np.asarray([mprev], dtype=np.float32))).astype(np.float32)
     if policy_model is None:
-        model, selected_device = _load_policy("gc_abs")
+        if checkpoint_path is None:
+            model, selected_device = _load_policy("gc_abs")
+        else:
+            model, selected_device = _load_policy_checkpoint(str(Path(checkpoint_path).resolve()))
     else:
         model = policy_model
         selected_device = device or next(model.parameters()).device
@@ -256,7 +276,7 @@ def gc_abs_act(obs: Mapping[str, object], state: Mapping[str, object],
     from .v2_absolute import transform_from_absolute
 
     target_transform = transform_from_absolute(goal)
-    kinematics = G1Dex1Model()
+    kinematics = _checkpoint_kinematics() if checkpoint_path is not None else G1Dex1Model()
     solution = kinematics.ik_right_arm(q_now29, target_transform)
     with (ROOT / "configs/hands/dex1_1.yaml").open(encoding="utf-8") as stream:
         import yaml

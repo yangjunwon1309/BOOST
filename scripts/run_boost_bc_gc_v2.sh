@@ -13,7 +13,7 @@ if [[ "$BOOST_DATASET" == "gray" ]]; then
   RUN_LOG_ROOT="$ANALYSIS_ROOT/report/policy_v2"
 fi
 if [[ "$BOOST_DATASET" == "gray" ]]; then
-  STAGES=(state bc labels_abs gc_abs eval_real sim_data sim_calib report)
+  STAGES=(state bc labels_abs gc_abs labels_abs_fullE gc_abs_fullE fullE_check eval_real sim_data sim_calib report)
 else
   STAGES=(state bc labels gc eval_real sim_data sim_calib sim_eval report)
 fi

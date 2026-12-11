@@ -17,14 +17,20 @@ from .v2_common import V2_ROOT, finish_stage, stage_hash, validate_stage
 from .v2_dataset import NORM_PATH, ROWS_PATH
 
 
-def run_v2_gc_abs_training() -> dict:
+def run_v2_gc_abs_training(variant: str = "base") -> dict:
+    if variant not in ("base", "fullE"):
+        raise PolicyLearningError(f"unknown absolute GC training variant: {variant}")
     started = time.perf_counter()
+    labels_name = "labels_abs" if variant == "base" else "labels_abs_fullE"
+    stage_name = "gc_abs" if variant == "base" else "gc_abs_fullE"
+    labels_dir = V2_ROOT / labels_name
+    output = V2_ROOT / stage_name
     input_paths = [
         ROWS_PATH, NORM_PATH, V2_ROOT / "state.done.json",
-        *(V2_ROOT / "labels_abs" / name for name in (
+        *(labels_dir / name for name in (
             "states.npy", "zhat.npy", "mprev.npy", "goals.npy", "weights.npy", "summary.json",
         )),
-        V2_ROOT / "labels_abs.done.json",
+        V2_ROOT / f"{labels_name}.done.json",
     ]
     input_hashes, input_sha = stage_hash(input_paths)
     config = {
@@ -38,10 +44,10 @@ def run_v2_gc_abs_training() -> dict:
         "loss": "mean((v(c,(1-t)*epsilon+t*y,t) - (y-epsilon))**2)",
         "target_sampling": "stored labels_abs categorical weights over 64 candidates plus optional MAP slot",
     }
+    if variant == "fullE":
+        config["labels"] = "labels_abs_fullE"
     config_sha = sha256_json(config)
-    output = V2_ROOT / "gc_abs"
     outputs = [output / f"ema_{step}.pt" for step in FLOW_CHECKPOINTS] + [output / "summary.json"]
-    stage_name = "gc_abs"
     done = validate_stage(stage_name, input_sha, config_sha, outputs)
     if done is not None:
         return {**done["result"], "stage": stage_name, "skipped": True}
@@ -53,12 +59,12 @@ def run_v2_gc_abs_training() -> dict:
     np_rng = np.random.default_rng(0)
     device = torch.device("cuda")
     torch.cuda.reset_peak_memory_stats(device)
-    condition_state = np.asarray(np.load(V2_ROOT / "labels_abs/states.npy", mmap_mode="r", allow_pickle=False), dtype=np.float32)
-    zhat = np.asarray(np.load(V2_ROOT / "labels_abs/zhat.npy", mmap_mode="r", allow_pickle=False), dtype=np.float32)
-    mprev = np.asarray(np.load(V2_ROOT / "labels_abs/mprev.npy", mmap_mode="r", allow_pickle=False), dtype=np.float32)
-    goals = np.array(np.load(V2_ROOT / "labels_abs/goals.npy", mmap_mode="r", allow_pickle=False),
+    condition_state = np.asarray(np.load(labels_dir / "states.npy", mmap_mode="r", allow_pickle=False), dtype=np.float32)
+    zhat = np.asarray(np.load(labels_dir / "zhat.npy", mmap_mode="r", allow_pickle=False), dtype=np.float32)
+    mprev = np.asarray(np.load(labels_dir / "mprev.npy", mmap_mode="r", allow_pickle=False), dtype=np.float32)
+    goals = np.array(np.load(labels_dir / "goals.npy", mmap_mode="r", allow_pickle=False),
                       dtype=np.float32, copy=True)
-    weights = np.array(np.load(V2_ROOT / "labels_abs/weights.npy", mmap_mode="r", allow_pickle=False),
+    weights = np.array(np.load(labels_dir / "weights.npy", mmap_mode="r", allow_pickle=False),
                        dtype=np.float32, copy=True)
     condition_np = np.concatenate((condition_state, mprev[:, None] * zhat, mprev[:, None]), axis=1).astype(np.float32)
     if condition_np.shape != (len(condition_state), 164) or goals.shape != (len(condition_state), 65, 10):
@@ -123,7 +129,8 @@ def run_v2_gc_abs_training() -> dict:
         for step in FLOW_CHECKPOINTS
     }
     summary = {
-        "stage": stage_name, "policy": "gc_abs", "skipped": False,
+        "stage": stage_name, "policy": stage_name, "skipped": False,
+        **({"labels": labels_name} if variant == "fullE" else {}),
         "training_rows": int(training_count), "condition_dim": 164, "action_dim": 10,
         "steps": FLOW_STEPS, "loss_every_5000": loss_curve,
         "sampled_map_slot_fraction": sampled_map_count / sampled_count,

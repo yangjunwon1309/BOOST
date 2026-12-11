@@ -399,8 +399,7 @@ def _hand_pose_pelvis(model: mj.MjModel, data: mj.MjData) -> tuple[np.ndarray, n
 def _gc_abs_prediction(observation: dict[str, np.ndarray], norm: dict[str, np.ndarray],
                        calib: str, model: ConditionalFlowVectorField, device: torch.device,
                        kinematics: G1Dex1Model, q_now29: np.ndarray, zhat_raw: np.ndarray,
-                       mprev: int, current_command_arm: np.ndarray,
-                       q_closed: float, q_open: float) -> dict[str, Any]:
+                       mprev: int, q_closed: float, q_open: float) -> dict[str, Any]:
     state = _state_from_pooled(observation, norm, calib)
     z_mean = np.asarray(norm["z_mean"], dtype=np.float32)
     z_std = np.asarray(norm["z_std"], dtype=np.float32)
@@ -418,14 +417,10 @@ def _gc_abs_prediction(observation: dict[str, np.ndarray], norm: dict[str, np.nd
     target = transform_from_absolute(goal)
     solution = kinematics.ik_right_arm(q_now29, target)
     grip = float(np.clip(goal[9], min(q_closed, q_open), max(q_closed, q_open)))
-    fractions = np.arange(1, 6, dtype=np.float64)[:, None] / 5.0
-    arm_commands = (np.asarray(current_command_arm, dtype=np.float64)[None, :]
-                    + fractions * (solution.q_arm7 - np.asarray(current_command_arm)[None, :]))
-    commands = np.column_stack((arm_commands, np.full(5, grip, dtype=np.float64))).astype(np.float32)
     current = kinematics.forward(q_now29)
     return {
         "state": state, "condition": condition_np, "absolute_goal": goal.astype(np.float32),
-        "T_goal": target, "commands": commands, "solution": solution,
+        "T_goal": target, "solution": solution,
         "current_transform": current, "grip_raw": float(goal[9]),
         "grip_command": grip,
     }
@@ -440,7 +435,7 @@ def _gc_abs_equivalence_check(samples: list[dict[str, Any]], norm: dict[str, np.
     ours = _gc_abs_prediction(
         sample["observation"], norm, calib, model, device, kinematics,
         sample["q_now29"], sample["zhat_raw"], sample["mprev"],
-        sample["current_command_arm"], float(mapping["q_closed"]), float(mapping["q_open"]),
+        float(mapping["q_closed"]), float(mapping["q_open"]),
     )
     reference = gc_abs_act(
         sample["observation"], {
@@ -673,9 +668,7 @@ class GrayClient:
         ik_errors_deg: list[float] = []
         target_movement_mm: list[float] = []
         prior_hand_pose = None
-        current_arm_command = _q29_from_sim(self.model, self.data)[22:29].astype(np.float64)
         active_arm_command = None
-        gc_commands = None
         cycle = 0
         stop_status = "complete"
         failure = None
@@ -729,26 +722,11 @@ class GrayClient:
                             mprev = 1
                         prediction = _gc_abs_prediction(
                             observation, self.norm, self.calib, self.policy_model, self.device,
-                            self.kinematics, q29, zhat, mprev, current_arm_command,
+                            self.kinematics, q29, zhat, mprev,
                             self.stroke.closed_rad, self.stroke.open_rad,
                         )
-                        reference = gc_abs_act(
-                            observation, {
-                                "q_now29": q29, "zhat_raw": zhat,
-                                "current_command_arm": current_arm_command, "mprev": mprev,
-                            }, calibration=self.calib, policy_model=self.policy_model,
-                            device=self.device,
-                        )
-                        target_difference = float(np.max(np.abs(
-                            prediction["T_goal"] - reference["T_goal"]
-                        )))
-                        if target_difference > 1e-6:
-                            raise RuntimeError(
-                                f"gray gc_abs T_goal differs from v2_runtime: {target_difference:.9g}"
-                            )
                         solution = prediction["solution"]
-                        gc_commands = prediction["commands"]
-                        active_arm_command = gc_commands[0, :7].astype(np.float64)
+                        active_arm_command = solution.q_arm7.astype(np.float64).copy()
                         grip_command = float(prediction["grip_command"])
                         current_transform = prediction["current_transform"]
                         target_movement = float(np.linalg.norm(
@@ -769,17 +747,10 @@ class GrayClient:
                             "target_movement_mm": target_movement,
                             "zhat": zhat.astype(float).tolist(), "mprev": mprev,
                             "grip_command_sent_rad": grip_command,
-                            "T_goal_runtime_max_abs_difference": target_difference,
                         })
                         prior_hand_pose = self._hand_pose_pelvis()
                     if active_arm_command is None:
                         raise RuntimeError("gray policy did not produce the initial arm command")
-                elif self.policy_name == "gc_abs":
-                    if gc_commands is None:
-                        raise RuntimeError("gray GC abs has no five-cycle command block")
-                    command_slot = cycle % self.decision_interval
-                    active_arm_command = gc_commands[command_slot, :7].astype(np.float64)
-                    grip_command = float(gc_commands[command_slot, 7])
 
                 closed = grip_command <= float(self.grasp_threshold["theta_median_rad"])
                 transitions += int(closed != last_closed)
@@ -864,8 +835,6 @@ class GrayClient:
                     other_force, float(stats.get("pelvis_z_min_m", self.data.qpos[2])),
                     float(stats.get("pelvis_z_max_m", self.data.qpos[2])),
                 ])
-                if self.policy_name == "gc_abs":
-                    current_arm_command = np.asarray(active_arm_command, dtype=np.float64).copy()
                 cycle += 1
                 if events["success"] is not None:
                     break

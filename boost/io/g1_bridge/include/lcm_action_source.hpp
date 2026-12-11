@@ -92,14 +92,16 @@ class LcmActionSource final : public ActionSource {
   }
 
   void HandleMessage(const lcm_recv_buf_t* buffer) {
-    if (!buffer ||
-        buffer->data_size != static_cast<int>(sizeof(g1_path::UpperCommandPacket))) {
+    const bool has_lpf = buffer && buffer->data_size == sizeof(g1_path::UpperCommandLpfPacket);
+    if (!buffer || (!has_lpf && buffer->data_size != sizeof(g1_path::UpperCommandPacket))) {
       ReportBadPacket("unexpected PATH arm packet size");
       return;
     }
 
     g1_path::UpperCommandPacket packet{};
     std::memcpy(&packet, buffer->data, sizeof(packet));
+    const uint16_t expected_version = has_lpf ? g1_path::kUpperCommandLpfVersion
+                                              : g1_path::kUpperCommandVersion;
     constexpr uint16_t kPathGripFlags =
         g1_path::kFlagLeftGrip | g1_path::kFlagRightGrip;
     const auto finite_arm = [](const auto& values) {
@@ -109,7 +111,7 @@ class LcmActionSource final : public ActionSource {
       return true;
     };
     if (packet.magic != g1_path::kUpperCommandMagic ||
-        packet.version != g1_path::kUpperCommandVersion ||
+        packet.version != expected_version ||
         (packet.flags & ~kPathGripFlags) != 0 || !finite_arm(packet.q_arm) ||
         !finite_arm(packet.dq_arm) || !finite_arm(packet.tau_arm)) {
       ReportBadPacket("invalid PATH arm packet header, flags, or joint values");
@@ -117,6 +119,16 @@ class LcmActionSource final : public ActionSource {
     }
 
     ActionCommand command;
+    if (has_lpf) {
+      float arm_smoothing_tau;
+      const auto* bytes = static_cast<const char*>(buffer->data);
+      std::memcpy(&arm_smoothing_tau, bytes + sizeof(packet), sizeof(arm_smoothing_tau));
+      if (!std::isfinite(arm_smoothing_tau) || arm_smoothing_tau < 0.0F) {
+        ReportBadPacket("invalid arm smoothing tau");
+        return;
+      }
+      command.arm_smoothing_tau = arm_smoothing_tau;
+    }
     for (int i = 0; i < g1_path::kArmCount; ++i) {
       const int motor = g1_path::kArmStart + i;
       command.q_target[motor] = packet.q_arm[i];
@@ -136,7 +148,7 @@ class LcmActionSource final : public ActionSource {
     const uint64_t count = ++packet_count_;
     if (count == 1) {
       std::cout << "[lcm-action] First PATH arm packet received. seq="
-                << packet.sequence << " protocol=PDU1\n";
+                << packet.sequence << " protocol_version=" << packet.version << '\n';
     } else if (packet.sequence > last_sequence_ + 1) {
       std::cerr << "[lcm-action] Sequence jump: last=" << last_sequence_
                 << " current=" << packet.sequence << '\n';

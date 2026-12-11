@@ -2902,6 +2902,7 @@ def main() -> int:
                             # >= 0.5; the G1 bridge maps it to Dex1 close/open.
                             left_grip=direct_left_grip,
                             right_grip=direct_right_grip,
+                            arm_smoothing_tau=gc_gate.arm_smoothing_tau if gc_q is not None else None,
                         ),
                     )
                     direct_command_sent = True

@@ -11,6 +11,8 @@ import numpy as np
 import yaml
 import zmq
 
+from boost.io.path_transport.g1_direct_protocol import validate_arm_smoothing_tau
+
 ROOT = Path(__file__).resolve().parents[3]
 URDF = ROOT / "assets/robot/g1_29dof_with_dex1.urdf"
 CONFIG = ROOT / "configs/teleop/gc_v2_real.yaml"
@@ -151,6 +153,7 @@ class PolicyGate:
         self.fault = None
         self.ready = None
         self.last_measured_q = None
+        self.arm_smoothing_tau = None
 
     def stop(self, reason):
         self.mode = "idle"
@@ -160,6 +163,7 @@ class PolicyGate:
         self.grip_override = None
         self.paused = False
         self.fault = reason
+        self.arm_smoothing_tau = None
 
     def arm(self, q, base_quat, now_ns, current_grips):
         ready = self.ready
@@ -195,6 +199,7 @@ class PolicyGate:
         self.policy = policy
         self.mode = "policy"
         self.fault = None
+        self.arm_smoothing_tau = None
 
     def set_grip_override(self, value):
         self.grip_override = value
@@ -211,6 +216,7 @@ class PolicyGate:
                 self.anchor = q[RIGHT].copy() if q is not None else None
             self.paused = True
             self.fault = reason
+            self.arm_smoothing_tau = None
             return
         moved = q is not None and self.anchor is not None and np.max(np.abs(
             np.r_[q[RIGHT] - self.anchor, q[LEFT] - self.left]
@@ -403,7 +409,7 @@ class PolicyGate:
         else:
             candidate = self._decode_raw(msg, now_ns)
             if candidate is not None:
-                self.sequence, self.anchor, grip = candidate
+                self.sequence, self.anchor, grip, self.arm_smoothing_tau = candidate
                 self.anchor_sequence = self.sequence
                 self.last_publish_ns = now_ns
                 if self.grip_override is None:
@@ -428,6 +434,9 @@ class PolicyGate:
         try:
             target = np.asarray(msg["target_q"], dtype=float)
             grip = msg["right_grip"]
+            arm_smoothing_tau = msg.get("arm_smoothing_tau")
+            if arm_smoothing_tau is not None:
+                arm_smoothing_tau = validate_arm_smoothing_tau(arm_smoothing_tau)
             if (target.shape != (7,) or not np.isfinite(target).all() or type(grip) is not bool
                     or not np.isfinite(float(msg["grip_rad"]))):
                 return None
@@ -436,7 +445,7 @@ class PolicyGate:
         clipped = np.clip(target, self.lo, self.hi)
         if not np.array_equal(target, clipped):
             logging.getLogger(__name__).warning("Clipped raw right-arm target at joint margins (plan %d)", seq)
-        return seq, clipped, grip
+        return seq, clipped, grip, arm_smoothing_tau
 
     def _send_feedback(self, now_ns):
         send(self.outbox, {
@@ -450,6 +459,8 @@ class PolicyGate:
             "moves_after_ns": self.plan["start_ns"] + PERIOD_NS if self.plan else now_ns,
             "grip": [self.left_grip, self.right_grip],
             "grip_override": self.grip_override,
+            "arm_lpf_override_supported": self.raw,
+            "arm_smoothing_tau": self.arm_smoothing_tau,
         })
 
     def close(self):

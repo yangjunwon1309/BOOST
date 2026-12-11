@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from boost.io.path_transport.g1_direct_protocol import (
     pack_upper_command,
@@ -59,12 +60,12 @@ def test_hand_control_fields_and_pdu1_grip_flag_round_trip() -> None:
         "left_grip": np.array([0.1], dtype=np.float32),
         "right_grip": np.array([0.7], dtype=np.float32),
     }
-    assert hand_control_from_fields(fields) == {
+    assert hand_control_from_fields(fields) == pytest.approx({
         "left_trigger": 0.6,
         "right_trigger": 0.4,
         "left_grip": 0.1,
         "right_grip": 0.7,
-    }
+    })
 
     packet = pack_upper_command(
         sequence=7,
@@ -78,3 +79,21 @@ def test_hand_control_fields_and_pdu1_grip_flag_round_trip() -> None:
     command = unpack_upper_command(packet)
     assert command.left_grip
     assert not command.right_grip
+    assert len(packet) == 192 and command.arm_smoothing_tau is None
+
+
+@pytest.mark.parametrize("tau", [0.0, 0.02])
+def test_upper_command_optional_lpf_round_trip(tau):
+    joints = np.arange(14, dtype=np.float32)
+    packet = pack_upper_command(sequence=7, timestamp_us=123456, q_arm=joints,
+                                dq_arm=joints + 1, tau_arm=joints + 2,
+                                left_grip=True, arm_smoothing_tau=tau)
+    command = unpack_upper_command(packet)
+    assert len(packet) == 196
+    assert command.arm_smoothing_tau == pytest.approx(tau)
+    assert command.left_grip and not command.right_grip
+    np.testing.assert_array_equal(command.q_arm, joints)
+    np.testing.assert_array_equal(command.dq_arm, joints + 1)
+    np.testing.assert_array_equal(command.tau_arm, joints + 2)
+    with pytest.raises(ValueError, match="header"):
+        unpack_upper_command(packet[:-4])

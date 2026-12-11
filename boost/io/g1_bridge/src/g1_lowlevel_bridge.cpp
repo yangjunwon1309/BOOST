@@ -363,6 +363,7 @@ class G1LowLevelBridge {
 
   void SetDirectMotorCommand(const ActionCommand& command) {
     MotorCommand motor_command;
+    motor_command.arm_smoothing_tau = command.arm_smoothing_tau;
     for (int i = G1_ARM_START_INDEX;
          i < G1_ARM_START_INDEX + G1_ARM_MOTOR_COUNT; ++i) {
       motor_command.q_target[i] = command.q_target[i];
@@ -404,7 +405,8 @@ class G1LowLevelBridge {
       motor.kp() = kps[i];
       motor.kd() = kds[i];
     }
-    if (arm_sdk_armed_.load()) {
+    const bool armed = arm_sdk_armed_.load();
+    if (armed) {
       for (int i = G1_ARM_START_INDEX;
            i < G1_ARM_START_INDEX + G1_ARM_MOTOR_COUNT; ++i) {
         auto& motor = dds_low_command.motor_cmd().at(i);
@@ -418,11 +420,15 @@ class G1LowLevelBridge {
 
     auto& marker = dds_low_command.motor_cmd().at(G1_ARM_SDK_ENABLE_INDEX);
     marker.mode() = 1;
-    marker.q() = arm_sdk_armed_.load() ? 1.0F : 0.0F;
+    marker.q() = armed ? 1.0F : 0.0F;
     marker.dq() = 0.0F;
     marker.tau() = 0.0F;
     marker.kp() = kArmSdkMarkerKp;
     marker.kd() = kArmSdkMarkerKd;
+    if (armed && raw.arm_smoothing_tau) {
+      marker.reserve() = g1_path::kArmSdkLpfTag;
+      marker.dq() = *raw.arm_smoothing_tau;
+    }
 
     dds_low_command.crc() =
         Crc32Core((uint32_t*)&dds_low_command, (sizeof(dds_low_command) >> 2) - 1);

@@ -109,6 +109,26 @@ def test_raw_initial_watchdog(gate):
     assert gate.paused
 
 
+def test_raw_lpf_override_lasts_only_while_policy_target_is_active(gate):
+    gate, q = gate
+    gate.inbox.incoming = {**plan(gate, gate.hi, 1, NOW), "arm_smoothing_tau": 0.0}
+    tick(gate, q, NOW)
+    assert gate.outbox.last["arm_lpf_override_supported"] is True
+    assert gate.arm_smoothing_tau == 0.0
+    tick(gate, q, NOW + 200_000_000)
+    assert gate.arm_smoothing_tau == 0.0
+    gate.inbox.incoming = {**plan(gate, gate.lo, 2, NOW + 300_000_000), "arm_smoothing_tau": -1.0}
+    tick(gate, q, NOW + 300_000_000)
+    assert gate.sequence == 1 and gate.arm_smoothing_tau == 0.0
+    tick(gate, q, NOW + control.RAW_TIMEOUT_NS + 1)
+    assert gate.paused and gate.arm_smoothing_tau is None
+    gate.inbox.incoming = {**plan(gate, gate.lo, 2, NOW + control.RAW_TIMEOUT_NS + 2), "arm_smoothing_tau": 0.02}
+    tick(gate, q, NOW + control.RAW_TIMEOUT_NS + 2)
+    assert gate.arm_smoothing_tau == 0.02
+    gate.stop("operator stop")
+    assert gate.arm_smoothing_tau is None
+
+
 def test_policy_raw_fault_only_on_stale_input(monkeypatch):
     from boost.teleop.path_streaming import gc_v2_policy_source as source
 

@@ -23,14 +23,17 @@ ROBOT_STATE_CHANNEL = "G1_ROBOT_STATE"
 # ASCII "PDU1" in a little-endian uint32.
 PATH_UPPER_COMMAND_MAGIC = 0x31554450
 PATH_UPPER_COMMAND_VERSION = 1
+PATH_UPPER_COMMAND_LPF_VERSION = 2
 ROBOT_STATE_MAGIC = 0x31545347
 ROBOT_STATE_VERSION = 1
 ROBOT_STATE_FLAG_HAS_TORSO_IMU = 1 << 0
+ROBOT_STATE_FLAG_ARM_LPF_OVERRIDE = 1 << 1
 
 FLAG_LEFT_GRIP = 1 << 1
 FLAG_RIGHT_GRIP = 1 << 2
 
 _UPPER_PACKET = struct.Struct("<IHHQq42f")
+_UPPER_PACKET_LPF = struct.Struct("<IHHQq43f")
 _STATE_PACKET = struct.Struct("<IHHQQqB107f")
 
 
@@ -45,6 +48,13 @@ def grip_flags(*, left_grip: bool, right_grip: bool) -> int:
     return (FLAG_LEFT_GRIP if left_grip else 0) | (FLAG_RIGHT_GRIP if right_grip else 0)
 
 
+def validate_arm_smoothing_tau(value: float) -> float:
+    value = float(value)
+    if not 0.0 <= value <= np.finfo(np.float32).max:
+        raise ValueError("arm smoothing tau must be finite and nonnegative (seconds)")
+    return value
+
+
 def pack_upper_command(
     *,
     sequence: int,
@@ -54,17 +64,23 @@ def pack_upper_command(
     tau_arm: Sequence[float] | np.ndarray,
     left_grip: bool = False,
     right_grip: bool = False,
+    arm_smoothing_tau: float | None = None,
 ) -> bytes:
     q = _float_vector(q_arm, ARM_COUNT, "q_arm")
     dq = _float_vector(dq_arm, ARM_COUNT, "dq_arm")
     tau = _float_vector(tau_arm, ARM_COUNT, "tau_arm")
-    return _UPPER_PACKET.pack(
+    packet, version = _UPPER_PACKET, PATH_UPPER_COMMAND_VERSION
+    joints = q.tolist() + dq.tolist() + tau.tolist()
+    if arm_smoothing_tau is not None:
+        packet, version = _UPPER_PACKET_LPF, PATH_UPPER_COMMAND_LPF_VERSION
+        joints.append(validate_arm_smoothing_tau(arm_smoothing_tau))
+    return packet.pack(
         PATH_UPPER_COMMAND_MAGIC,
-        PATH_UPPER_COMMAND_VERSION,
+        version,
         grip_flags(left_grip=left_grip, right_grip=right_grip),
         int(sequence),
         int(timestamp_us),
-        *(q.tolist() + dq.tolist() + tau.tolist()),
+        *joints,
     )
 
 
@@ -80,6 +96,7 @@ class RobotState:
     base_quat_wxyz: np.ndarray
     lowstate_sequence: int = 0
     mode_machine: int = 0
+    arm_lpf_override_supported: bool = False
 
 
 @dataclass(frozen=True)
@@ -91,15 +108,19 @@ class UpperCommand:
     tau_arm: np.ndarray
     left_grip: bool
     right_grip: bool
+    arm_smoothing_tau: float | None = None
 
 
 def unpack_upper_command(packet: bytes) -> UpperCommand:
-    """Decode PATH's 14-joint PDU1 command packet."""
-    if len(packet) != _UPPER_PACKET.size:
-        raise ValueError(f"upper command packet size {len(packet)} != {_UPPER_PACKET.size}")
-    values = _UPPER_PACKET.unpack(packet)
+    """Decode PATH's 14-joint command packet and optional LPF time constant."""
+    has_lpf = len(packet) == _UPPER_PACKET_LPF.size
+    if not has_lpf and len(packet) != _UPPER_PACKET.size:
+        raise ValueError(f"unexpected upper command packet size {len(packet)}")
+    layout = _UPPER_PACKET_LPF if has_lpf else _UPPER_PACKET
+    expected_version = PATH_UPPER_COMMAND_LPF_VERSION if has_lpf else PATH_UPPER_COMMAND_VERSION
+    values = layout.unpack(packet)
     magic, version, flags = values[:3]
-    if magic != PATH_UPPER_COMMAND_MAGIC or version != PATH_UPPER_COMMAND_VERSION:
+    if magic != PATH_UPPER_COMMAND_MAGIC or version != expected_version:
         raise ValueError(
             f"unexpected upper command header magic=0x{magic:08x} version={version}"
         )
@@ -107,7 +128,7 @@ def unpack_upper_command(packet: bytes) -> UpperCommand:
     timestamp_us = int(values[4])
     if flags & ~(FLAG_LEFT_GRIP | FLAG_RIGHT_GRIP):
         raise ValueError(f"upper command contains unsupported flags 0x{flags:04x}")
-    arms = np.asarray(values[5:], dtype=np.float32)
+    arms = np.asarray(values[5:5 + 3 * ARM_COUNT], dtype=np.float32)
     if not np.isfinite(arms).all():
         raise ValueError("upper command contains non-finite values")
     return UpperCommand(
@@ -118,6 +139,7 @@ def unpack_upper_command(packet: bytes) -> UpperCommand:
         tau_arm=arms[2 * ARM_COUNT :].copy(),
         left_grip=bool(flags & FLAG_LEFT_GRIP),
         right_grip=bool(flags & FLAG_RIGHT_GRIP),
+        arm_smoothing_tau=validate_arm_smoothing_tau(values[-1]) if has_lpf else None,
     )
 
 
@@ -193,4 +215,5 @@ def unpack_robot_state(packet: bytes) -> RobotState:
         tau_est=floats[78:107].copy(),
         lowstate_sequence=int(values[4]),
         mode_machine=int(values[6]),
+        arm_lpf_override_supported=bool(values[2] & ROBOT_STATE_FLAG_ARM_LPF_OVERRIDE),
     )

@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 static const std::string HG_ARM_SDK_TOPIC = "rt/arm_sdk";
@@ -17,6 +18,7 @@ constexpr int G1_ARM_MOTOR_COUNT = 14;
 constexpr int G1_ARM_SDK_ENABLE_INDEX = 29;
 
 struct MotorCommand {
+  std::optional<float> arm_smoothing_tau;
   std::array<float, G1_NUM_MOTOR> q_target = {};
   std::array<float, G1_NUM_MOTOR> dq_target = {};
   std::array<float, G1_NUM_MOTOR> kp = {};

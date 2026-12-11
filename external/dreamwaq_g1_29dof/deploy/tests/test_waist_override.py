@@ -171,6 +171,31 @@ def test_arm_sdk_waist_request_needs_enable_weight_and_fresh_sample(kwargs, expe
     assert src.get_waist_yaw_request() == (None if expected is None else pytest.approx(expected))
 
 
+@pytest.mark.parametrize("tau", [0.0, 0.02])
+def test_arm_sdk_lpf_override_is_sample_scoped(monkeypatch, tau):
+    now = source.time.monotonic()
+    monkeypatch.setattr(source.time, "monotonic", lambda: now)
+    src = arm_sdk_source()
+    src.smoothing_tau = 0.04
+    src._last_smooth_time = now - 0.02
+    motors = src._latest_msg.motor_cmd
+    marker = motors[source.ARM_SDK_WEIGHT_ID]
+    marker.reserve, marker.dq = source.ARM_SDK_LPF_TAG, tau
+    for index in source.ARM_MOTOR_IDS:
+        motors[index].q = 1.0
+    filtered, *_ = src.get_arm_command()
+    np.testing.assert_allclose(filtered, 1.0 if tau == 0.0 else 1 - np.exp(-0.02 / tau))
+    assert src.smoothing_tau == 0.04
+
+    # A stale override must give way to the DreamWaQ default without changing the target.
+    src._latest_msg_time = now - 0.21
+    src._last_smooth_time = now - 0.02
+    src.smoothed_target.fill(0.0)
+    filtered, *_ = src.get_arm_command()
+    np.testing.assert_allclose(filtered, 1 - np.exp(-0.02 / 0.04))
+    assert src._arm_smoothing_override is None
+
+
 def test_other_arm_sources_never_request_a_turn():
     hold = source.HoldDefaultArmSource(np.zeros(14), np.ones(14), np.ones(14))
     assert hold.get_waist_yaw_request() is None

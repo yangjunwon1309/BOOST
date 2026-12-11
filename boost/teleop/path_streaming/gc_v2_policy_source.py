@@ -19,7 +19,9 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 import zmq
 
-from boost.io.path_transport.g1_direct_protocol import ROBOT_STATE_CHANNEL, unpack_robot_state
+from boost.io.path_transport.g1_direct_protocol import (
+    ROBOT_STATE_CHANNEL, unpack_robot_state, validate_arm_smoothing_tau,
+)
 from boost.io.teleimager_config import load_teleimager_config
 from boost.perception.image_graph_theia_t.embedding import _prepare_image
 from boost.perception.policy_learning.gc_v2_inference import PolicyInference
@@ -388,10 +390,13 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
             stack.callback(feedback_socket.close)
         print(f"[{inference.policy.upper()}] {'PATH proposal' if args.publish else 'shadow'}; "
               f"{inference.checkpoint}; cameras={hosts}", flush=True)
+        if args.arm_smoothing_tau is not None:
+            print(f"[GC] Requested G1 arm LPF tau={args.arm_smoothing_tau:g}s", flush=True)
         # Warm CUDA before collecting deadlines.
         inference.encode([np.zeros((224, 224, 3), np.uint8)] * 2)
         inference.predict(np.zeros(156, np.float32), np.zeros(7, np.float32), False)
         latest_feedback = None
+        use_arm_lpf_override = args.publish and args.arm_smoothing_tau is not None
         last_path_status = None
         last_session = None
         session_began_ns = 0
@@ -444,6 +449,11 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 if not raw and session and feedback["anchor"] is None:
                     raise FramePairUnavailable("waiting for a valid PATH joint reference")
                 obs, robot, hand, applied_grip, frames, ages, skew, state_ages = history[-1]
+                if use_arm_lpf_override:
+                    if not robot.arm_lpf_override_supported:
+                        raise ValueError("G1 bridge does not advertise arm LPF override. Update and restart the G1 stack.")
+                    if feedback is None or not feedback.get("arm_lpf_override_supported"):
+                        raise ValueError("Waiting for PATH bridge with raw arm LPF override support")
                 input_ages = {**state_ages, **dict(zip(CAMERAS, ages, strict=True)), "collector": (now - obs) / 1e6}
                 check_collector_age(now, obs, raw)
                 if feedback:
@@ -555,6 +565,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                             "obs_ns": obs, "expires_ns": ready_until_ns, "start_q": start.tolist(),
                             **({"target_q": end.tolist()} if direct else {"q_right_rad": points.tolist()}),
                             **grip_fields,
+                            **({"arm_smoothing_tau": args.arm_smoothing_tau} if args.arm_smoothing_tau is not None else {}),
                             **ik_fields,
                         })
                     latest_error = None
@@ -689,6 +700,8 @@ def main():
     parser.add_argument("-ckpt", "--ckpt", default="100000", help="EMA training step or checkpoint .pt path")
     parser.add_argument("--motion-profile", choices=MOTION_PROFILES, default="conservative",
                         help="Real motion limits. Must match PATH when publishing.")
+    parser.add_argument("--arm-smoothing-tau", type=validate_arm_smoothing_tau, metavar="SECONDS",
+                        help="Override G1 DreamWaQ arm LPF during raw policy control (0 disables it)")
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--input", type=Path, default=DATA_ROOT / "boost_eval_in")
     parser.add_argument("--encoder", type=Path, default=DATA_ROOT / "theia_sim_real_check/model")
@@ -707,6 +720,8 @@ def main():
     offline.add_argument("--verify-recorded", type=Path, help="Recompute archived observations listed in identity.json")
     args = parser.parse_args()
     offline_mode = args.check_artifacts or args.verify_recorded is not None
+    if args.arm_smoothing_tau is not None and (args.motion_profile != "raw" or offline_mode):
+        parser.error("--arm-smoothing-tau requires live or shadow --motion-profile raw")
     if not offline_mode and args.head_rotation is None:
         parser.error("set --head-rotation 0 for already upright TIM2 or 180 for the original orientation")
     if args.publish and (offline_mode or args.max_decisions):
@@ -723,6 +738,7 @@ def main():
         inference.hashes[str(URDF)] = hashlib.file_digest(stream, "sha256").hexdigest()
     (log_dir / "run.json").write_text(json.dumps({
         "policy": args.policy, "dataset": args.dataset, "motion_profile": args.motion_profile,
+        "arm_smoothing_tau": args.arm_smoothing_tau,
         "grip_close_threshold_rad": args.grip_threshold,
         "checkpoint": str(inference.checkpoint), "hashes": inference.hashes, "config": cfg,
         "head_rotation": args.head_rotation, "publish": args.publish, "calib_mode": "raw",

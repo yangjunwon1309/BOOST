@@ -61,6 +61,7 @@ class LcmRobotStatePublisher {
     }
 
     g1_lcm::RobotStatePacket packet;
+    packet.flags |= g1_lcm::kStateFlagArmLpfOverride;
     packet.sequence = sequence_++;
     packet.lowstate_sequence = lowstate_sequence;
     packet.send_time_us = NowUnixMicros();

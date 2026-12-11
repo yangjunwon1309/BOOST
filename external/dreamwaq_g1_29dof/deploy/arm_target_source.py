@@ -50,6 +50,7 @@ ARM_MOTOR_IDS = list(range(15, 29))       # G1_29_JointArmIndex
 ARM_SDK_TOPIC = "rt/arm_sdk"
 ARM_SDK_WEIGHT_ID = 29                    # kNotUsedJoint0 carries the enable weight
 ARM_SDK_WEIGHT_ON = 0.5                   # treat weight >= this as "teleop active"
+ARM_SDK_LPF_TAG = 0x4C504631              # BOOST marker reserve; dq then carries seconds
 # Optional waist-yaw request on the same message (waist_override.py applies it).
 # Opt-in by kNotUsedJoint1: publishers that only lock the waist at its startup
 # angle never set it, so slot 12 keeps meaning nothing to DreamWaQ for them.
@@ -201,6 +202,7 @@ class ArmSdkArmTargetSource:
     _return_request = None
     _ignore_through = None   # samples received up to this are dropped
     _arm_return = None       # (started, duration_s, q0, kp0, kd0)
+    _arm_smoothing_override = None
 
     def __init__(self, default_arm, default_kp, default_kd, net, timeout=0.2,
                  init_channel=False, smoothing_tau=0.03, tau_scale=1.0, tau_clamp=5.0,
@@ -404,11 +406,12 @@ class ArmSdkArmTargetSource:
 
     def _smoothed_position(self):
         now = time.monotonic()
-        if self._last_smooth_time is None or self.smoothing_tau <= 0.0:
+        tau = self.smoothing_tau if self._arm_smoothing_override is None else self._arm_smoothing_override
+        if self._last_smooth_time is None or tau <= 0.0:
             self.smoothed_target = self.last_target.copy()
         else:
             dt = max(0.0, now - self._last_smooth_time)
-            alpha = 1.0 - np.exp(-dt / self.smoothing_tau)
+            alpha = 1.0 - np.exp(-dt / tau)
             self.smoothed_target = self.smoothed_target + alpha * (self.last_target - self.smoothed_target)
         self._last_smooth_time = now
         return self.smoothed_target.copy()
@@ -451,15 +454,29 @@ class ArmSdkArmTargetSource:
             else:
                 self._step_arm_return(now)
 
+        previous_override = self._arm_smoothing_override
+        self._arm_smoothing_override = None
         if msg is None:
             self.last_tau = np.zeros(ARM_DIM, dtype=np.float32)
             self.last_waist_yaw_request = None
+            if previous_override is not None:
+                self._notify(f"[arm] PATH LPF override cleared; configured tau={self.smoothing_tau:g}s")
             return
 
-        weight_raw = float(msg.motor_cmd[ARM_SDK_WEIGHT_ID].q)
+        marker = msg.motor_cmd[ARM_SDK_WEIGHT_ID]
+        weight_raw = float(marker.q)
         engaged = weight_raw >= ARM_SDK_WEIGHT_ON
         age_s = (now - msg_time) if msg_time else float("inf")
         stale = age_s > self.timeout
+        if engaged and not stale and getattr(marker, "reserve", 0) == ARM_SDK_LPF_TAG:
+            override = float(marker.dq)
+            if np.isfinite(override) and override >= 0.0:
+                self._arm_smoothing_override = override
+        if previous_override != self._arm_smoothing_override:
+            if self._arm_smoothing_override is None:
+                self._notify(f"[arm] PATH LPF override cleared; configured tau={self.smoothing_tau:g}s")
+            else:
+                self._notify(f"[arm] PATH LPF override tau={self._arm_smoothing_override:g}s")
 
         if engaged:
             age_ms = age_s * 1000.0

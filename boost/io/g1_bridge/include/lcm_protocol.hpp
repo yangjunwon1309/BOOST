@@ -12,6 +12,7 @@ constexpr const char* kDefaultStateChannel = "G1_ROBOT_STATE";
 constexpr uint32_t kRobotStateMagic = 0x31545347U;  // "GST1" little-endian.
 constexpr uint16_t kProtocolVersion = 1;
 constexpr uint16_t kStateFlagHasTorsoImu = 1U << 0;
+constexpr uint16_t kStateFlagArmLpfOverride = 1U << 1;
 
 #pragma pack(push, 1)
 struct RobotStatePacket {

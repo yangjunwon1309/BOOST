@@ -1,9 +1,11 @@
 """Package trained gray artifacts and check real/runtime equivalence on cached rows."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 
 import numpy as np
@@ -14,6 +16,9 @@ from .common import sha256_file
 from .gc_v2_inference import CAMERAS, PolicyInference
 from .gray_real_bundle import CHECKPOINT_STEPS, bundle_hashes, verify_bundle
 from .v2_absolute import transform_from_absolute
+
+
+THOR_JPEGTRAN = Path("/home/url/data/boost/boost_eval_in/preflight_tools/local/usr/bin/jpegtran")
 
 
 def write_json(path, value):
@@ -27,7 +32,7 @@ def equispaced_rows(mask):
     return indices[(np.arange(4) * 2 + 1) * len(indices) // 8]
 
 
-def load_row(rows, index, source, alignment):
+def load_row(rows, index, source, alignment, *, head_jpegtran=None):
     trial = str(rows["trial_names"][rows["row_trial"][index]])
     trial_path = source / trial
     entries = runtime._read_image_index(trial_path / "images_index.csv")
@@ -52,7 +57,15 @@ def load_row(rows, index, source, alignment):
             entry = next(item for item in entries[camera] if int(item["frame_sequence"]) == sequence)
             obs[runtime.OBS_IMAGE_KEYS[camera]] = pooled[position].astype(np.float32)
             identity["exact_training_sequences"][camera] = sequence
-            identity["training_image_sha256"][camera] = sha256_file(trial_path / entry["image_file"])
+            path = trial_path / entry["image_file"]
+            if camera == "head" and head_jpegtran is not None:
+                upright = subprocess.check_output([
+                    head_jpegtran, "-rotate", "180", "-perfect", "-copy", "all", str(path),
+                ])
+                digest = hashlib.sha256(upright).hexdigest()
+            else:
+                digest = sha256_file(path)
+            identity["training_image_sha256"][camera] = digest
     identity["reference"] = {
         "state": rows["states"][index].tolist(), "proprio": obs["proprio"].tolist(),
         "previous": rows["zhat_raw"][index].tolist(), "valid": bool(rows["mprev"][index]),
@@ -60,14 +73,14 @@ def load_row(rows, index, source, alignment):
     return obs, identity
 
 
-def check_training_rows(bundle, rows, source, alignment):
+def check_training_rows(bundle, rows, source, alignment, *, head_jpegtran=None):
     checkpoints = {policy: runtime._load_policy(policy) for policy in ("bc", "gc_abs")}
     step = str(runtime.DEFAULT_CHECKPOINT)
     bc = PolicyInference(bundle, None, step, "bc", device=checkpoints["bc"][1])
     gc = PolicyInference(bundle, None, step, "gc_abs", device=checkpoints["gc_abs"][1])
     results = []
     for index in equispaced_rows(rows["train_mask"]):
-        obs, identity = load_row(rows, index, source, alignment)
+        obs, identity = load_row(rows, index, source, alignment, head_jpegtran=head_jpegtran)
         state = gc.state_from_pooled(obs["head_pooled"], obs["right_wrist_pooled"], obs["proprio"])
         previous, valid = rows["zhat_raw"][index], rows["mprev"][index]
         action = bc.predict(state, previous, valid)
@@ -88,7 +101,7 @@ def check_training_rows(bundle, rows, source, alignment):
         raise ValueError("Gray training state or policy equivalence check failed")
 
 
-def make_bundle(args, bundle):
+def make_bundle(args, bundle, *, head_jpegtran=None):
     graph = args.derived_root / "img_graph_theia_t"
     runtime.POLICY_ROOT = args.derived_root / "policy_v2"
     runtime.NORM_PATH = runtime.POLICY_ROOT / "norm.npz"
@@ -133,10 +146,10 @@ def make_bundle(args, bundle):
         rows = {key: saved[key] for key in needed}
     selected = []
     for pair, index in enumerate(equispaced_rows(~rows["train_mask"].astype(bool)), start=1):
-        _, identity = load_row(rows, index, args.source_data, alignment)
+        _, identity = load_row(rows, index, args.source_data, alignment, head_jpegtran=head_jpegtran)
         selected.append({"pair": pair, **identity})
     write_json(bundle / "identity.json", {"rows": selected})
-    check_training_rows(bundle, rows, args.source_data, alignment)
+    check_training_rows(bundle, rows, args.source_data, alignment, head_jpegtran=head_jpegtran)
     write_json(bundle / "manifest.json", {"sha256": bundle_hashes(bundle)})
     verify_bundle(bundle)
 
@@ -147,6 +160,8 @@ def main():
     parser.add_argument("--source-data", type=Path, default=DATA_ROOT)
     parser.add_argument("--theta-summary", type=Path, default=ANALYSIS_ROOT / "grasp_rule/summary.json")
     parser.add_argument("--output", type=Path, default=Path("/media/yjw/Extreme SSD/boost_eval_in_gray"))
+    parser.add_argument("--head-source", choices=("rotated", "original"), default="rotated")
+    parser.add_argument("--jpegtran", type=Path, default=Path(shutil.which("jpegtran") or THOR_JPEGTRAN))
     args = parser.parse_args()
     if BOOST_DATASET != "gray":
         parser.error("set BOOST_DATASET=gray")
@@ -156,9 +171,12 @@ def main():
         return
     if not args.output.parent.is_dir():
         parser.error(f"output parent directory is missing: {args.output.parent}")
+    head_jpegtran = args.jpegtran.resolve() if args.head_source == "original" else None
+    if head_jpegtran is not None and shutil.which(str(head_jpegtran)) is None:
+        parser.error(f"jpegtran is missing or not executable: {head_jpegtran}")
     with TemporaryDirectory(prefix=".boost_eval_in_gray-", dir=args.output.parent) as temporary:
         bundle = Path(temporary) / "bundle"
-        make_bundle(args, bundle)
+        make_bundle(args, bundle, head_jpegtran=head_jpegtran)
         bundle.rename(args.output)
     print(f"Saved and verified gray bundle {args.output}")
 

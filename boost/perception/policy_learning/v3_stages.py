@@ -1161,7 +1161,7 @@ def _runtime_equivalence(identity_rows: list[dict], rows: dict) -> dict:
 
     results = {"bc_v3": [], "gc_v3": []}
     for policy in ("bc_v3", "gc_v3"):
-        inference = PolicyInference(V3_ROOT, None, 100_000, policy,
+        inference = PolicyInference(V3_ROOT, None, "100000", policy,
                                     device=DEVICE, head_encoder_dir=MODEL_ROOT)
         for item in identity_rows:
             trial_dir = DATA_ROOT / item["trial"]

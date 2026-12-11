@@ -170,8 +170,10 @@ class PolicyInference:
             raise ValueError("Invalid right-wrist PCA center")
         if device is None:
             device = "cuda" if torch.cuda.is_available() else "cpu"
-        torch.set_num_threads(1)
-        torch.set_num_interop_threads(1)
+        if torch.get_num_threads() != 1:
+            torch.set_num_threads(1)
+        if torch.get_num_interop_threads() != 1:
+            torch.set_num_interop_threads(1)
         self.device = torch.device(device)
         cond_width, flow_name = V3_POLICIES[self.policy]
         self.flow = ConditionalFlowVectorField(cond_width, 50).to(self.device)

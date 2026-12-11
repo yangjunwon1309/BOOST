@@ -832,6 +832,35 @@ class GrayClient:
         if not contacts:
             print("  none")
 
+    def diagnose_snapshot(self, label: str = "sample", k: int = 20) -> None:
+        if not self.is_v3 or self.v3_policy is None:
+            raise RuntimeError("diag is available only for BC v3 or GC v3 clients")
+        if self.active:
+            raise RuntimeError("diag is unavailable while a policy run is active")
+        from boost.perception.policy_learning import v3_gap_diag
+
+        payload, _arrays = self.request("snapshot")
+        if not payload.get("ok") or payload.get("scene") != "gray":
+            raise RuntimeError(f"gray diagnostic snapshot failed: {payload}")
+        other_name = "gc_v3" if self.policy_name == "bc_v3" else "bc_v3"
+        other_policy = v3_gap_diag._load_diagnostic_policy(other_name, device=self.device)
+        sample = v3_gap_diag._render_sample_features(
+            self.model, self.data, self.renderer, self.v3_policy, other_policy,
+            self.hand, self.sim, self.norm, calib=self.calib, snapshot=payload,
+        )
+        sample["theta_rad"] = float(self.v3_bundle_grip_threshold)
+        diagnostic = v3_gap_diag._finish_diagnostic(
+            sample, label=label, k=k, device=self.device,
+            inferences={self.policy_name: self.v3_policy, other_name: other_policy},
+            kinematics=self.kinematics,
+        )
+        output_dir = v3_gap_diag._write_diagnostic_artifact(sample, diagnostic)
+        v3_gap_diag._print_diagnostic_summary(diagnostic)
+        print(f"diag output: {output_dir}", flush=True)
+        del other_policy
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
     def _run_episode(self, yes: bool, max_cycles: int | None) -> None:
         before, arrays = self.request("snapshot")
         if not before.get("ok"):
@@ -906,7 +935,10 @@ class GrayClient:
                         failure = "operator_stopped"
                         break
                     if console_command:
-                        self.pending_console_commands.append(console_command)
+                        if shlex.split(console_command)[:1] == ["diag"]:
+                            print("diag is unavailable while a policy run is active", flush=True)
+                        else:
+                            self.pending_console_commands.append(console_command)
                 if max_cycles is not None and cycle >= max_cycles:
                     stop_status = "cycle_limit"
                     break
@@ -1389,6 +1421,17 @@ def _report(root: Path, out: Path) -> None:
 
 
 def main(args) -> int:
+    if getattr(args, "diag_only", False):
+        if args.policy not in ("bc_v3", "gc_v3"):
+            raise ValueError("--diag-only requires --policy bc_v3 or gc_v3")
+        from boost.perception.policy_learning.v3_gap_diag import run_diag_only
+
+        run_diag_only(
+            endpoint=args.endpoint, policy_name=args.policy, calib=args.calib,
+            label=getattr(args, "label", None) or "current_pose",
+            k=int(getattr(args, "k", 20)),
+        )
+        return 0
     checkpoint = args.checkpoint
     if checkpoint is None:
         if args.policy == "bc_v3":
@@ -1410,7 +1453,10 @@ def main(args) -> int:
         calib=args.calib, v3_bundle_path=getattr(args, "v3_bundle", None) or V3_BUNDLE_ROOT,
     )
     try:
-        print("Commands: check | run [--yes] [--max-cycles N] | release | quit", flush=True)
+        commands = "check | run [--yes] [--max-cycles N] | release | quit"
+        if client.is_v3:
+            commands = "check | diag [--label NAME] [--k 20] | run [--yes] [--max-cycles N] | release | quit"
+        print(f"Commands: {commands}", flush=True)
         print("The run command has no default duration limit; type stop to end it.", flush=True)
         while True:
             if client.pending_console_commands:
@@ -1425,6 +1471,19 @@ def main(args) -> int:
                 continue
             if command[0] == "check":
                 client.check()
+            elif command[0] == "diag":
+                if not client.is_v3:
+                    print("diag is available only for BC v3 or GC v3 clients", flush=True)
+                    continue
+                import argparse
+
+                parser = argparse.ArgumentParser(prog="diag", add_help=False)
+                parser.add_argument("--label", default="sample")
+                parser.add_argument("--k", type=int, default=20)
+                options = parser.parse_args(command[1:])
+                if options.k <= 0:
+                    raise ValueError("--k must be positive")
+                client.diagnose_snapshot(options.label, options.k)
             elif command[0] == "release":
                 client.release()
             elif command[0] == "quit":
@@ -1446,7 +1505,7 @@ def main(args) -> int:
                     print(f"GPU health monitor requested stop: {client.monitor.stop_reason}", flush=True)
                     break
             else:
-                print("Commands: check | run [--yes] [--max-cycles N] | release | quit", flush=True)
+                print(f"Commands: {commands}", flush=True)
     finally:
         client.close()
     return 0

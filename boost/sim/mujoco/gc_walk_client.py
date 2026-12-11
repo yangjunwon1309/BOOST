@@ -878,6 +878,14 @@ def _report(root: Path, out: Path) -> None:
 
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "report-gap":
+        parser = argparse.ArgumentParser()
+        parser.add_argument("report-gap")
+        parser.parse_args()
+        from boost.perception.policy_learning.v3_gap_diag import report_gap
+
+        report_gap()
+        return 0
     if len(sys.argv) > 1 and sys.argv[1] == "report-gray":
         from boost.perception.dataset_config import ANALYSIS_ROOT
         from boost.sim.mujoco.gc_walk_gray_client import OUTPUT_ROOT, _report
@@ -909,6 +917,10 @@ def main() -> int:
     )
     parser.add_argument("--v3-bundle", type=Path, default=None,
                         help="gray v3 input bundle (defaults to the attached SSD bundle)")
+    parser.add_argument("--diag-only", action="store_true",
+                        help="read one gray sim snapshot for v3 sim/real gap diagnostics")
+    parser.add_argument("--label", default=None, help="diagnostic sample label")
+    parser.add_argument("--k", type=int, default=20, help="diagnostic real support trial count")
     args = parser.parse_args()
     if not NORM_PATH.is_file():
         raise FileNotFoundError(f"policy v2 norm is missing: {NORM_PATH}")
@@ -918,6 +930,8 @@ def main() -> int:
         from boost.sim.mujoco.gc_walk_gray_client import main as gray_main
 
         return gray_main(args)
+    if args.diag_only:
+        parser.error("--diag-only requires --scene gray and a v3 policy")
     if args.policy == "gc_abs":
         parser.error("--policy gc_abs is only available with --scene gray")
     if args.policy in ("bc_v3", "gc_v3"):

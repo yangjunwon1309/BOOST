@@ -66,6 +66,7 @@ IMPLEMENTATION_ERRORS = [
     "head_cache second run: corrected access to the already-unwrapped per_trial time alignment map; no stage artifacts were written",
     "theia_base first run: moved HF cache environment setup before transformer imports and added recovery for the already-saved model files",
     "head_tokens first verification: compare the recomputed and cached values at FP16 storage precision; the initial FP32-to-FP16 comparison exceeded the tolerance due to rounding",
+    "head_tokens second verification: recalculate selected frames in their original 256-frame encoder batches so the verification follows the cache-generation path",
 ]
 
 
@@ -477,8 +478,14 @@ def run_head_tokens() -> dict:
         _write_json_atomic(progress, {**progress_base, "next_frame": end})
     check_rng = np.random.default_rng(0)
     verify_ids = check_rng.choice(frame_count, size=min(8, frame_count), replace=False).astype(np.int64)
-    verify_views = torch.from_numpy(np.array(views[verify_ids], copy=True)).to(device=device, dtype=torch.uint8)
-    verify_tokens = tokens_from_views(model, verify_views, (0, 0, 256, 192), device=device).cpu().numpy()
+    verify_tokens = np.empty((len(verify_ids), 196, 768), dtype=np.float32)
+    for batch_start in np.unique((verify_ids // 256) * 256):
+        batch_end = min(frame_count, int(batch_start) + 256)
+        batch_tensor = torch.from_numpy(np.array(views[int(batch_start):batch_end], copy=True)).to(
+            device=device, dtype=torch.uint8)
+        batch_tokens = tokens_from_views(model, batch_tensor, (0, 0, 256, 192), device=device).cpu().numpy()
+        selected = np.flatnonzero((verify_ids >= batch_start) & (verify_ids < batch_end))
+        verify_tokens[selected] = batch_tokens[verify_ids[selected] - batch_start]
     cached_tokens = np.asarray(cache[verify_ids], dtype=np.float16)
     verify_tokens_fp16 = verify_tokens.astype(np.float16)
     max_abs = (float(np.max(np.abs(verify_tokens_fp16.astype(np.float32) - cached_tokens.astype(np.float32))))
@@ -497,7 +504,7 @@ def run_head_tokens() -> dict:
         "used_ssd_fallback": cache_path == HEAD_TOKENS_FALLBACK,
         "verification": {"frame_ids": verify_ids.tolist(), "max_abs_diff": max_abs,
                          "raw_fp32_to_cached_fp16_max_abs_diff": raw_fp32_to_fp16_max_abs,
-                         "limit": 1e-2, "passed": True},
+                         "batch_size": 256, "limit": 1e-2, "passed": True},
         "gpu_peak_allocated_bytes": int(torch.cuda.max_memory_allocated(device)),
         "gpu_peak_reserved_bytes": int(torch.cuda.max_memory_reserved(device)),
         "seconds": time.perf_counter() - started,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
+from torch.nn import functional as F
 
 from boost.perception.dataset_config import ANALYSIS_ROOT, DATA_ROOT
 from boost.perception.image_graph_theia_t.common import OUTPUT_ROOT as IMAGE_ROOT
@@ -31,7 +33,8 @@ from .v3_common import (
     V1_ROOT, V2_ROOT, V3_ROOT, finish_stage, json_once, stage_hash,
     stage_start, validate_stage,
 )
-from .v3_head import HeadTokenPool, head_view, head_view_bgr, tokens_from_views
+from .v3_head import (HeadTokenPool, head_view, head_view_bgr, token_grid_affine_crop,
+                      tokens_from_views)
 
 
 ROWS = V2_ROWS
@@ -48,6 +51,9 @@ HEAD_VIEWS = HEAD_DIR / "views.npy"
 HEAD_FRAMES = HEAD_DIR / "frames.npz"
 HEAD_ROW_FRAME = HEAD_DIR / "row_frame.npy"
 HEAD_SUMMARY = HEAD_DIR / "summary.json"
+HEAD_TOKENS_DIR = V3_ROOT / "head_tokens"
+HEAD_TOKENS_SUMMARY = HEAD_TOKENS_DIR / "summary.json"
+HEAD_TOKENS_FALLBACK = Path("/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/v3_head_tokens/tokens.npy")
 ALIGN_FEATURES = ALIGN_DIR / "features_rows.npy"
 ALIGN_NODE_FEATURES = GRAPH_DIR / "features.npy"
 ALIGN_INFO = GRAPH_DIR / "tau_kappa.json"
@@ -60,6 +66,30 @@ IMPLEMENTATION_ERRORS = [
     "head_cache second run: corrected access to the already-unwrapped per_trial time alignment map; no stage artifacts were written",
     "theia_base first run: moved HF cache environment setup before transformer imports and added recovery for the already-saved model files",
 ]
+
+
+def _write_json_atomic(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    with temporary.open("x", encoding="utf-8") as stream:
+        json.dump(value, stream, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)
+        stream.write("\n")
+    os.replace(temporary, path)
+
+
+def _head_tokens_path() -> Path:
+    summary = read_json(HEAD_TOKENS_SUMMARY)
+    path = Path(summary["cache_path"])
+    if not path.is_file():
+        raise PolicyLearningError(f"head token cache is missing: {path}")
+    return path
+
+
+def _disk_free_for(path: Path) -> int:
+    current = path if path.is_dir() else path.parent
+    while not current.exists() and current != current.parent:
+        current = current.parent
+    return int(shutil.disk_usage(current).free)
 
 
 def _load_npz(path: Path, keys: tuple[str, ...] | None = None) -> dict[str, np.ndarray]:
@@ -365,6 +395,142 @@ def run_theia_base() -> dict:
     return finish_stage("theia_base", input_sha, config_sha, output_files, result)
 
 
+def run_head_tokens() -> dict:
+    marker = V3_ROOT / "head_tokens.done.json"
+    views = np.load(HEAD_VIEWS, mmap_mode="r", allow_pickle=False)
+    if views.ndim != 4 or tuple(views.shape[1:]) != (192, 256, 3) or views.dtype != np.uint8:
+        raise PolicyLearningError(f"head view cache has invalid shape/dtype: {views.shape}/{views.dtype}")
+    frame_count = int(len(views))
+    if frame_count == 0:
+        raise PolicyLearningError("head view cache contains no frames")
+    shape = (frame_count, 196, 768)
+    expected_bytes = int(np.prod(shape, dtype=np.int64) * np.dtype(np.float16).itemsize)
+    internal_free = _disk_free_for(V3_ROOT.parent)
+    minimum_free = int(math.ceil(expected_bytes * 1.2))
+    if marker.is_file():
+        saved_marker = read_json(marker)
+        cache_path = Path(saved_marker["result"]["cache_path"])
+    elif internal_free >= minimum_free:
+        cache_path = HEAD_TOKENS_DIR / "tokens.npy"
+    else:
+        cache_path = HEAD_TOKENS_FALLBACK
+        fallback_free = _disk_free_for(cache_path)
+        if fallback_free < minimum_free:
+            raise PolicyLearningError(
+                f"head token cache needs {minimum_free} free bytes on the SSD fallback, "
+                f"but {fallback_free} are available")
+    summary_path = HEAD_TOKENS_SUMMARY
+    outputs = [cache_path, summary_path]
+    config = {"encoder": "theia-base-patch16-224-cdiv", "box": [0, 0, 256, 192],
+              "batch": 256, "dtype": "float16", "shape": list(shape),
+              "forward": "tokens_from_views; fp16 autocast; no_grad",
+              "space_threshold": "expected cache bytes * 1.2"}
+    inputs = [HEAD_VIEWS, HEAD_SUMMARY, V3_ROOT / "theia_base.done.json",
+              MODEL_ROOT / "config.json", MODEL_ROOT / "model.safetensors", MODEL_ROOT / "revision.json"]
+    started, input_sha, config_sha, done = stage_start("head_tokens", inputs, config, outputs)
+    if done is not None:
+        return {"stage": "head_tokens", "skipped": True, **done["result"]}
+    if cache_path.exists() or summary_path.exists():
+        raise PolicyLearningError(f"head token outputs exist without a valid done marker: {cache_path}")
+
+    partial = cache_path.with_name(cache_path.name + ".partial")
+    progress = cache_path.with_name(cache_path.name + ".progress.json")
+    progress_base = {"input_sha256": input_sha, "config_sha256": config_sha,
+                     "cache_path": str(cache_path), "shape": list(shape), "dtype": "float16"}
+    if progress.exists():
+        saved_progress = read_json(progress)
+        if any(saved_progress.get(key) != value for key, value in progress_base.items()):
+            raise PolicyLearningError(f"head token partial progress does not match inputs/config: {progress}")
+        next_frame = int(saved_progress["next_frame"])
+        if not 0 <= next_frame <= frame_count:
+            raise PolicyLearningError(f"invalid head token partial frame offset {next_frame}")
+        if not partial.exists() and next_frame != 0:
+            raise PolicyLearningError(f"head token partial cache is missing at frame {next_frame}: {partial}")
+        if partial.exists():
+            cache = np.lib.format.open_memmap(partial, mode="r+", dtype=np.float16)
+            if cache.shape != shape or cache.dtype != np.float16:
+                raise PolicyLearningError(f"head token partial has invalid shape/dtype: {cache.shape}/{cache.dtype}")
+        else:
+            cache = np.lib.format.open_memmap(partial, mode="w+", dtype=np.float16, shape=shape)
+    else:
+        if partial.exists():
+            raise PolicyLearningError(f"head token partial exists without progress metadata: {partial}")
+        next_frame = 0
+        _write_json_atomic(progress, {**progress_base, "next_frame": 0})
+        cache = np.lib.format.open_memmap(partial, mode="w+", dtype=np.float16, shape=shape)
+
+    if not torch.cuda.is_available():
+        raise PolicyLearningError("head_tokens requires CUDA for Theia-base inference")
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+    device = torch.device("cuda")
+    torch.cuda.reset_peak_memory_stats(device)
+    model = _load_base_model(device=device)
+    for start in range(next_frame, frame_count, 256):
+        end = min(frame_count, start + 256)
+        view_batch = np.asarray(views[start:end])
+        view_tensor = torch.from_numpy(view_batch).to(device=device, dtype=torch.uint8)
+        tokens = tokens_from_views(model, view_tensor, (0, 0, 256, 192), device=device)
+        cache[start:end] = tokens.cpu().numpy().astype(np.float16)
+        cache.flush()
+        _write_json_atomic(progress, {**progress_base, "next_frame": end})
+    check_rng = np.random.default_rng(0)
+    verify_ids = check_rng.choice(frame_count, size=min(8, frame_count), replace=False).astype(np.int64)
+    verify_views = torch.from_numpy(np.asarray(views[verify_ids])).to(device=device, dtype=torch.uint8)
+    verify_tokens = tokens_from_views(model, verify_views, (0, 0, 256, 192), device=device).cpu().numpy()
+    cached_tokens = np.asarray(cache[verify_ids], dtype=np.float32)
+    max_abs = float(np.max(np.abs(verify_tokens - cached_tokens))) if len(verify_ids) else 0.0
+    if max_abs > 1e-2:
+        raise PolicyLearningError(f"head token cache verification failed: max abs {max_abs} > 1e-2")
+    del cache
+    os.replace(partial, cache_path)
+    progress.unlink(missing_ok=True)
+    summary = {
+        "stage": "head_tokens", "cache_path": str(cache_path), "shape": list(shape),
+        "dtype": "float16", "cache_bytes": expected_bytes,
+        "internal_free_bytes_before": internal_free, "space_threshold_bytes": minimum_free,
+        "used_ssd_fallback": cache_path == HEAD_TOKENS_FALLBACK,
+        "verification": {"frame_ids": verify_ids.tolist(), "max_abs_diff": max_abs,
+                         "limit": 1e-2, "passed": True},
+        "gpu_peak_allocated_bytes": int(torch.cuda.max_memory_allocated(device)),
+        "gpu_peak_reserved_bytes": int(torch.cuda.max_memory_reserved(device)),
+        "seconds": time.perf_counter() - started,
+    }
+    del model, views
+    torch.cuda.empty_cache()
+    json_once(summary_path, summary)
+    return finish_stage("head_tokens", input_sha, config_sha, outputs, summary)
+
+
+def _sample_token_crop_params(rng: np.random.Generator, count: int) -> np.ndarray:
+    scale = rng.uniform(0.85, 1.0, size=count).astype(np.float32)
+    span = 1.0 - scale
+    cx = rng.uniform(-span, span).astype(np.float32)
+    cy = rng.uniform(-span, span).astype(np.float32)
+    return np.column_stack((scale, cx, cy)).astype(np.float32)
+
+
+def _token_params_to_boxes(params: np.ndarray) -> np.ndarray:
+    values = np.asarray(params, dtype=np.float64)
+    if values.ndim != 2 or values.shape[1] != 3:
+        raise ValueError(f"crop params must have shape (N,3), got {values.shape}")
+    scale, cx, cy = values.T
+    width = np.rint(256.0 * scale).astype(np.int32)
+    height = np.rint(192.0 * scale).astype(np.int32)
+    x0 = np.rint((cx + 1.0 - scale) * 0.5 * 256.0).astype(np.int32)
+    y0 = np.rint((cy + 1.0 - scale) * 0.5 * 192.0).astype(np.int32)
+    return np.column_stack((x0, y0, width, height)).astype(np.int32)
+
+
+def _read_cached_tokens_sorted(cache: np.ndarray, frame_indices: np.ndarray) -> np.ndarray:
+    indices = np.asarray(frame_indices, dtype=np.int64)
+    order = np.argsort(indices, kind="stable")
+    sorted_values = np.asarray(cache[indices[order]], dtype=np.float32)
+    values = np.empty_like(sorted_values)
+    values[order] = sorted_values
+    return values
+
+
 def _load_cmd_and_labels_inputs():
     rows = _load_npz(ROWS)
     cmd = _load_npz(CMD_FILE)
@@ -496,31 +662,21 @@ def _load_base_model(*, device: torch.device = DEVICE):
     return model
 
 
-def _training_boxes(rng: np.random.Generator, count: int) -> np.ndarray:
-    boxes = np.empty((count, 4), dtype=np.int32)
-    for i in range(count):
-        scale = float(rng.uniform(0.85, 1.0))
-        width = int(round(256 * scale))
-        height = int(round(192 * scale))
-        x = int(rng.integers(0, 257 - width))
-        y = int(rng.integers(0, 193 - height))
-        boxes[i] = (x, y, width, height)
-    return boxes
-
-
 def _train_v3(policy: str) -> dict:
     if policy not in ("bc", "gc"):
         raise PolicyLearningError(f"unknown v3 policy {policy}")
     stage = f"{policy}_v3"
+    token_path = _head_tokens_path()
     label_files = [LABEL_DIR / name for name in ("row_index.npy", "zhat.npy", "mprev.npy", "goals.npy", "weights.npy", "summary.json")]
-    inputs = [ROWS, V2_NORM, CMD_FILE, CMD_MEAN_STD, HEAD_VIEWS, HEAD_ROW_FRAME, HEAD_SUMMARY,
-              MODEL_ROOT / "config.json", MODEL_ROOT / "model.safetensors", V3_ROOT / "theia_base.done.json",
+    inputs = [ROWS, V2_NORM, CMD_FILE, CMD_MEAN_STD, HEAD_ROW_FRAME, HEAD_SUMMARY,
+              token_path, HEAD_TOKENS_SUMMARY, V3_ROOT / "head_tokens.done.json",
               V3_ROOT / "head_cache.done.json", V3_ROOT / "cmd_targets.done.json", *label_files]
     if policy == "gc":
         inputs.append(V3_ROOT / "labels_cmd.done.json")
     config = {"policy": policy, "head_pool": "v3_head.HeadTokenPool", "flow_condition": 220 if policy == "bc" else 228,
               "action_dim": 50, "batch": 256, "steps": 100000, "seed": 0, "checkpoints": list(FLOW_CHECKPOINTS),
-              "augmentation": "independent random crop; scale U(0.85,1); crop per sample",
+              "head_input": "cached Theia-base tokens (full view)",
+              "augmentation": "token-grid affine crop s~U(0.85,1), uniform offset, bilinear, border",
               "flow": "same as v2; EMA applies to pool and flow"}
     output_dir = V3_ROOT / policy
     outputs = [output_dir / f"ema_{step}.pt" for step in FLOW_CHECKPOINTS] + [output_dir / "summary.json"]
@@ -536,7 +692,6 @@ def _train_v3(policy: str) -> dict:
     rng = np.random.default_rng(0)
     device = torch.device("cuda")
     torch.cuda.reset_peak_memory_stats(device)
-    model = _load_base_model(device=device)
     pool = HeadTokenPool().to(device)
     flow = ConditionalFlowVectorField(220 if policy == "bc" else 228, 50).to(device)
     params = list(pool.parameters()) + list(flow.parameters())
@@ -548,7 +703,9 @@ def _train_v3(policy: str) -> dict:
     cmd = _load_npz(CMD_FILE, ("chunks", "future_indices"))
     cmd_norm = _load_npz(CMD_MEAN_STD)
     row_frame = np.load(HEAD_ROW_FRAME, mmap_mode="r", allow_pickle=False)
-    views = np.load(HEAD_VIEWS, mmap_mode="r", allow_pickle=False)
+    cached_tokens = np.load(token_path, mmap_mode="r", allow_pickle=False)
+    if cached_tokens.ndim != 3 or tuple(cached_tokens.shape[1:]) != (196, 768) or cached_tokens.dtype != np.float16:
+        raise PolicyLearningError(f"head token cache has invalid shape/dtype: {cached_tokens.shape}/{cached_tokens.dtype}")
     if policy == "bc":
         valid_rows = np.flatnonzero(rows["train_mask"] & (cmd["future_indices"] >= 0))
         targets = ((cmd["chunks"][cmd["future_indices"][valid_rows]].reshape(len(valid_rows), 50) -
@@ -569,14 +726,21 @@ def _train_v3(policy: str) -> dict:
     loss_curve = []
     sampled_map = 0
     sampled_rows = 0
+    training_started = time.perf_counter()
+    interval_started = time.perf_counter()
     for step in range(FLOW_STEPS):
         chosen_local = rng.integers(0, count, size=FLOW_BATCH)
         chosen_rows = valid_rows[chosen_local]
-        view_batch = np.asarray(views[np.asarray(row_frame[chosen_rows], dtype=np.int64)])
-        view_t = torch.from_numpy(view_batch).to(device=device, dtype=torch.uint8)
-        boxes = _training_boxes(rng, FLOW_BATCH)
-        token_batch = tokens_from_views(model, view_t, boxes, device=device)
-        h = pool(token_batch)
+        row_order = np.argsort(chosen_rows, kind="stable")
+        sorted_rows = chosen_rows[row_order]
+        frame_indices = np.asarray(row_frame[sorted_rows], dtype=np.int64)
+        sorted_token_batch = np.asarray(cached_tokens[frame_indices], dtype=np.float32)
+        token_values = np.empty_like(sorted_token_batch)
+        token_values[row_order] = sorted_token_batch
+        token_batch = torch.from_numpy(token_values).to(device=device, dtype=torch.float32)
+        crop_params = _sample_token_crop_params(rng, FLOW_BATCH)
+        augmented_tokens = token_grid_affine_crop(token_batch, crop_params)
+        h = pool(augmented_tokens)
         rest = torch.as_tensor(rows["states"][chosen_rows, 64:156], dtype=torch.float32, device=device)
         if policy == "bc":
             condition = torch.cat((h, rest), dim=1)
@@ -618,8 +782,16 @@ def _train_v3(policy: str) -> dict:
         completed = step + 1
         if completed % 5000 == 0:
             loss_value = float(loss.detach().cpu())
-            loss_curve.append({"step": completed, "mse": loss_value})
-            print(f"{stage} step={completed}/{FLOW_STEPS} mse={loss_value:.8g}", flush=True)
+            interval_seconds = time.perf_counter() - interval_started
+            average_step_seconds = interval_seconds / 5000.0
+            training_elapsed = time.perf_counter() - training_started
+            eta_seconds = training_elapsed / completed * (FLOW_STEPS - completed)
+            loss_curve.append({"step": completed, "mse": loss_value,
+                               "step_seconds": average_step_seconds,
+                               "eta_seconds": eta_seconds})
+            print(f"{stage} step={completed}/{FLOW_STEPS} mse={loss_value:.8g} "
+                  f"step_seconds={average_step_seconds:.6f} eta_seconds={eta_seconds:.1f}", flush=True)
+            interval_started = time.perf_counter()
         if completed in FLOW_CHECKPOINTS:
             # Retain CPU copies only at mandated checkpoints; the model remains training on GPU.
             if "checkpoints" not in locals():
@@ -641,7 +813,7 @@ def _train_v3(policy: str) -> dict:
         "config": config,
     }
     json_once(output_dir / "summary.json", summary)
-    del model, pool, flow
+    del cached_tokens, pool, flow
     torch.cuda.empty_cache()
     return finish_stage(stage, input_sha, config_sha, outputs, summary)
 
@@ -679,20 +851,19 @@ def _predict_training_rows(policy: str, rows: dict, indices: np.ndarray, *, step
     flow = ConditionalFlowVectorField(220 if policy == "bc" else 228, 50).to(device).eval()
     pool.load_state_dict(state["pool"], strict=True)
     flow.load_state_dict(state["flow"], strict=True)
-    model = _load_base_model(device=device)
     norm = _load_npz(NORM)
     cmd_norm = _load_npz(CMD_MEAN_STD)
     row_frame = np.load(HEAD_ROW_FRAME, mmap_mode="r", allow_pickle=False)
-    views = np.load(HEAD_VIEWS, mmap_mode="r", allow_pickle=False)
+    cached_tokens = np.load(_head_tokens_path(), mmap_mode="r", allow_pickle=False)
     results = np.empty((len(indices), 5, 10), dtype=np.float32)
     for lo in range(0, len(indices), 64):
         hi = min(len(indices), lo + 64)
         selected = indices[lo:hi]
-        view_batch = np.asarray(views[np.asarray(row_frame[selected], dtype=np.int64)])
-        view_tensor = torch.from_numpy(view_batch).to(device=device, dtype=torch.uint8)
-        tokens = tokens_from_views(model, view_tensor, (0, 0, 256, 192), device=device)
+        frame_indices = np.asarray(row_frame[selected], dtype=np.int64)
+        token_batch = torch.from_numpy(_read_cached_tokens_sorted(cached_tokens, frame_indices)).to(
+            device=device, dtype=torch.float32)
         with torch.no_grad():
-            h = pool(tokens)
+            h = pool(token_batch)
             rest = torch.as_tensor(rows["states"][selected, 64:156], dtype=torch.float32, device=device)
             condition = torch.cat((h, rest), dim=1)
             if policy == "gc":
@@ -707,7 +878,7 @@ def _predict_training_rows(policy: str, rows: dict, indices: np.ndarray, *, step
         decoded = (normalized * np.tile(cmd_norm["cmd_std"], 5) +
                    np.tile(cmd_norm["cmd_mean"], 5)).reshape(-1, 5, 10)
         results[lo:hi] = decoded
-    del model, pool, flow, views
+    del cached_tokens, pool, flow
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     return results
@@ -739,6 +910,106 @@ def _decision_metrics(rows: dict, decision: np.ndarray, future: np.ndarray,
         }
     result["ik_failure_count"] = int(failed.sum())
     result["ik_failure_rate"] = float(np.mean(failed))
+    return result
+
+
+def _token_interpolation_approximation(rows: dict, row_frame: np.ndarray,
+                                       cached_tokens: np.ndarray) -> dict:
+    rng = np.random.default_rng(0)
+    frame_count = int(cached_tokens.shape[0])
+    frame_ids = rng.choice(frame_count, size=min(32, frame_count), replace=False).astype(np.int64)
+    rows_by_frame = np.full(frame_count, -1, dtype=np.int64)
+    for row, frame_id in enumerate(np.asarray(row_frame, dtype=np.int64)):
+        if rows_by_frame[frame_id] < 0:
+            rows_by_frame[frame_id] = row
+    if np.any(rows_by_frame[frame_ids] < 0):
+        raise PolicyLearningError("sampled head token frame has no linked data row")
+    views = np.load(HEAD_VIEWS, mmap_mode="r", allow_pickle=False)
+    device = torch.device("cuda")
+    model = _load_base_model(device=device)
+    models = {}
+    norm = _load_npz(NORM)
+    cmd_norm = _load_npz(CMD_MEAN_STD)
+    for policy in ("bc", "gc"):
+        state = torch.load(V3_ROOT / policy / "ema_100000.pt", map_location=device, weights_only=True)
+        pool = HeadTokenPool().to(device).eval()
+        flow = ConditionalFlowVectorField(220 if policy == "bc" else 228, 50).to(device).eval()
+        pool.load_state_dict(state["pool"], strict=True)
+        flow.load_state_dict(state["flow"], strict=True)
+        models[policy] = (pool, flow)
+        del state
+
+    cosine_crop_grid = []
+    cosine_full_crop = []
+    position_crop_grid = {"bc_v3": [], "gc_v3": []}
+    position_full_crop = {"bc_v3": [], "gc_v3": []}
+    for frame_id in frame_ids:
+        params = _sample_token_crop_params(rng, 4)
+        boxes = _token_params_to_boxes(params)
+        image_batch = np.repeat(np.asarray(views[int(frame_id)])[None, ...], 4, axis=0)
+        image_tensor = torch.from_numpy(image_batch).to(device=device, dtype=torch.uint8)
+        image_tokens = tokens_from_views(model, image_tensor, boxes, device=device)
+        full_tokens = torch.from_numpy(np.asarray(cached_tokens[int(frame_id)], dtype=np.float32))
+        full_tokens = full_tokens[None].expand(4, -1, -1).to(device=device)
+        crop_params = torch.as_tensor(params, dtype=torch.float32, device=device)
+        interpolated_tokens = token_grid_affine_crop(full_tokens, crop_params)
+        cosine_crop_grid.extend(F.cosine_similarity(image_tokens, interpolated_tokens, dim=-1)
+                                .mean(dim=-1).cpu().tolist())
+        cosine_full_crop.extend(F.cosine_similarity(full_tokens, image_tokens, dim=-1)
+                                .mean(dim=-1).cpu().tolist())
+
+        row = int(rows_by_frame[int(frame_id)])
+        rest = torch.as_tensor(rows["states"][row:row + 1, 64:156], dtype=torch.float32, device=device)
+        row_previous = np.asarray(rows["zhat_raw"][row], dtype=np.float32)
+        valid = float(rows["mprev"][row])
+        for policy, (pool, flow) in models.items():
+            token_variants = torch.cat((full_tokens, image_tokens, interpolated_tokens), dim=0)
+            with torch.no_grad():
+                head = pool(token_variants)
+                condition = torch.cat((head, rest.expand(12, -1)), dim=1)
+                if policy == "gc":
+                    z = ((row_previous - norm["z_mean"]) / norm["z_std"] if valid else
+                         np.zeros(7, dtype=np.float32)).astype(np.float32)
+                    z_tensor = torch.as_tensor(z[None].repeat(12, axis=0), dtype=torch.float32, device=device)
+                    m_tensor = torch.full((12, 1), valid, dtype=torch.float32, device=device)
+                    condition = torch.cat((condition, z_tensor * m_tensor, m_tensor), dim=1)
+                normalized = flow_sample(flow, condition, steps=10).cpu().numpy()
+            decoded = (normalized * np.tile(cmd_norm["cmd_std"], 5) +
+                       np.tile(cmd_norm["cmd_mean"], 5)).reshape(12, 5, 10)
+            full_position = decoded[:4, 0, :3]
+            image_position = decoded[4:8, 0, :3]
+            interpolated_position = decoded[8:, 0, :3]
+            key = f"{policy}_v3"
+            position_crop_grid[key].extend(
+                (np.linalg.norm(image_position - interpolated_position, axis=1) * 1000.0).tolist())
+            position_full_crop[key].extend(
+                (np.linalg.norm(full_position - image_position, axis=1) * 1000.0).tolist())
+
+    def distribution(values: list[float]) -> dict:
+        array = np.asarray(values, dtype=np.float64)
+        return {"count": int(len(array)), "p50": float(np.percentile(array, 50)),
+                "p90": float(np.percentile(array, 90)), "max": float(np.max(array))}
+
+    result = {
+        "seed": 0, "frame_count": int(len(frame_ids)), "crops_per_frame": 4,
+        "sample_count": int(len(frame_ids) * 4),
+        "token_mean_cosine": {
+            "image_crop_vs_token_grid": {"mean": float(np.mean(cosine_crop_grid)),
+                                         "p50": float(np.percentile(cosine_crop_grid, 50)),
+                                         "p90": float(np.percentile(cosine_crop_grid, 90))},
+            "full_view_vs_image_crop": {"mean": float(np.mean(cosine_full_crop)),
+                                        "p50": float(np.percentile(cosine_full_crop, 50)),
+                                        "p90": float(np.percentile(cosine_full_crop, 90))},
+        },
+        "waypoint1_position_diff_mm": {
+            "image_crop_vs_token_grid": {key: distribution(value)
+                                          for key, value in position_crop_grid.items()},
+            "full_view_vs_image_crop": {key: distribution(value)
+                                        for key, value in position_full_crop.items()},
+        },
+    }
+    del models, model, views
+    torch.cuda.empty_cache()
     return result
 
 
@@ -819,7 +1090,9 @@ def _runtime_equivalence(identity_rows: list[dict], rows: dict) -> dict:
 
 
 def run_check_v3() -> dict:
+    token_path = _head_tokens_path()
     inputs = [ROWS, NORM, CMD_FILE, CMD_MEAN_STD, HEAD_VIEWS, HEAD_FRAMES, HEAD_ROW_FRAME,
+              token_path, HEAD_TOKENS_SUMMARY, V3_ROOT / "head_tokens.done.json",
               V3_ROOT / "bc/summary.json", V3_ROOT / "gc/summary.json",
               *(V3_ROOT / policy / f"ema_{step}.pt" for policy in ("bc", "gc") for step in FLOW_CHECKPOINTS),
               MODEL_ROOT / "config.json", MODEL_ROOT / "model.safetensors", SPLIT, TIME_ALIGN]
@@ -855,6 +1128,10 @@ def run_check_v3() -> dict:
                                                    prediction[decision_positions], theta, kin)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+    cached_tokens = np.load(token_path, mmap_mode="r", allow_pickle=False)
+    approximation = _token_interpolation_approximation(
+        rows, np.load(HEAD_ROW_FRAME, mmap_mode="r", allow_pickle=False), cached_tokens)
+    del cached_tokens
     row_frame = np.load(HEAD_ROW_FRAME, mmap_mode="r", allow_pickle=False)
     with np.load(HEAD_FRAMES, allow_pickle=False) as saved:
         frames = {key: saved[key].copy() for key in saved.files}
@@ -877,7 +1154,8 @@ def run_check_v3() -> dict:
     result = {
         "stage": "check_v3", "checkpoint": 100_000, "theta_rad": theta,
         "heldout_decision_count": int(len(selected)), "identity_row_count": len(identities),
-        "by_policy": detail, "real_path_equivalence": equivalence,
+        "by_policy": detail, "token_interpolation_approximation": approximation,
+        "real_path_equivalence": equivalence,
         "seconds": time.perf_counter() - started,
     }
     json_once(V3_ROOT / "check_v3/summary.json", result)
@@ -894,6 +1172,8 @@ def _write_gray_v3_report(summaries: dict, bundle_hash: str) -> str:
     cmd = summaries["cmd_targets"]
     labels = summaries["labels_cmd"]
     check = summaries["check_v3"]
+    token_cache = summaries["head_tokens"]
+    approximation = check["token_interpolation_approximation"]
     lines = [
         "# BOOST gray v3 — 명령 기준 action chunk + Theia-base head patch token",
         "",
@@ -924,6 +1204,32 @@ def _write_gray_v3_report(summaries: dict, bundle_hash: str) -> str:
     gc_loss = {item["step"]: item["mse"] for item in summaries["gc_v3"]["loss_every_5000"]}
     for step in sorted(bc_loss.keys() | gc_loss.keys()):
         lines.append(f"| {step} | {bc_loss.get(step, float('nan')):.8g} | {gc_loss.get(step, float('nan')):.8g} |")
+    lines.extend(("", "## head token cache 및 학습 시간", "",
+                  f"캐시: `{token_cache['cache_path']}`; shape {token_cache['shape']}; "
+                  f"dtype {token_cache['dtype']}; 크기 {token_cache['cache_bytes']} bytes; "
+                  f"SSD fallback 사용: {token_cache['used_ssd_fallback']}; "
+                  f"8-frame 재계산 max abs {token_cache['verification']['max_abs_diff']:.8g} "
+                  f"(한계 {token_cache['verification']['limit']}).",
+                  "", "| Policy | Step | MSE | 평균 step 시간 (s) | 해당 시점 예상 잔여 (s) |",
+                  "|---|---:|---:|---:|---:|"))
+    for policy, key in (("BC", "bc_v3"), ("GC", "gc_v3")):
+        for item in summaries[key]["loss_every_5000"]:
+            lines.append(f"| {policy} | {item['step']} | {item['mse']:.8g} | "
+                         f"{item['step_seconds']:.6f} | {item['eta_seconds']:.1f} |")
+    lines.extend(("", "## 토큰 보간 근사 확인", "",
+                  f"seed {approximation['seed']}; frames {approximation['frame_count']}; "
+                  f"crops/frame {approximation['crops_per_frame']}; samples {approximation['sample_count']}.",
+                  "", "| 비교 | 토큰 평균 cosine mean/p50/p90 | BC 위치 차 p50/p90 (mm) | GC 위치 차 p50/p90 (mm) |",
+                  "|---|---:|---:|---:|"))
+    for comparison, token_key, diff_key in (
+        ("image crop vs token grid (a·b)", "image_crop_vs_token_grid", "image_crop_vs_token_grid"),
+        ("full view vs image crop (full·a)", "full_view_vs_image_crop", "full_view_vs_image_crop"),
+    ):
+        cosine = approximation["token_mean_cosine"][token_key]
+        bc_pos = approximation["waypoint1_position_diff_mm"][diff_key]["bc_v3"]
+        gc_pos = approximation["waypoint1_position_diff_mm"][diff_key]["gc_v3"]
+        lines.append(f"| {comparison} | {cosine['mean']:.6f}/{cosine['p50']:.6f}/{cosine['p90']:.6f} | "
+                     f"{bc_pos['p50']:.4f}/{bc_pos['p90']:.4f} | {gc_pos['p50']:.4f}/{gc_pos['p90']:.4f} |")
     lines.extend(("", "## check_v3 — held-out 결정 row", "", "| Policy | Phase | N | 위치 p50/p90 (mm) | 회전 p50/p90 (°) | Grip RMSE (rad) | IK 실패율 | 닫힘 예측 | 닫힘 데이터 |", "|---|---:|---:|---:|---:|---:|---:|---:|---:|"))
     for policy in ("bc_v3", "gc_v3"):
         for phase in ("0", "1", "2"):
@@ -938,10 +1244,13 @@ def _write_gray_v3_report(summaries: dict, bundle_hash: str) -> str:
             lines.append(f"| {policy} | {item['trial']} | {item['global_row']} | {item['waypoint1_position_mm']:.6f} | {item['waypoint1_rotation_deg']:.6f} | {item['waypoint1_grip_abs_error_rad']:.7f} |")
     lines.extend(("", "## 자원·번들", "", "| Stage | Wall time (s) | GPU peak allocated (bytes) | GPU peak reserved (bytes) |",
                   "|---|---:|---:|---:|"))
-    for stage in ("cmd_targets", "head_cache", "theia_base", "labels_cmd", "bc_v3", "gc_v3", "check_v3", "bundle_v3"):
+    for stage in ("cmd_targets", "head_cache", "theia_base", "labels_cmd", "head_tokens",
+                  "bc_v3", "gc_v3", "check_v3", "bundle_v3"):
         summary = summaries.get(stage, {})
         lines.append(f"| {stage} | {summary.get('seconds', 0):.2f} | {summary.get('gpu_peak_allocated_bytes', 0)} | {summary.get('gpu_peak_reserved_bytes', 0)} |")
-    lines.extend(("", "Bundle manifest verification: passed.", "", "## 부록 — 고친 오류", ""))
+    lines.extend(("", "Bundle manifest verification: passed.", "", "## 부록 — 변경 및 고친 오류", "",
+                  "- 개정 1: 학습 이미지 crop 대신 캐시된 Theia-base 토큰의 14×14 affine grid 보간을 적용.",
+                  "- 기존 이미지 augmentation bc_v3 시도는 19분 10초 후 개정 지시에 따라 중지; checkpoint와 bc 산출물 없음; 최대 PSS 5,314,660,352 bytes."))
     lines.extend(f"- {error}." for error in IMPLEMENTATION_ERRORS)
     lines.append("")
     return "\n".join(lines)
@@ -950,6 +1259,7 @@ def _write_gray_v3_report(summaries: dict, bundle_hash: str) -> str:
 def run_bundle_v3() -> dict:
     input_paths = [V3_ROOT / "cmd_targets.done.json", V3_ROOT / "head_cache.done.json",
                    V3_ROOT / "theia_base.done.json", V3_ROOT / "labels_cmd.done.json",
+                   V3_ROOT / "head_tokens.done.json", HEAD_TOKENS_SUMMARY,
                    V3_ROOT / "bc_v3.done.json", V3_ROOT / "gc_v3.done.json", V3_ROOT / "check_v3.done.json",
                    CMD_MEAN_STD, V2_NORM, THETA_SUMMARY, V3_ROOT / "check_v3/identity.json",
                    IMAGE_ROOT / "graph/pca_right_wrist.npz"]
@@ -1006,6 +1316,7 @@ def run_bundle_v3() -> dict:
     summaries = {
         "cmd_targets": read_json(V3_ROOT / "cmd_targets_summary.json"),
         "head_cache": read_json(HEAD_SUMMARY), "theia_base": read_json(V3_ROOT / "theia_base.done.json")["result"],
+        "head_tokens": read_json(HEAD_TOKENS_SUMMARY),
         "labels_cmd": read_json(LABEL_DIR / "summary.json"),
         "bc_v3": read_json(V3_ROOT / "bc/summary.json"), "gc_v3": read_json(V3_ROOT / "gc/summary.json"),
         "check_v3": read_json(V3_ROOT / "check_v3/summary.json"),

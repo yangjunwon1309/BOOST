@@ -14,7 +14,7 @@ if [[ "$BOOST_DATASET" == "gray" ]]; then
 fi
 if [[ "$BOOST_DATASET" == "gray" ]]; then
   STAGES=(state bc labels_abs gc_abs labels_abs_fullE gc_abs_fullE fullE_check eval_real sim_data sim_calib report \
-          cmd_targets head_cache theia_base labels_cmd bc_v3 gc_v3 check_v3 bundle_v3)
+          cmd_targets head_cache theia_base labels_cmd head_tokens bc_v3 gc_v3 check_v3 bundle_v3)
 else
   STAGES=(state bc labels gc eval_real sim_data sim_calib sim_eval report)
 fi
@@ -29,7 +29,7 @@ if [[ "$#" -ne 1 ]]; then
   exit 2
 fi
 stage="$1"
-if [[ "$BOOST_DATASET" == "gray" && "$stage" =~ ^(cmd_targets|head_cache|theia_base|labels_cmd|bc_v3|gc_v3|check_v3|bundle_v3)$ ]]; then
+if [[ "$BOOST_DATASET" == "gray" && "$stage" =~ ^(cmd_targets|head_cache|theia_base|labels_cmd|head_tokens|bc_v3|gc_v3|check_v3|bundle_v3)$ ]]; then
   RUN_LOG_ROOT="$ANALYSIS_ROOT/report/policy_v3"
   export HF_HUB_CACHE="/home/yjw/data/boost/models/theia-base_hf_cache"
   export HF_MODULES_CACHE="/home/yjw/data/boost/models/theia-base_hf_modules"

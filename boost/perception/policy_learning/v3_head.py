@@ -13,6 +13,7 @@ VIEW_HEIGHT = 192
 VIEW_WIDTH = 256
 TOKEN_COUNT = 196
 TOKEN_WIDTH = 768
+TOKEN_GRID = 14
 
 
 def head_view_bgr(image: np.ndarray) -> np.ndarray:
@@ -63,6 +64,29 @@ def tokens_from_views(model, views_uint8_gpu: torch.Tensor, boxes,
     if output.ndim != 3 or tuple(output.shape) != (len(batch), TOKEN_COUNT, TOKEN_WIDTH):
         raise PolicyLearningError(f"Theia-base patch output must be (B,196,768), got {tuple(output.shape)}")
     return output.float()
+
+
+def token_grid_affine_crop(tokens: torch.Tensor, params: np.ndarray | torch.Tensor) -> torch.Tensor:
+    """Apply per-sample random-crop geometry to cached raster-order patch tokens."""
+    if tokens.ndim != 3 or tuple(tokens.shape[1:]) != (TOKEN_COUNT, TOKEN_WIDTH):
+        raise ValueError(f"tokens must have shape (B,196,768), got {tuple(tokens.shape)}")
+    values = torch.as_tensor(params, dtype=torch.float32, device=tokens.device)
+    if values.shape != (len(tokens), 3):
+        raise ValueError(f"crop params must have shape (B,3) for (scale,cx,cy), got {tuple(values.shape)}")
+    if not torch.isfinite(values).all():
+        raise ValueError("crop params must be finite")
+    grid_tokens = tokens.to(dtype=torch.float32).reshape(
+        len(tokens), TOKEN_GRID, TOKEN_GRID, TOKEN_WIDTH).permute(0, 3, 1, 2).contiguous()
+    scale, cx, cy = values.unbind(dim=1)
+    theta = torch.zeros((len(tokens), 2, 3), dtype=torch.float32, device=tokens.device)
+    theta[:, 0, 0] = scale
+    theta[:, 0, 2] = cx
+    theta[:, 1, 1] = scale
+    theta[:, 1, 2] = cy
+    sampling_grid = F.affine_grid(theta, grid_tokens.shape, align_corners=False)
+    cropped = F.grid_sample(grid_tokens, sampling_grid, mode="bilinear", padding_mode="border",
+                            align_corners=False)
+    return cropped.permute(0, 2, 3, 1).reshape(len(tokens), TOKEN_COUNT, TOKEN_WIDTH)
 
 
 class HeadTokenPool(nn.Module):

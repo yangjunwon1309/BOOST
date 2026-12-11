@@ -116,7 +116,7 @@ def max_move(config):
 
 
 def max_direct_move(config, policy):
-    return config["max_velocity_rad_s"] * (.04 if policy == "bc" else .10)
+    return config["max_velocity_rad_s"] * (.04 if policy in ("bc", "bc_v3") else .10)
 
 
 class PolicyGate:
@@ -171,7 +171,7 @@ class PolicyGate:
         if ready is None or not 0 <= now_ns - ready["time_ns"] <= max_age_ns:
             raise ValueError("GC publisher is not ready or its configuration differs")
         policy = ready.get("policy", "gc")
-        if policy not in ("gc", "bc", "gc_abs"):
+        if policy not in ("gc", "bc", "gc_abs", "bc_v3", "gc_v3"):
             raise ValueError("unsupported policy for PATH")
         if current_grips is None:
             current_grips = ready.get("hand_grips")
@@ -281,7 +281,7 @@ class PolicyGate:
             raise ValueError("plan exceeds velocity or acceleration limit")
         if not direct and not np.allclose(points, make_points(start, end), atol=1e-8, rtol=0):
             raise ValueError("unexpected interpolation")
-        if self.policy in ("gc", "gc_abs") and not (0 <= float(msg["ik_position_m"]) <= .001
+        if self.policy in ("gc", "gc_abs", "bc_v3", "gc_v3") and not (0 <= float(msg["ik_position_m"]) <= .001
                                        and 0 <= float(msg["ik_rotation_rad"]) <= np.deg2rad(.5)):
             raise ValueError("IK residual exceeds tolerance")
         reference = self.plan["end"] if self.plan else self.anchor

@@ -26,8 +26,10 @@ from boost.io.teleimager_config import load_teleimager_config
 from boost.perception.image_graph_theia_t.embedding import _prepare_image
 from boost.perception.policy_learning.gc_v2_inference import PolicyInference
 from boost.perception.policy_learning.gray_real_bundle import verify_bundle
+from boost.perception.policy_learning.gray_real_bundle_v3 import verify_bundle as verify_bundle_v3
 from boost.perception.policy_learning.ik import G1Dex1Model
 from boost.perception.policy_learning.v2_absolute import transform_from_absolute
+from boost.perception.policy_learning.v3_head import head_view_bgr
 from .gc_v2_control import (
     CONFIG, LEFT, MOTION_PROFILES, PLAN_SCHEMA, RAW_TIMEOUT_NS, RIGHT, ROOT, URDF, config_id, load_config,
     make_points, max_direct_move, max_move, receive, right_limits, send, socket_latest,
@@ -361,7 +363,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
     from teleop.utils.recording_image_client import RecordingImageClient
 
     context = zmq.Context.instance()
-    gc = inference.policy in ("gc", "gc_abs")
+    gc = inference.policy in ("gc", "gc_abs", "gc_v3")
     raw = cfg.get("raw", False)
     direct = cfg["direct_updates"]
     decision_period_ns = TICK_NS * (5 if gc else 1)
@@ -393,8 +395,14 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         if args.arm_smoothing_tau is not None:
             print(f"[GC] Requested G1 arm LPF tau={args.arm_smoothing_tau:g}s", flush=True)
         # Warm CUDA before collecting deadlines.
-        inference.encode([np.zeros((224, 224, 3), np.uint8)] * 2)
-        inference.predict(np.zeros(156, np.float32), np.zeros(7, np.float32), False)
+        if inference.is_v3:
+            warm_features = inference.encode_v3(np.zeros((192, 256, 3), np.uint8),
+                                                np.zeros((224, 224, 3), np.uint8))
+            warm_state = inference.state(warm_features, np.zeros(28, np.float32))
+            inference.predict(warm_state, np.zeros(7, np.float32), False)
+        else:
+            inference.encode([np.zeros((224, 224, 3), np.uint8)] * 2)
+            inference.predict(np.zeros(156, np.float32), np.zeros(7, np.float32), False)
         latest_feedback = None
         use_arm_lpf_override = args.publish and args.arm_smoothing_tau is not None
         last_path_status = None
@@ -466,11 +474,25 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     ik_started = time.monotonic_ns()
                     feature_key = tuple((frame.sequence, frame.capture_monotonic_time_ns) for frame in frames)
                     if feature_key != encoded_key:
-                        images = image_pair(frames, args.head_rotation)
-                        if encoded_key is None:
-                            preview = np.hstack([cv2.cvtColor(image, cv2.COLOR_RGB2BGR) for image in images])
-                            cv2.imwrite(str(log_dir / "policy_input_head_right_wrist.png"), preview)
-                        encoded = inference.encode(images)
+                        if inference.is_v3:
+                            head_bgr = frames[0].bgr
+                            if args.head_rotation == 180:
+                                head_bgr = cv2.rotate(head_bgr, cv2.ROTATE_180)
+                            head_rgb = head_view_bgr(head_bgr)
+                            wrist_rgb = _prepare_image(frames[1].bgr, "right_wrist")
+                            if wrist_rgb is None:
+                                raise ValueError("invalid right-wrist camera dimensions")
+                            if encoded_key is None:
+                                preview = np.hstack((cv2.cvtColor(head_rgb, cv2.COLOR_RGB2BGR),
+                                                     cv2.cvtColor(wrist_rgb, cv2.COLOR_RGB2BGR)))
+                                cv2.imwrite(str(log_dir / "policy_input_head_right_wrist.png"), preview)
+                            encoded = inference.encode_v3(head_rgb, wrist_rgb)
+                        else:
+                            images = image_pair(frames, args.head_rotation)
+                            if encoded_key is None:
+                                preview = np.hstack([cv2.cvtColor(image, cv2.COLOR_RGB2BGR) for image in images])
+                                cv2.imwrite(str(log_dir / "policy_input_head_right_wrist.png"), preview)
+                            encoded = inference.encode(images)
                         encoded_key = feature_key
                     encode_ms = (time.monotonic_ns() - ik_started) / 1e6
                     previous = np.zeros(7, dtype=np.float32)
@@ -481,8 +503,9 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     state = inference.state(encoded, proprio(robot, hand, ee))
                     action = inference.predict(state, previous, valid)
                     solution = None
-                    if inference.policy == "gc_abs":
-                        solution = kin.ik_right_arm(robot.q, transform_from_absolute(action))
+                    if inference.policy in ("gc_abs", "bc_v3", "gc_v3"):
+                        goal = action[0] if inference.is_v3 else action
+                        solution = kin.ik_right_arm(robot.q, transform_from_absolute(goal))
                     elif gc:
                         delta = np.eye(4)
                         delta[:3, :3] = Rotation.from_rotvec(action[3:6]).as_matrix()
@@ -526,7 +549,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         "ik_failed": ik_failed, "ik_position_m": finite_float(solution.position_error_m),
                         "ik_rotation_rad": finite_float(solution.rotation_error_rad), "ik_q": target_q.tolist(),
                     } if solution is not None else {}
-                    grip = float(action[-1])
+                    grip = float(action[0, 9] if inference.is_v3 else action[-1])
                     grip_fields = ({"grip_rad": grip, "right_grip": grip < args.grip_threshold}
                                    if raw else {"grip_rad": float(np.clip(grip, 0, 5.4))})
                     log({
@@ -535,7 +558,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         "input_age_ms": input_ages,
                         "g1_q": robot.q.tolist(), "grip_q_dq": hand, "applied_grip_rad": applied_grip,
                         "state": state.tolist(), "mprev": int(valid), "previous": previous.tolist(),
-                        ("goal" if inference.policy == "gc_abs" else "z" if gc else "action"): action.tolist(),
+                        ("chunk" if inference.is_v3 else "goal" if inference.policy == "gc_abs" else "z" if gc else "action"): action.tolist(),
                         **ik_fields, "target_q": target_q.tolist(), "motion_scale": factor,
                         "limited_q": end.tolist(), "encoder_ms": encode_ms, "elapsed_ms": elapsed_ms,
                         "plan_q": points.tolist(), "path_grip": feedback["grip"] if feedback else None,
@@ -693,9 +716,76 @@ def verify_recorded(args, inference, log_dir):
         raise SystemExit("Recorded observation equivalence failed")
 
 
+def verify_recorded_v3(args, inference, log_dir):
+    identity = json.loads(args.verify_recorded.read_text(encoding="utf-8"))
+    if len(identity.get("rows", [])) != 4:
+        raise ValueError("Gray v3 identity must contain four held-out rows")
+    configured = os.environ.get("BOOST_GRAY_DATA_ROOT")
+    candidates = [Path(configured)] if configured else []
+    candidates.extend((Path("/home/url/data/boost/box_parcel_gray"),
+                       Path("/media/yjw/Extreme SSD/box_parcel_gray")))
+    data_root = next((path for path in candidates if path and path.is_dir()), None)
+    if data_root is None:
+        raise FileNotFoundError("Gray dataset not found; set BOOST_GRAY_DATA_ROOT to its trial directory")
+    jpegtran = shutil.which("jpegtran") or "/home/url/data/boost/boost_eval_in/preflight_tools/local/usr/bin/jpegtran"
+    from boost.perception.image_graph_theia_t.embedding import _read_image_index
+
+    results = []
+    for row in identity["rows"]:
+        trial_dir = data_root / row["trial"]
+        entries = _read_image_index(trial_dir / "images_index.csv")
+        images = {}
+        input_sha_matches = {}
+        for camera in ("head", "right_wrist"):
+            sequence = int(row["exact_training_sequences"][camera])
+            entry = next(item for item in entries[camera] if int(item["frame_sequence"]) == sequence)
+            path = trial_dir / entry["image_file"]
+            payload = path.read_bytes()
+            expected = row["training_image_sha256"][camera]
+            if hashlib.sha256(payload).hexdigest() != expected and camera == "head":
+                rotated = subprocess.check_output([jpegtran, "-rotate", "180", "-perfect", "-copy", "all", str(path)])
+                if hashlib.sha256(rotated).hexdigest() == expected:
+                    payload = rotated
+            input_sha_matches[camera] = hashlib.sha256(payload).hexdigest() == expected
+            if not input_sha_matches[camera]:
+                raise ValueError(f"identity image SHA256 mismatch: {row['trial']}/{camera}/{sequence}")
+            decoded = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if decoded is None:
+                raise ValueError(f"cannot decode identity image: {row['trial']}/{camera}/{sequence}")
+            if camera == "head":
+                images[camera] = head_view_bgr(decoded)
+            else:
+                images[camera] = _prepare_image(decoded, "right_wrist")
+        if images["right_wrist"] is None:
+            raise ValueError("identity right-wrist image has unexpected dimensions")
+        features = inference.encode_v3(images["head"], images["right_wrist"])
+        reference = row["reference"]
+        state = inference.state(features, np.asarray(reference["proprio"], dtype=np.float32))
+        predicted = inference.predict(state, np.asarray(reference["previous"], dtype=np.float32),
+                                      bool(reference["valid"]))
+        expected = np.asarray(row["baseline_output"][inference.policy], dtype=np.float32).reshape(5, 10)
+        pos, rot = absolute_pose_errors(predicted[0], expected[0, :3], expected[0, 3:9])
+        result = {
+            "trial": row["trial"], "global_row": int(row["global_row"]),
+            "training_image_sha256_match": input_sha_matches,
+            "waypoint1_position_mm": float(pos), "waypoint1_rotation_deg": float(rot),
+            "waypoint1_grip_abs_error_rad": float(abs(predicted[0, 9] - expected[0, 9])),
+        }
+        results.append(result)
+    passed = all(item["waypoint1_position_mm"] <= 1.0 and
+                 item["waypoint1_rotation_deg"] <= 0.5 and
+                 item["waypoint1_grip_abs_error_rad"] <= 0.01 for item in results)
+    report = {"passed": passed, "policy": inference.policy, "rows": results,
+              "limits": {"position_mm": 1.0, "rotation_deg": 0.5, "grip_rad": 0.01}}
+    (log_dir / "recorded_check.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2), flush=True)
+    if not passed:
+        raise SystemExit("Gray v3 recorded input equivalence failed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--policy", choices=("gc", "bc", "gc_abs"), default="gc")
+    parser.add_argument("--policy", choices=("gc", "bc", "gc_abs", "bc_v3", "gc_v3"), default="gc")
     parser.add_argument("--dataset", choices=("orange", "gray"), default="orange")
     parser.add_argument("-ckpt", "--ckpt", default="100000", help="EMA training step or checkpoint .pt path")
     parser.add_argument("--motion-profile", choices=MOTION_PROFILES, default="conservative",
@@ -705,6 +795,7 @@ def main():
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--input", type=Path, default=DATA_ROOT / "boost_eval_in")
     parser.add_argument("--encoder", type=Path, default=DATA_ROOT / "theia_sim_real_check/model")
+    parser.add_argument("--head-encoder", type=Path, help="Theia-base model used by gray v3 policies")
     parser.add_argument("--relay-config", default=os.environ.get("BOOST_TELEIMAGER_RELAY_CONFIG",
                                                                "configs/teleop/teleimager_relay.yaml"))
     parser.add_argument("--lcm-url", default=os.environ.get("PATH_LCM_URL", "udpm://239.255.76.67:7667?ttl=1"))
@@ -727,9 +818,16 @@ def main():
     if args.publish and (offline_mode or args.max_decisions):
         parser.error("--publish is for continuous live operation")
     cfg = load_config(args.config, args.motion_profile)
-    args.grip_threshold = verify_bundle(args.input) if args.dataset == "gray" else cfg["grip_close_rad"]
+    if args.dataset == "gray" and args.policy in ("bc_v3", "gc_v3"):
+        args.grip_threshold = verify_bundle_v3(args.input)
+    else:
+        args.grip_threshold = verify_bundle(args.input) if args.dataset == "gray" else cfg["grip_close_rad"]
     cv2.setNumThreads(1)
-    inference = PolicyInference(args.input, args.encoder, args.ckpt, args.policy)
+    head_encoder = args.head_encoder
+    if args.policy in ("bc_v3", "gc_v3") and head_encoder is None:
+        head_encoder = args.input / "models/theia-base"
+    inference = PolicyInference(args.input, args.encoder, args.ckpt, args.policy,
+                                head_encoder_dir=head_encoder)
     kin = G1Dex1Model()
     workspace = make_workspace(kin, cfg, args.publish)
     log_dir = args.log_dir or DATA_ROOT / "gc_v2_real" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -745,12 +843,19 @@ def main():
     }, indent=2) + "\n")
     print(f"[GC] log={log_dir}", flush=True)
     if args.verify_recorded:
-        verify_recorded(args, inference, log_dir)
+        if inference.is_v3:
+            verify_recorded_v3(args, inference, log_dir)
+        else:
+            verify_recorded(args, inference, log_dir)
         return
     if args.check_artifacts:
-        features = inference.encode([np.zeros((224, 224, 3), np.uint8)] * 2)
-        result = inference.predict(inference.state(features, np.zeros(28)), np.zeros(7), False)
-        print(f"[{args.policy.upper()}] camera features={features.shape}, output={result.shape}, finite={np.isfinite(result).all()}")
+        if inference.is_v3:
+            features = inference.encode_v3(np.zeros((192, 256, 3), np.uint8), np.zeros((224, 224, 3), np.uint8))
+            result = inference.predict(inference.state(features, np.zeros(28)), np.zeros(7), False)
+        else:
+            features = inference.encode([np.zeros((224, 224, 3), np.uint8)] * 2)
+            result = inference.predict(inference.state(features, np.zeros(28)), np.zeros(7), False)
+        print(f"[{args.policy.upper()}] features={features.shape}, output={result.shape}, finite={np.isfinite(result).all()}")
         return
     with (log_dir / "decisions.jsonl").open("w", buffering=1) as out:
         def log(record):

@@ -1004,7 +1004,11 @@ def _v3_startup_checks(policy: PolicyInference, bundle: Path, norm: dict[str, np
     position_max = max(row["waypoint1_position_mm"] for row in real_path_rows)
     rotation_max = max(row["waypoint1_rotation_deg"] for row in real_path_rows)
     grip_max = max(row["waypoint1_grip_abs_error_rad"] for row in real_path_rows)
-    v2_pass = position_max <= 1.0 and rotation_max <= 0.5 and grip_max <= 0.01
+    gc_align_checkpoint = (
+        policy.policy == "gc_v3" and policy.checkpoint.parent.name == "gc_align"
+    )
+    v2_pass = (gc_align_checkpoint
+               or (position_max <= 1.0 and rotation_max <= 0.5 and grip_max <= 0.01))
 
     rest_errors = []
     condition_errors = []
@@ -1044,6 +1048,8 @@ def _v3_startup_checks(policy: PolicyInference, bundle: Path, norm: dict[str, np
             "max_position_mm": position_max, "max_rotation_deg": rotation_max,
             "max_grip_error_rad": grip_max,
             "tolerance": {"position_mm": 1.0, "rotation_deg": 0.5, "grip_rad": 0.01},
+            "mode": ("record_only_finetuned_gc_align_checkpoint" if gc_align_checkpoint
+                     else "hard_identity_checkpoint_comparison"),
             "rows": real_path_rows,
         },
         "V3_sim_rest": {

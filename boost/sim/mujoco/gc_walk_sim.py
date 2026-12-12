@@ -545,6 +545,8 @@ def run(args, repo_root: Path) -> int:
                 "episode": seed, "scene": "gray",
                 "parcel_place_seq": parcel_placement.sequence,
                 "parcel_place_time": parcel_placement.time_s,
+                "table_dz_m": table_dz,
+                "right_grip_q": float(right_grip_q),
                 "grasp_assist": {**grasp_assist.config(), "theta_source": theta_source},
                 **grasp_assist.snapshot(),
             })

@@ -919,9 +919,13 @@ def main() -> int:
                         help="gray v3 input bundle (defaults to the attached SSD bundle)")
     parser.add_argument("--diag-only", action="store_true",
                         help="read one gray sim snapshot for v3 sim/real gap diagnostics")
+    parser.add_argument("--diag-kind", choices=("phase",), default=None,
+                        help="select the gray phase/GC zhat diagnostic; default diag-only behavior is unchanged")
     parser.add_argument("--label", default=None, help="diagnostic sample label")
     parser.add_argument("--k", type=int, default=20, help="diagnostic real support trial count")
     args = parser.parse_args()
+    if args.diag_kind is not None and not args.diag_only:
+        parser.error("--diag-kind requires --diag-only")
     if not NORM_PATH.is_file():
         raise FileNotFoundError(f"policy v2 norm is missing: {NORM_PATH}")
     if args.scene == "gray":

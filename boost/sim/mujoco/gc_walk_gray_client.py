@@ -69,10 +69,658 @@ V1_NORM_PATH = V1_ROOT / "norm.npz"
 TIME_ALIGN_PATH = GRAPH_ROOT / "graph/time_align.json"
 GRASP_RULE_PATH = ANALYSIS_ROOT / "grasp_rule/summary.json"
 GRAY_V3_REPORT_PATH = Path(__file__).resolve().parents[3] / "docs/reports/boost_sim_gray_v3_walk.md"
+PHASE_DIAG_OUTPUT_ROOT = ANALYSIS_ROOT / "sim_real_phase_v3"
 DECISION_CYCLES = 5
 PHYSICS_STEPS_PER_CYCLE = 20
 LIFT_THRESHOLD_M = 0.03
 SUCCESS_OPEN_SECONDS = 1.0
+PHASE_NAMES = {0: "잡기 전", 1: "잡는 중", 2: "놓은 뒤"}
+
+
+def _phase_row_keys(rows: dict[str, np.ndarray]) -> list[tuple[str, int]]:
+    names = np.asarray(rows["trial_names"]).astype(str)
+    trial_ids = np.asarray(rows["row_trial"], dtype=np.int64)
+    row_ids = np.asarray(rows["row_ids"], dtype=np.int64)
+    if (trial_ids.shape != row_ids.shape or np.any(trial_ids < 0)
+            or np.any(trial_ids >= len(names))):
+        raise ValueError("phase diagnostic row trial/id arrays are inconsistent")
+    keys = [(str(names[tid]), int(row)) for tid, row in zip(trial_ids, row_ids, strict=True)]
+    if len(keys) != len(set(keys)):
+        raise ValueError("phase diagnostic rows contain duplicate (trial,row_id) keys")
+    return keys
+
+
+def _phase_load_real_data() -> dict[str, Any]:
+    """Load and key-align the saved v1, v2, v3, and align-prime row features."""
+    from boost.perception.policy_learning.tcn_variant_report import _progress_rows
+    from boost.perception.policy_learning.v2_common import V2_ROOT
+
+    v1_path = V1_ROWS_PATH
+    v2_path = V2_ROOT / "data/rows.npz"
+    align_dir = V1_ROOT / "dual_nolw/align"
+    real_ref_path = V3_POLICY_ROOT / "diag/real_ref.npz"
+    split_path = V1_ROOT / "split.json"
+    required = (v1_path, v2_path, align_dir / "normalization.npz",
+                align_dir / "checkpoints/step_20000.pt", align_dir / "features_rows.npy",
+                real_ref_path, V3_POLICY_ROOT / "check_v3/summary.json", split_path,
+                V3_POLICY_ROOT / "head_cache/frames.npz",
+                V3_POLICY_ROOT / "head_cache/views.npy")
+    missing = [str(path) for path in required if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"phase diagnostic inputs are missing: {missing}")
+
+    with np.load(v1_path, allow_pickle=False) as saved:
+        v1 = {key: saved[key].copy() for key in (
+            "row_trial", "row_ids", "trial_names", "phase", "hand_p", "zhat_raw", "mprev",
+        )}
+    with np.load(v2_path, allow_pickle=False) as saved:
+        v2 = {key: saved[key].copy() for key in (
+            "row_trial", "row_ids", "trial_names", "phase", "hand_p", "zhat_raw", "mprev",
+            "states", "state_raw",
+        )}
+    v1_keys, v2_keys = _phase_row_keys(v1), _phase_row_keys(v2)
+    if not set(v1_keys).issubset(v2_keys):
+        missing_v2 = sorted(set(v1_keys) - set(v2_keys))[:5]
+        raise ValueError(
+            f"v1 row keys are missing from v2: {missing_v2}"
+        )
+    v2_lookup = {key: index for index, key in enumerate(v2_keys)}
+    v2_for_v1 = np.asarray([v2_lookup[key] for key in v1_keys], dtype=np.int64)
+    if not np.array_equal(v1["phase"], v2["phase"][v2_for_v1]):
+        raise ValueError("v1/v2 phase labels differ after (trial,row_id) alignment")
+
+    u, _, _ = _progress_rows(v1)
+    align_rows = np.load(align_dir / "features_rows.npy", mmap_mode="r", allow_pickle=False)
+    if align_rows.shape != (len(v1_keys), 128) or not np.isfinite(align_rows).all():
+        raise ValueError(f"align-prime row features are invalid: {align_rows.shape}")
+    with np.load(real_ref_path, allow_pickle=False) as saved:
+        real = {key: saved[key].copy() for key in (
+            "trial", "row", "phase", "h_bc", "h_gc", "wrist", "hand_p", "hand_r6",
+            "proprio_normalized", "grip_q", "frame_index",
+        )}
+    with np.load(V3_POLICY_ROOT / "head_cache/frames.npz", allow_pickle=False) as saved:
+        frames = {key: saved[key].copy() for key in saved.files}
+    views = np.load(V3_POLICY_ROOT / "head_cache/views.npy", mmap_mode="r", allow_pickle=False)
+    real_keys = [(str(trial), int(row)) for trial, row in zip(real["trial"], real["row"], strict=True)]
+    if len(real_keys) != len(set(real_keys)) or set(real_keys) != set(v1_keys):
+        raise ValueError("v3 real_ref row keys do not match v1/v2 rows")
+    real_lookup = {key: index for index, key in enumerate(real_keys)}
+    real_for_v1 = np.asarray([real_lookup[key] for key in v1_keys], dtype=np.int64)
+    if not np.array_equal(v1["phase"], real["phase"][real_for_v1]):
+        raise ValueError("v3 real_ref phase labels differ after (trial,row_id) alignment")
+    frame_index = np.asarray(real["frame_index"], dtype=np.int64)
+    if (views.ndim != 4 or views.shape[1:] != (192, 256, 3) or views.dtype != np.uint8
+            or not all(key in frames for key in ("trial", "sequence"))
+            or frame_index.shape != (len(real_keys),)
+            or np.any(frame_index < 0) or np.any(frame_index >= len(frames["sequence"]))):
+        raise ValueError("v3 head views/frames do not align with real_ref rows")
+    if not np.array_equal(np.asarray(frames["trial"]).astype(str)[frame_index], real["trial"].astype(str)):
+        raise ValueError("v3 head frame trial differs from its real_ref row")
+
+    trial_names_by_row = np.asarray(v1["trial_names"]).astype(str)[v1["row_trial"]]
+    features = {
+        "align_prime": np.asarray(align_rows, dtype=np.float32),
+        "h_gc": real["h_gc"][real_for_v1].astype(np.float32),
+        "h_bc": real["h_bc"][real_for_v1].astype(np.float32),
+        "wrist": real["wrist"][real_for_v1].astype(np.float32),
+    }
+    if any(not np.isfinite(value).all() for value in features.values()):
+        raise ValueError("phase diagnostic reference features contain non-finite values")
+
+    with (split_path).open(encoding="utf-8") as stream:
+        split = json.load(stream)
+    held_out_trials = [str(name) for name in split.get("held_out_trials", [])[:4]]
+    if len(held_out_trials) != 4 or len(set(held_out_trials)) != 4:
+        raise ValueError("policy split must contain at least four distinct held-out trials")
+    real_baseline_rows = []
+    row_ids_v1 = np.asarray(v1["row_ids"], dtype=np.int64)
+    phase_v1 = np.asarray(v1["phase"], dtype=np.uint8)
+    for trial in held_out_trials:
+        candidates = np.flatnonzero((trial_names_by_row == trial) & (u >= 0.1))
+        if not len(candidates):
+            raise ValueError(f"held-out trial has no row with u>=0.1: {trial}")
+        index = int(candidates[np.argmin(row_ids_v1[candidates])])
+        real_baseline_rows.append({
+            "index": index, "trial": trial, "row": int(row_ids_v1[index]),
+            "u": float(u[index]), "phase": int(phase_v1[index]),
+        })
+
+    z_rows = np.asarray(v2_for_v1, dtype=np.int64)
+    mprev = np.asarray(v2["mprev"][z_rows], dtype=np.int32)
+    zhat = np.asarray(v2["zhat_raw"][z_rows], dtype=np.float32)
+    z2_mask = (u >= 0.1) & (u <= 0.6) & (mprev == 1)
+    if not np.any(z2_mask):
+        raise ValueError("there are no real u∈[0.1,0.6] rows with mprev=1 for Z2")
+    z2_translation_rotation = np.median(zhat[z2_mask, :6], axis=0).astype(np.float32)
+
+    return {
+        "v1": v1, "v2": v2, "v2_for_v1": v2_for_v1, "real": real,
+        "real_for_v1": real_for_v1, "u": np.asarray(u, dtype=np.float64),
+        "trial_by_row": trial_names_by_row, "phase": phase_v1,
+        "features": features, "held_out_trials": held_out_trials,
+        "frames": frames, "views": views,
+        "real_baseline_rows": real_baseline_rows,
+        "z2_median": z2_translation_rotation, "z2_count": int(z2_mask.sum()),
+        "paths": {"v1_rows": str(v1_path), "v2_rows": str(v2_path),
+                  "real_ref": str(real_ref_path), "align_rows": str(align_dir / "features_rows.npy"),
+                  "align_normalization": str(align_dir / "normalization.npz"),
+                  "align_checkpoint": str(align_dir / "checkpoints/step_20000.pt"),
+                  "check_v3_summary": str(V3_POLICY_ROOT / "check_v3/summary.json")},
+    }
+
+
+def _phase_space_metrics(query: np.ndarray, features: np.ndarray, data: dict[str, Any],
+                         *, exclude_trial: str | None = None) -> dict[str, Any]:
+    values = np.asarray(features, dtype=np.float32)
+    query = np.asarray(query, dtype=np.float32).reshape(-1)
+    if values.ndim != 2 or values.shape[1] != len(query) or not np.isfinite(query).all():
+        raise ValueError(f"phase query/reference feature shapes differ: {query.shape}/{values.shape}")
+    distances = np.linalg.norm(values - query[None, :], axis=1)
+    trial_by_row = np.asarray(data["trial_by_row"]).astype(str)
+    u = np.asarray(data["u"], dtype=np.float64)
+    phase = np.asarray(data["phase"], dtype=np.int32)
+    row_ids = np.asarray(data["v1"]["row_ids"], dtype=np.int64)
+    eligible = np.ones(len(values), dtype=bool)
+    if exclude_trial is not None:
+        eligible &= trial_by_row != str(exclude_trial)
+    order = np.flatnonzero(eligible)
+    order = order[np.argsort(distances[order], kind="stable")]
+    nearest, seen_trials = [], set()
+    for index in order:
+        name = str(trial_by_row[index])
+        if name in seen_trials:
+            continue
+        seen_trials.add(name)
+        nearest.append({
+            "trial": name, "row": int(row_ids[index]), "index": int(index),
+            "u": float(u[index]), "phase": int(phase[index]),
+            "distance": float(distances[index]),
+        })
+        if len(nearest) == 20:
+            break
+    if len(nearest) < 20:
+        raise ValueError(f"only {len(nearest)} distinct-trial rows are available for phase neighbors")
+    start_mask = (u >= 0.0) & (u <= 0.3) & eligible
+    end_mask = (u >= 2.7) & eligible
+    if not np.any(start_mask) or not np.any(end_mask):
+        raise ValueError("S0 or S2 has no eligible rows for phase-distance comparison")
+    d_start = float(np.min(distances[start_mask]))
+    d_end = float(np.min(distances[end_mask]))
+    neighbor_u = np.asarray([item["u"] for item in nearest], dtype=np.float64)
+    neighbor_phase = np.asarray([item["phase"] for item in nearest], dtype=np.int32)
+    return {
+        "nearest_u": _finite_percentiles(neighbor_u, (10, 50, 90)),
+        "phase_counts": {PHASE_NAMES[phase]: int(np.sum(neighbor_phase == phase))
+                         for phase in (0, 1, 2)},
+        "d_start": d_start, "d_end": d_end, "margin": d_end - d_start,
+        "nearest_rows": nearest,
+    }
+
+
+def _phase_pose_action_metrics(action: np.ndarray, current_hand_position: np.ndarray,
+                               pad_now: np.ndarray, parcel_position: np.ndarray,
+                               o_f_tip: np.ndarray, theta: float) -> dict[str, Any]:
+    from boost.perception.policy_learning.v2_absolute import transform_from_absolute
+
+    wp1 = np.asarray(action, dtype=np.float32).reshape(10)
+    target = transform_from_absolute(wp1)
+    move = target[:3, 3] - np.asarray(current_hand_position, dtype=np.float64)
+    direction = np.asarray(parcel_position, dtype=np.float64) - np.asarray(pad_now, dtype=np.float64)
+    pad_target = target[:3, 3] + target[:3, :3] @ np.asarray(o_f_tip, dtype=np.float64)
+    parcel_distance_now = float(np.linalg.norm(np.asarray(pad_now) - parcel_position))
+    parcel_distance_target = float(np.linalg.norm(pad_target - parcel_position))
+    denominator = float(np.linalg.norm(move) * np.linalg.norm(direction))
+    cosine = float(np.dot(move, direction) / denominator) if denominator > 1e-12 else None
+    return {
+        "wp1_movement_mm": float(np.linalg.norm(move) * 1000.0),
+        "approach_mm": (parcel_distance_now - parcel_distance_target) * 1000.0,
+        "direction_cos": cosine,
+        "grip_rad": float(wp1[9]), "grip_closed": bool(wp1[9] < theta),
+    }
+
+
+def _phase_align_feature(pooled_pair: np.ndarray, mode: str, align_model,
+                         align_normalization: dict[str, np.ndarray],
+                         calibration: dict[str, dict[str, np.ndarray]],
+                         device: torch.device) -> np.ndarray:
+    from boost.perception.policy_learning.v2_sim import _apply_calibration_values
+    from boost.perception.policy_learning.v2_sim_eval import _align_features, _align_input
+
+    pooled = np.asarray(pooled_pair, dtype=np.float32).reshape(1, 2, 768).copy()
+    if mode not in ("raw", "mean_shift"):
+        raise ValueError(f"unsupported align-prime feature mode: {mode}")
+    if mode == "mean_shift":
+        pooled[0, 0] = _apply_calibration_values(pooled[0, 0], "head", mode, calibration["head"])
+        pooled[0, 1] = _apply_calibration_values(
+            pooled[0, 1], "right_wrist", mode, calibration["right_wrist"],
+        )
+    encoded = _align_input(pooled, align_normalization)
+    return _align_features(align_model, encoded, device)[0]
+
+
+def _phase_real_image_pair(data: dict[str, Any], row_index: int) -> tuple[np.ndarray, np.ndarray]:
+    from boost.perception.policy_learning import v3_gap_diag
+
+    trial = str(data["trial_by_row"][row_index])
+    frame_index = int(data["real"]["frame_index"][real_index])
+    sequence = int(data["frames"]["sequence"][frame_index])
+    head_path = v3_gap_diag._image_path(trial, "head", sequence)
+    head_bgr = cv2.imread(str(head_path), cv2.IMREAD_COLOR)
+    if head_bgr is None or head_bgr.shape != (480, 1280, 3):
+        raise ValueError(f"real head image must be upright stereo 1280x480: {head_path}")
+    head_rgb = cv2.cvtColor(head_bgr[:, 640:1280], cv2.COLOR_BGR2RGB)
+    v2_index = int(data["v2_for_v1"][row_index])
+    wrist_rgb = v3_gap_diag._read_wrist_rgb_for_row(v2_index)
+    if wrist_rgb.shape != (480, 640, 3):
+        raise ValueError(f"real right-wrist image must be RGB 640x480, got {wrist_rgb.shape}")
+    return head_rgb, wrist_rgb
+
+
+def _phase_panel(output_path: Path, data: dict[str, Any], sim_head: np.ndarray,
+                 sim_wrist: np.ndarray, r0_index: int, nearest: list[dict[str, Any]]) -> None:
+    from boost.perception.policy_learning import v3_gap_diag
+
+    selected = [("sim snapshot", None), ("r0 real", r0_index)]
+    selected.extend((f"{item['trial']} row={item['row']} u={item['u']:.4f} d={item['distance']:.5f}",
+                     int(item["index"])) for item in nearest[:3])
+    tile_h, tile_w, label_h = 480, 640, 28
+    panel = np.full((len(selected) * (tile_h + label_h), tile_w * 2, 3), 245, dtype=np.uint8)
+    for row, (label, index) in enumerate(selected):
+        if index is None:
+            head, wrist = sim_head, sim_wrist
+        else:
+            real_index = int(data["real_for_v1"][index])
+            frame_index = int(data["real"]["frame_index"][real_index])
+            head_view = np.asarray(data["views"][frame_index])
+            head = cv2.resize(head_view, (tile_w, tile_h), interpolation=cv2.INTER_LINEAR)
+            wrist = v3_gap_diag._read_wrist_rgb_for_row(int(data["v2_for_v1"][index]))
+        if head.shape != (tile_h, tile_w, 3) or wrist.shape != (tile_h, tile_w, 3):
+            raise ValueError(f"phase panel image shape mismatch: {head.shape}, {wrist.shape}")
+        y = row * (tile_h + label_h)
+        panel[y:y + tile_h, :tile_w] = head
+        panel[y:y + tile_h, tile_w:] = wrist
+        cv2.putText(panel, label, (8, y + tile_h + 20), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55, (15, 15, 15), 1, cv2.LINE_AA)
+        cv2.putText(panel, "head", (8, y + 23), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(panel, "right wrist", (tile_w + 8, y + 23), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6, (255, 255, 255), 2, cv2.LINE_AA)
+    if output_path.exists() or not cv2.imwrite(str(output_path), cv2.cvtColor(panel, cv2.COLOR_RGB2BGR)):
+        raise OSError(f"could not publish phase diagnostic panel: {output_path}")
+
+
+def _phase_run_with_models(*, data: dict[str, Any], model, sim_data, renderer,
+                           snapshot: dict[str, Any], arrays: dict[str, np.ndarray],
+                           full_policy, other_policy, hand_config: dict[str, Any],
+                           sim_config: dict[str, Any], norm: dict[str, np.ndarray],
+                           theta: float, table_dz_m: float, device: torch.device,
+                           label: str) -> dict[str, Any]:
+    from boost.perception.policy_learning.dual_nolw import AlignNoLeftHead
+    from boost.perception.policy_learning.v2_common import V2_ROOT
+    from boost.perception.policy_learning.v3_head import tokens_from_views
+    from boost.perception.policy_learning.v3_common import V3_ROOT
+
+    align_dir = V1_ROOT / "dual_nolw/align"
+    align_normalization_path = align_dir / "normalization.npz"
+    align_checkpoint_path = align_dir / "checkpoints/step_20000.pt"
+    with np.load(align_normalization_path, allow_pickle=False) as saved:
+        align_normalization = {key: saved[key].copy() for key in saved.files}
+    align_model = AlignNoLeftHead().to(device)
+    checkpoint = torch.load(align_checkpoint_path, map_location=device, weights_only=True)
+    if not isinstance(checkpoint, dict) or "model" not in checkpoint:
+        raise ValueError(f"align-prime checkpoint has no model weights: {align_checkpoint_path}")
+    align_model.load_state_dict(checkpoint["model"], strict=True)
+    align_model.eval()
+    for parameter in align_model.parameters():
+        parameter.requires_grad_(False)
+
+    calibration_path = V2_ROOT / "sim_calib/params.npz"
+    with np.load(calibration_path, allow_pickle=False) as saved:
+        calibration = {}
+        for camera in ("head", "right_wrist"):
+            calibration[camera] = {
+                key: saved[f"{camera}_{key}"].copy()
+                for key in ("mu_real", "mu_sim", "sigma_real", "sigma_sim", "e")
+            }
+
+    qpos = np.asarray(arrays.get("qpos"), dtype=np.float64)
+    qvel = np.asarray(arrays.get("qvel"), dtype=np.float64)
+    if qpos.shape != (model.nq,) or qvel.shape != (model.nv,):
+        raise ValueError(f"phase snapshot qpos/qvel shapes differ: {qpos.shape}/{qvel.shape}")
+    sim_data.qpos[:] = qpos
+    sim_data.qvel[:] = qvel
+    sim_data.time = float(snapshot["sim_time"])
+    mj.mj_forward(model, sim_data)
+
+    sim_head = _render_rgb(renderer, sim_data, "head_camera_left")
+    sim_wrist = _render_rgb(renderer, sim_data, "right_wrist_camera")
+    view = head_view_from_rgb(sim_head)
+    view_tensor = torch.from_numpy(view[None].copy()).to(device=device, dtype=torch.uint8)
+    tokens = tokens_from_views(
+        full_policy.head_encoder, view_tensor, (0, 0, 256, 192), device=device,
+    )
+    pools = {full_policy.policy: full_policy.pool, other_policy.policy: other_policy.pool}
+    if set(pools) != {"gc_v3", "bc_v3"}:
+        raise ValueError(f"phase diagnostic requires both v3 policy heads: {sorted(pools)}")
+    with torch.inference_mode():
+        h_gc_sim = pools["gc_v3"](tokens)[0].float().cpu().numpy()
+        h_bc_sim = pools["bc_v3"](tokens)[0].float().cpu().numpy()
+    pooled = _encode_theia_pair(full_policy.encoder, sim_head, sim_wrist)
+    proprio_raw = _proprio_from_sim(model, sim_data, hand_config, sim_config)
+    observation = {**pooled, "proprio": proprio_raw}
+    mean_state = _state_from_pooled(observation, norm, "mean_shift")
+    wrist_sim = mean_state[64:128].copy()
+    sim_hand_position = proprio_raw[19:22].astype(np.float64)
+
+    eligible_start = np.flatnonzero((data["u"] >= 0.0) & (data["u"] <= 0.3))
+    if not len(eligible_start):
+        raise ValueError("real S0 has no rows with u∈[0,0.3]")
+    hand_positions = np.asarray(data["v1"]["hand_p"], dtype=np.float64)
+    hand_distances = np.linalg.norm(hand_positions[eligible_start] - sim_hand_position, axis=1)
+    r0_index = int(eligible_start[int(np.argmin(hand_distances))])
+    r0_real_index = int(data["real_for_v1"][r0_index])
+    r0_trial = str(data["trial_by_row"][r0_index])
+    r0_head, r0_wrist = _phase_real_image_pair(data, r0_index)
+    r0_pooled = _encode_theia_pair(full_policy.encoder, r0_head, r0_wrist)
+    r0_pooled_pair = np.stack((r0_pooled["head_pooled"], r0_pooled["right_wrist_pooled"]))
+    sim_pooled_pair = np.stack((pooled["head_pooled"], pooled["right_wrist_pooled"]))
+
+    align_raw = _phase_align_feature(
+        sim_pooled_pair, "raw", align_model, align_normalization, calibration, device,
+    )
+    align_mean_shift = _phase_align_feature(
+        sim_pooled_pair, "mean_shift", align_model, align_normalization, calibration, device,
+    )
+    data_features = data["features"]
+    sim_features = {
+        "align_prime_raw": align_raw,
+        "align_prime_mean_shift": align_mean_shift,
+        "h_gc": h_gc_sim.astype(np.float32),
+        "h_bc": h_bc_sim.astype(np.float32),
+        "wrist": wrist_sim.astype(np.float32),
+    }
+    space_feature_map = {
+        "align_prime_raw": "align_prime", "align_prime_mean_shift": "align_prime",
+        "h_gc": "h_gc", "h_bc": "h_bc", "wrist": "wrist",
+    }
+    space_metrics = {
+        name: _phase_space_metrics(query, data_features[space_feature_map[name]], data)
+        for name, query in sim_features.items()
+    }
+    # Both align′ calibration views share the saved real-row embedding space.
+    real_baselines = []
+    for row in data["real_baseline_rows"]:
+        index = int(row["index"])
+        metrics = {
+            "align_prime_raw": _phase_space_metrics(
+                data_features["align_prime"][index], data_features["align_prime"], data,
+                exclude_trial=row["trial"],
+            ),
+            "align_prime_mean_shift": _phase_space_metrics(
+                data_features["align_prime"][index], data_features["align_prime"], data,
+                exclude_trial=row["trial"],
+            ),
+            **{
+                feature: _phase_space_metrics(
+                    data_features[feature][index], data_features[feature], data,
+                    exclude_trial=row["trial"],
+                ) for feature in ("h_gc", "h_bc", "wrist")
+            },
+        }
+        real_baselines.append({**row, "spaces": metrics})
+
+    camera_swaps = {}
+    for mode in ("raw", "mean_shift"):
+        for name, pair in (
+            ("head_sim_wrist_sim", sim_pooled_pair),
+            ("head_sim_wrist_r0", np.stack((sim_pooled_pair[0], r0_pooled_pair[1]))),
+            ("head_r0_wrist_sim", np.stack((r0_pooled_pair[0], sim_pooled_pair[1]))),
+        ):
+            feature = _phase_align_feature(
+                pair, mode, align_model, align_normalization, calibration, device,
+            )
+            metrics = _phase_space_metrics(feature, data_features["align_prime"], data)
+            camera_swaps[f"{mode}/{name}"] = {
+                "nearest_u": metrics["nearest_u"], "phase_counts": metrics["phase_counts"],
+                "d_start": metrics["d_start"], "d_end": metrics["d_end"],
+                "margin": metrics["margin"],
+            }
+
+    current_grip = snapshot.get("right_grip_q")
+    grip_source = "snapshot_command"
+    if current_grip is None or not np.isfinite(float(current_grip)):
+        current_grip = float(proprio_raw[17])
+        grip_source = "measured_joint_fallback"
+    current_grip = float(current_grip)
+    previous_sets = {
+        "Z0": (np.zeros(7, dtype=np.float32), 0),
+        "Z1": (np.r_[np.zeros(6, dtype=np.float32), current_grip].astype(np.float32), 1),
+        "Z2": (np.r_[data["z2_median"], current_grip].astype(np.float32), 1),
+    }
+    r0_features = {
+        name: data_features[name][r0_index].astype(np.float32)
+        for name in ("h_gc", "h_bc", "wrist")
+    }
+    image_inputs = {
+        "I_sim": {"h_gc": sim_features["h_gc"], "h_bc": sim_features["h_bc"], "wrist": wrist_sim},
+        "I_r0": r0_features,
+    }
+    proprio_normalized = mean_state[128:156].astype(np.float32)
+    pad_now = _pelvis_position_from_world(model, sim_data, _finger_pad_center_world(model, sim_data))
+    parcel_now = _pelvis_position_from_world(
+        model, sim_data, _gray_center(
+            model, sim_data, int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_FLEX, "parcel_gray")),
+        ),
+    )
+    o_f_tip = np.asarray(json.loads((V3_ROOT / "align_ref_v2.json").read_text())[
+        "o_f_tip"], dtype=np.float64)
+    action_metrics = {"GC": {}, "BC": {}}
+    gc_policy = full_policy if full_policy.policy == "gc_v3" else other_policy
+    bc_policy = full_policy if full_policy.policy == "bc_v3" else other_policy
+    for image_name, image_features in image_inputs.items():
+        gc_base = np.r_[image_features["h_gc"], image_features["wrist"], proprio_normalized].astype(np.float32)
+        action_metrics["GC"][image_name] = {}
+        for z_name, (previous, valid) in previous_sets.items():
+            action = gc_policy.predict_v3(gc_base, previous, valid)
+            metrics = _phase_pose_action_metrics(
+                action[0], sim_hand_position, pad_now, parcel_now, o_f_tip, theta,
+            )
+            action_metrics["GC"][image_name][z_name] = metrics
+        if image_name in ("I_sim", "I_r0"):
+            bc_base = np.r_[image_features["h_bc"], image_features["wrist"],
+                            proprio_normalized].astype(np.float32)
+            bc_action = bc_policy.predict_v3(bc_base, np.zeros(7, dtype=np.float32), 0)
+            action_metrics["BC"][image_name] = _phase_pose_action_metrics(
+                bc_action[0], sim_hand_position, pad_now, parcel_now, o_f_tip, theta,
+            )
+
+    # On real held-out rows the output can be checked, but no parcel pose is recorded there.
+    real_action_checks = []
+    for row in real_baselines:
+        index = int(row["index"])
+        real_index = int(data["real_for_v1"][index])
+        base = np.r_[data_features["h_gc"][index], data_features["wrist"][index],
+                     data["real"]["proprio_normalized"][real_index]].astype(np.float32)
+        grip_q = float(data["real"]["grip_q"][real_index])
+        previous = np.r_[data["z2_median"], grip_q].astype(np.float32)
+        action = gc_policy.predict_v3(base, previous, 1)[0]
+        if not np.isfinite(action).all():
+            raise ValueError(f"real baseline GC action is non-finite for {row['trial']}/{row['row']}")
+        real_action_checks.append({
+            "trial": row["trial"], "row": row["row"], "u": row["u"],
+            "gc_i_self_z2_output_finite": bool(np.isfinite(action).all()),
+            "gc_i_self_z2_wp1_move_mm": float(np.linalg.norm(action[:3] - data["v1"]["hand_p"][index]) * 1000.0),
+            "approach_mm": None,
+            "approach_unavailable_reason": "real policy rows contain no parcel pose",
+        })
+
+    nearest = space_metrics["align_prime_mean_shift"]["nearest_rows"]
+    stamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S_%f")
+    safe_label = re.sub(r"[^A-Za-z0-9_.-]+", "_", label).strip("_.-") or "sample"
+    output_dir = PHASE_DIAG_OUTPUT_ROOT / f"{stamp}_{safe_label}"
+    output_dir.mkdir(parents=True, exist_ok=False)
+    panel_path = output_dir / "panel.png"
+    _phase_panel(panel_path, data, sim_head, sim_wrist, r0_index, nearest)
+    real_baseline_summary = {}
+    for space in sim_features:
+        values = [item["spaces"][space]["nearest_u"]["p50"] for item in real_baselines]
+        margins = [item["spaces"][space]["margin"] for item in real_baselines]
+        real_baseline_summary[space] = {
+            "nearest_u_p50_across_four": _finite_percentiles(values),
+            "margin_across_four": _finite_percentiles(margins),
+        }
+    result = {
+        "stage": "gray_sim_phase_and_gc_zhat_diagnostic", "label": label,
+        "requests_sent": ["hello", "snapshot"],
+        "snapshot": {
+            "sim_time": float(snapshot["sim_time"]), "scene": snapshot.get("scene"),
+            "mode": snapshot.get("mode"), "table_dz_m": float(table_dz_m),
+            "grasp_assist": snapshot.get("grasp_assist"),
+            "right_grip_q": current_grip, "right_grip_q_source": grip_source,
+            "parcel_place_seq": snapshot.get("parcel_place_seq"),
+            "parcel_place_time": snapshot.get("parcel_place_time"),
+        },
+        "real_start_pair_r0": {
+            "trial": r0_trial, "row": int(data["v1"]["row_ids"][r0_index]),
+            "u": float(data["u"][r0_index]), "phase": int(data["phase"][r0_index]),
+            "hand_position_distance_m": float(hand_distances.min()),
+        },
+        "z2": {"median_zhat_translation_rotation": data["z2_median"].astype(float).tolist(),
+               "sample_count": data["z2_count"], "mprev": 1,
+               "u_range": [0.1, 0.6]},
+        "space_metrics": space_metrics,
+        "real_baseline": {
+            "source_split": str(V1_ROOT / "split.json"),
+            "held_out_trials": data["held_out_trials"],
+            "rows": real_baselines, "summary": real_baseline_summary,
+        },
+        "align_camera_swaps": camera_swaps,
+        "actions": action_metrics,
+        "real_gc_action_checks": real_action_checks,
+        "real_parcel_pose_available": False,
+        "grip_close_threshold_rad": float(theta),
+        "panel_path": str(panel_path),
+        "inputs": data["paths"],
+    }
+    from boost.perception.policy_learning.v3_gap_diag import _json_safe
+    write_json_atomic(output_dir / "phase.json", _json_safe(result))
+    print(f"phase label={label} output={output_dir}", flush=True)
+    for name, value in space_metrics.items():
+        print(f"  {name}: nearest-u-p50={value['nearest_u']['p50']} margin={value['margin']}", flush=True)
+    for name, value in camera_swaps.items():
+        print(f"  align {name}: nearest-u-p50={value['nearest_u']['p50']} margin={value['margin']}", flush=True)
+    for image_name, values in action_metrics["GC"].items():
+        for z_name, value in values.items():
+            print(f"  GC {image_name}/{z_name}: approach={value['approach_mm']:.3f} mm "
+                  f"cos={value['direction_cos']}", flush=True)
+    for image_name, value in action_metrics["BC"].items():
+        print(f"  BC {image_name}: approach={value['approach_mm']:.3f} mm "
+              f"cos={value['direction_cos']}", flush=True)
+    return result
+
+
+def _pelvis_position_from_world(model: mj.MjModel, data: mj.MjData,
+                                position_world: np.ndarray) -> np.ndarray:
+    pelvis_id = int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "pelvis"))
+    if pelvis_id < 0:
+        raise RuntimeError("gray scene has no pelvis body")
+    rotation = np.asarray(data.xmat[pelvis_id], dtype=np.float64).reshape(3, 3)
+    return rotation.T @ (np.asarray(position_world, dtype=np.float64) - data.xpos[pelvis_id])
+
+
+def run_phase_diag_only(*, endpoint: str = DEFAULT_ENDPOINT, label: str = "current",
+                        policy_name: str = "gc_v3", client=None) -> dict[str, Any]:
+    """Run phase/zhat diagnosis using only hello and snapshot simulator requests."""
+    from boost.perception.policy_learning import v3_gap_diag
+
+    if policy_name not in ("bc_v3", "gc_v3"):
+        raise ValueError("phase diagnostic requires a v3 policy")
+    active = v3_gap_diag._active_gap_clients()
+    if active:
+        command = (
+            f"bash scripts/run_gc_walk_eval.sh client-gray --policy gc_v3 --diag-only "
+            f"--diag-kind phase --label {shlex.quote(label)}"
+        )
+        print("phase diagnostic skipped: another gc_walk_client is active; no request sent", flush=True)
+        print(f"After quitting that client, run: {command}", flush=True)
+        return {"status": "skipped", "active_clients": active, "cli": command}
+    if not torch.cuda.is_available():
+        raise RuntimeError("phase diagnostic requires CUDA")
+    if torch.get_num_threads() != 1:
+        torch.set_num_threads(1)
+    if torch.get_num_interop_threads() != 1:
+        torch.set_num_interop_threads(1)
+    device = (client.device if client is not None
+              else torch.device("cuda", torch.cuda.current_device()))
+    torch.cuda.set_per_process_memory_fraction(0.5, device=device)
+    data = _phase_load_real_data()
+
+    owned_socket = None
+    owned_renderer = None
+    owned_full_policy = None
+    other_policy = None
+    try:
+        if client is None:
+            theta = float(verify_bundle(V3_BUNDLE_ROOT))
+            owned_full_policy = v3_gap_diag._load_policy(policy_name, device=device)
+            full_policy = owned_full_policy
+            other_name = "gc_v3" if policy_name == "bc_v3" else "bc_v3"
+            other_policy = v3_gap_diag._load_diagnostic_policy(other_name, device=device)
+            hand_config = load_yaml(HAND_CONFIG_PATH)
+            sim_config = load_yaml(SIM_CONFIG_PATH)
+            norm = _load_norm()
+            context = zmq.Context.instance()
+            owned_socket = context.socket(zmq.REQ)
+            owned_socket.setsockopt(zmq.LINGER, 0)
+            owned_socket.setsockopt(zmq.RCVTIMEO, 5000)
+            owned_socket.setsockopt(zmq.SNDTIMEO, 5000)
+            owned_socket.connect(endpoint)
+            hello, _ = v3_gap_diag._send_readonly_request(owned_socket, "hello")
+            if hello.get("ok") is not True or hello.get("scene") != "gray":
+                raise RuntimeError(f"endpoint is not a running gray simulator: {hello}")
+            model, _contact, table_dz_m = _compile_walk_model_from_hello(hello)
+            model.opt.timestep = 0.002
+            if hello.get("model_signature") != model_signature(model):
+                raise RuntimeError("gray simulator/client model_signature mismatch")
+            sim_data = mj.MjData(model)
+            owned_renderer = mj.Renderer(model, width=640, height=480)
+            snapshot, arrays = v3_gap_diag._send_readonly_request(owned_socket, "snapshot")
+            if snapshot.get("ok") is not True or snapshot.get("scene") != "gray":
+                raise RuntimeError(f"gray simulator snapshot failed: {snapshot}")
+        else:
+            if not client.is_v3 or client.v3_policy is None:
+                raise RuntimeError("diag-phase is available only for BC v3 or GC v3 clients")
+            if client.active:
+                raise RuntimeError("diag-phase is unavailable while a policy run is active")
+            full_policy = client.v3_policy
+            other_name = "gc_v3" if full_policy.policy == "bc_v3" else "bc_v3"
+            other_policy = v3_gap_diag._load_diagnostic_policy(other_name, device=device)
+            hand_config, sim_config, norm = client.hand, client.sim, client.norm
+            model, sim_data, owned_renderer = client.model, client.data, client.renderer
+            theta, table_dz_m = float(client.v3_bundle_grip_threshold), float(client.table_dz_m)
+            snapshot, arrays = client.request("snapshot")
+            if snapshot.get("ok") is not True or snapshot.get("scene") != "gray":
+                raise RuntimeError(f"gray simulator snapshot failed: {snapshot}")
+
+        result = _phase_run_with_models(
+            data=data, model=model, sim_data=sim_data, renderer=owned_renderer,
+            snapshot=snapshot, arrays=arrays, full_policy=full_policy,
+            other_policy=other_policy, hand_config=hand_config, sim_config=sim_config,
+            norm=norm, theta=theta, table_dz_m=table_dz_m, device=device, label=label,
+        )
+        result["requests_sent"] = ["hello", "snapshot"]
+        return result
+    finally:
+        if owned_socket is not None:
+            owned_socket.close(linger=0)
+        if client is None and owned_renderer is not None:
+            owned_renderer.close()
+        if client is None and owned_full_policy is not None:
+            del owned_full_policy
+        if other_policy is not None:
+            del other_policy
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
 
 def _atomic_npz(path: Path, **arrays: np.ndarray) -> None:
@@ -881,6 +1529,14 @@ class GrayClient:
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
 
+    def diagnose_phase_snapshot(self, label: str = "current") -> None:
+        if not self.is_v3 or self.v3_policy is None:
+            raise RuntimeError("diag-phase is available only for BC v3 or GC v3 clients")
+        if self.active:
+            raise RuntimeError("diag-phase is unavailable while a policy run is active")
+        run_phase_diag_only(endpoint=self.endpoint, label=label,
+                            policy_name=self.policy_name, client=self)
+
     def _run_episode(self, yes: bool, max_cycles: int | None) -> None:
         before, arrays = self.request("snapshot")
         if not before.get("ok"):
@@ -1475,13 +2131,22 @@ def main(args) -> int:
     if getattr(args, "diag_only", False):
         if args.policy not in ("bc_v3", "gc_v3"):
             raise ValueError("--diag-only requires --policy bc_v3 or gc_v3")
-        from boost.perception.policy_learning.v3_gap_diag import run_diag_only
+        diag_kind = getattr(args, "diag_kind", None)
+        if diag_kind == "phase":
+            if args.calib != "mean_shift":
+                raise ValueError("--diag-kind phase uses the specified mean_shift state")
+            run_phase_diag_only(
+                endpoint=args.endpoint, policy_name=args.policy,
+                label=getattr(args, "label", None) or "current",
+            )
+        else:
+            from boost.perception.policy_learning.v3_gap_diag import run_diag_only
 
-        run_diag_only(
-            endpoint=args.endpoint, policy_name=args.policy, calib=args.calib,
-            label=getattr(args, "label", None) or "current_pose",
-            k=int(getattr(args, "k", 20)),
-        )
+            run_diag_only(
+                endpoint=args.endpoint, policy_name=args.policy, calib=args.calib,
+                label=getattr(args, "label", None) or "current_pose",
+                k=int(getattr(args, "k", 20)),
+            )
         return 0
     checkpoint = args.checkpoint
     if checkpoint is None:
@@ -1506,7 +2171,8 @@ def main(args) -> int:
     try:
         commands = "check | run [--yes] [--max-cycles N] | release | quit"
         if client.is_v3:
-            commands = "check | diag [--label NAME] [--k 20] | run [--yes] [--max-cycles N] | release | quit"
+            commands = ("check | diag [--label NAME] [--k 20] | diag-phase [--label NAME] | "
+                        "run [--yes] [--max-cycles N] | release | quit")
         print(f"Commands: {commands}", flush=True)
         print("The run command has no default duration limit; type stop to end it.", flush=True)
         while True:
@@ -1535,6 +2201,16 @@ def main(args) -> int:
                 if options.k <= 0:
                     raise ValueError("--k must be positive")
                 client.diagnose_snapshot(options.label, options.k)
+            elif command[0] == "diag-phase":
+                if not client.is_v3:
+                    print("diag-phase is available only for BC v3 or GC v3 clients", flush=True)
+                    continue
+                import argparse
+
+                parser = argparse.ArgumentParser(prog="diag-phase", add_help=False)
+                parser.add_argument("--label", default="current")
+                options = parser.parse_args(command[1:])
+                client.diagnose_phase_snapshot(options.label)
             elif command[0] == "release":
                 client.release()
             elif command[0] == "quit":

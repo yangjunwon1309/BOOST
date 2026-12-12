@@ -66,3 +66,4 @@ Path: `/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/sim_pair_v3/conta
 - Before stage execution, matched GC alignment label shape to the existing 65-slot labels (64 candidates plus the existing MAP slot); no prior artifacts were modified.
 - sim_views publish attempt 1: the SSD contact-sheet parent was missing; added parent creation and recovered the completed local frame cache without rerendering.
 - sim_views publish attempt 2: os.replace cannot cross the internal and SSD filesystems; added SSD-local temporary copy plus atomic rename and completed recovery without rerendering.
+- First gc_align client startup: the V2 identity-output hard gate compared the fine-tuned GC checkpoint against the original GC output and rejected it (max 17.685 mm, 5.509°, 0.16894 rad). V2 is now record-only for gc_align checkpoints; V1, V3, and V4 remain hard checks. Offline startup recheck passed.

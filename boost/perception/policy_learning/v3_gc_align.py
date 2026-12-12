@@ -58,7 +58,9 @@ IMPLEMENTATION_ERRORS = [
     "sim_views publish attempt 1: the SSD contact-sheet parent was missing; added parent creation and recovered the completed local frame cache without rerendering.",
     "sim_views publish attempt 2: os.replace cannot cross the internal and SSD filesystems; added SSD-local temporary copy plus atomic rename and completed recovery without rerendering.",
 ]
-IMPLEMENTATION_ERRORS_V2: list[str] = []
+IMPLEMENTATION_ERRORS_V2: list[str] = [
+    "G1 preflight initially recomputed robot FK for phase-0/phase-2 targets, which depend only on the fixed root pose; narrowed FK to phase 1 and resumed before any v2 outputs were published.",
+]
 
 
 @dataclass(frozen=True)
@@ -845,13 +847,6 @@ def _run_sim_views_v2(settings: GCAlignSettings) -> dict:
         if reference is None:
             reference = {"g_tip": median_ref["g"], "b_tip": median_ref["b"]}
             fallback_trials.add(trial)
-        head_cam_calib._set_robot_configuration(
-            model, data, rows["q29"][row].astype(np.float64),
-            float(rows["state_raw"][row, 145]), root_xyz=root_qpos7[:3],
-        )
-        _apply_root_qpos7(model, data, root_qpos7)
-        if not _root_qpos7_is(model, data, root_qpos7):
-            raise PolicyLearningError(f"recorded free root pose changed after setting row {row}")
         if phase == 0:
             target = np.r_[_pelvis_xy_to_world(pelvis_position, pelvis_yaw, reference["g_tip"]), spawn_center[2]]
             if not _table_contains_parcel(model, data, target, parcel_half_xy):
@@ -860,6 +855,13 @@ def _run_sim_views_v2(settings: GCAlignSettings) -> dict:
             median_xy = _pelvis_xy_to_world(pelvis_position, pelvis_yaw, median_ref["g"])
             phase0_f5_xy_distances[trial] = float(np.linalg.norm(target[:2] - median_xy))
         elif phase == 1:
+            head_cam_calib._set_robot_configuration(
+                model, data, rows["q29"][row].astype(np.float64),
+                float(rows["state_raw"][row, 145]), root_xyz=root_qpos7[:3],
+            )
+            _apply_root_qpos7(model, data, root_qpos7)
+            if not _root_qpos7_is(model, data, root_qpos7):
+                raise PolicyLearningError(f"recorded free root pose changed after setting row {row}")
             target = _finger_pad_center_world(model, data)
         elif phase == 2:
             target_xy = _pelvis_xy_to_world(pelvis_position, pelvis_yaw, reference["b_tip"])

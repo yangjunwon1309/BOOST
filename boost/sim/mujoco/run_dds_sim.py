@@ -305,6 +305,10 @@ def parse_args() -> argparse.Namespace:
         help="gray walk scene parcel spawn seed",
     )
     parser.add_argument(
+        "--table-dz", type=float, default=0.0,
+        help="gray walk table/box world-Z offset in meters",
+    )
+    parser.add_argument(
         "--parcel-ref", default="median",
         help="gray F5 alignment reference: median or a trial name in align_ref.json",
     )

@@ -21,7 +21,7 @@ from boost.sim.mujoco.arm_gravity_ff import ArmGravityFF
 from boost.sim.mujoco.episode_objects import EpisodeObjects
 from boost.sim.mujoco.gray_alignment import (
     GrayAlignmentOverlay,
-    load_align_ref,
+    load_walk_align_ref,
     select_reference,
 )
 from boost.sim.mujoco.hand_backends import Dex1Stroke
@@ -196,11 +196,14 @@ def run(args, repo_root: Path) -> int:
     if scene not in ("orange", "gray"):
         raise ValueError("--gc-eval-scene must be orange or gray")
     seed = int(getattr(args, "gc_eval_seed", 0))
+    table_dz = float(getattr(args, "table_dz", 0.0))
+    if not math.isfinite(table_dz):
+        raise ValueError("--table-dz must be finite")
     if scene == "orange" and (args.gc_eval_episode is None or not 0 <= int(args.gc_eval_episode) < 16):
         raise ValueError("orange --gc-eval-episode must be in [0, 15]")
     if scene == "gray" and args.gc_eval_episode is not None:
         raise ValueError("--gc-eval-episode is not used with --gc-eval-scene gray")
-    align_ref = load_align_ref() if scene == "gray" else None
+    align_ref = load_walk_align_ref() if scene == "gray" else None
     parcel_ref_name = str(getattr(args, "parcel_ref", "median"))
     parcel_reference = (
         select_reference(align_ref, parcel_ref_name) if align_ref is not None else None
@@ -240,7 +243,7 @@ def run(args, repo_root: Path) -> int:
     if scene == "orange":
         states = load_initial_states()
         state = states[int(args.gc_eval_episode)]
-    model, contact_record = compile_walk_model(scene=scene)
+    model, contact_record = compile_walk_model(scene=scene, table_dz=table_dz)
     model.opt.timestep = PHYSICS_DT
     data = mujoco.MjData(model)
     data.qpos[:7] = [0.0, 0.0, float(args.initial_height or sim_config.get("initial_height", .793)), 1, 0, 0, 0]
@@ -398,6 +401,7 @@ def run(args, repo_root: Path) -> int:
         if scene == "gray":
             gray_overlay = GrayAlignmentOverlay(
                 model, data, gray_flex_id, align_ref, parcel_ref_name,
+                table_dz=table_dz,
             )
             print(
                 f"[GC walk sim] gray parcel reference={parcel_reference['name']}; "
@@ -515,6 +519,7 @@ def run(args, repo_root: Path) -> int:
             reply = {"ok": True, "episode": seed if scene == "gray" else args.gc_eval_episode,
                      "scene": scene, "model_signature": model_signature(model),
                      "timestep": float(model.opt.timestep), "mode": mode,
+                     "table_dz_m": table_dz if scene == "gray" else 0.0,
                      "contact_configuration": contact_record}
             if scene == "orange":
                 reply.update({"trial": state.trial, "split": state.split})
@@ -616,6 +621,7 @@ def run(args, repo_root: Path) -> int:
         next_view_sync = next_tick
         nav_seq = 0
         running = True
+        table_recommendation_printed = False
         while running and (viewer is None or viewer.is_running()):
             now = time.monotonic()
             if reset_objects and mode == "NORMAL":
@@ -709,6 +715,34 @@ def run(args, repo_root: Path) -> int:
                 advance_one()
                 if not np.all(np.isfinite(data.qpos)) or not np.all(np.isfinite(data.qvel)):
                     raise RuntimeError("NaN in simulator state")
+            if scene == "gray" and not table_recommendation_printed and data.time >= 3.0:
+                table_recommendation_printed = True
+                if align_ref is not None and "h_table_real_m" in align_ref:
+                    tabletop_id = int(mujoco.mj_name2id(
+                        model, mujoco.mjtObj.mjOBJ_GEOM, "tabletop",
+                    ))
+                    tabletop_rotation = data.geom_xmat[tabletop_id].reshape(3, 3)
+                    tabletop_top_z = float(
+                        data.geom_xpos[tabletop_id, 2]
+                        + tabletop_rotation[2, 2] * model.geom_size[tabletop_id, 2]
+                    )
+                    sim_table_pelvis_z = tabletop_top_z - float(data.xpos[pelvis_id, 2])
+                    real_table_z = float(align_ref["h_table_real_m"])
+                    recommended_dz = table_dz + real_table_z - sim_table_pelvis_z
+                    print(
+                        "[GC walk sim] after 3 s stand: "
+                        f"sim_table_top_pelvis_z={sim_table_pelvis_z * 100:.1f} cm, "
+                        f"real_table_estimate={real_table_z * 100:.1f} cm, "
+                        f"recommended --table-dz={recommended_dz * 100:.1f} cm "
+                        f"({recommended_dz:.5f} m)",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        "[GC walk sim] table-dz recommendation unavailable: "
+                        "align_ref_v2.json with h_table_real_m is missing.",
+                        flush=True,
+                    )
             if viewer is not None and now >= next_view_sync:
                 viewer.sync()
                 next_view_sync = now + 1.0 / 30.0

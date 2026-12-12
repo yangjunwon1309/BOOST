@@ -305,7 +305,9 @@ def load_initial_states() -> list[InitialState]:
 
 def _write_compile_xml(
     freeze_body: bool = True, *, scene_path: Path = SCENE_PATH,
-) -> tuple[Path, Path, list[str]]:
+    table_frame_local_offset: np.ndarray | None = None,
+    table_dz: float = 0.0,
+) -> tuple[Path, Path, list[str], list[Path]]:
     robot_tree = ET.parse(ROBOT_XML_PATH)
     robot_root = robot_tree.getroot()
     # Older worktrees do not have these policy cameras in the tracked robot XML;
@@ -388,6 +390,7 @@ def _write_compile_xml(
     scene_root = scene_tree.getroot()
     robot_temp = None
     scene_temp = None
+    support_temps: list[Path] = []
     try:
         with tempfile.NamedTemporaryFile(
             mode="wb", suffix=".xml", prefix="sim_eval_v2_robot_",
@@ -401,18 +404,64 @@ def _write_compile_xml(
                 break
         else:
             raise RuntimeError("scene XML does not include the expected G1 Dex1 model")
+        if table_frame_local_offset is not None:
+            local_offset = np.asarray(table_frame_local_offset, dtype=np.float64)
+            if local_offset.shape != (3,) or not np.all(np.isfinite(local_offset)):
+                raise ValueError("table frame offset must be a finite 3-vector")
+            world_include = next((element for element in scene_root.findall("include")
+                                  if Path(element.get("file", "")).name == "world.xml"), None)
+            if world_include is None:
+                raise RuntimeError("gray scene has no world.xml include for table adjustment")
+            original_world = (scene_path.parent / world_include.get("file", "")).resolve()
+            world_tree = ET.parse(original_world)
+            world_root = world_tree.getroot()
+            bodies = {element.get("name"): element for element in world_root.iter("body")}
+            for body_name in ("fixed_worktable", "fixed_open_cardboard_box"):
+                body = bodies.get(body_name)
+                if body is None:
+                    raise RuntimeError(f"world.xml is missing {body_name}")
+                position = np.fromstring(body.get("pos", "0 0 0"), sep=" ", dtype=np.float64)
+                if position.shape != (3,):
+                    raise RuntimeError(f"world.xml has invalid {body_name} position")
+                body.set("pos", " ".join(f"{value:.17g}" for value in position + local_offset))
+            legs = [element for element in world_root.iter("geom")
+                    if (element.get("name") or "").startswith("table_leg_")]
+            if len(legs) != 4:
+                raise RuntimeError(f"world.xml must contain four table_leg_* geoms, got {len(legs)}")
+            for geom in legs:
+                size = np.fromstring(geom.get("size", ""), sep=" ", dtype=np.float64)
+                position = np.fromstring(geom.get("pos", "0 0 0"), sep=" ", dtype=np.float64)
+                if size.shape != (3,) or position.shape != (3,):
+                    raise RuntimeError(f"world.xml has invalid {geom.get('name')} position/size")
+                size[2] += float(table_dz) / 2.0
+                if size[2] <= 0.0:
+                    raise ValueError("table height adjustment would make a table leg non-positive")
+                geom.set("size", " ".join(f"{value:.17g}" for value in size))
+                geom.set("pos", " ".join(
+                    f"{value:.17g}" for value in position - local_offset / 2.0
+                ))
+            with tempfile.NamedTemporaryFile(
+                mode="wb", suffix=".xml", prefix="sim_eval_v2_world_",
+                dir=original_world.parent, delete=False,
+            ) as stream:
+                world_temp = Path(stream.name)
+                support_temps.append(world_temp)
+                world_tree.write(stream, encoding="utf-8", xml_declaration=True)
+            world_include.set("file", Path(os.path.relpath(world_temp, scene_path.parent)).as_posix())
         with tempfile.NamedTemporaryFile(
             mode="wb", suffix=".xml", prefix="sim_eval_v2_scene_",
             dir=scene_path.parent, delete=False,
         ) as stream:
             scene_temp = Path(stream.name)
             scene_tree.write(stream, encoding="utf-8", xml_declaration=True)
-        return scene_temp, robot_temp, locked_joint_names
+        return scene_temp, robot_temp, locked_joint_names, support_temps
     except Exception:
         if robot_temp is not None:
             robot_temp.unlink(missing_ok=True)
         if scene_temp is not None:
             scene_temp.unlink(missing_ok=True)
+        for path in support_temps:
+            path.unlink(missing_ok=True)
         raise
 
 
@@ -506,16 +555,21 @@ def configure_contact_model(model: mj.MjModel, profile: str) -> dict:
 
 def compile_model(
     profile: str, freeze_body: bool = True, *, scene_path: Path = SCENE_PATH,
+    table_frame_local_offset: np.ndarray | None = None,
+    table_dz: float = 0.0,
 ) -> tuple[mj.MjModel, dict, list[str]]:
     scene_path = Path(scene_path).resolve()
-    scene_temp, robot_temp, locked_joints = _write_compile_xml(
+    scene_temp, robot_temp, locked_joints, support_temps = _write_compile_xml(
         freeze_body=freeze_body, scene_path=scene_path,
+        table_frame_local_offset=table_frame_local_offset, table_dz=table_dz,
     )
     try:
         model = mj.MjModel.from_xml_path(str(scene_temp))
     finally:
         scene_temp.unlink(missing_ok=True)
         robot_temp.unlink(missing_ok=True)
+        for path in support_temps:
+            path.unlink(missing_ok=True)
     contact = configure_contact_model(model, profile)
     required = [*CAMERA_NAMES, "table_overview"]
     camera_ids = {name: int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_CAMERA, name)) for name in required}
@@ -531,14 +585,31 @@ def compile_model(
     return model, contact, locked_joints
 
 
-def compile_walk_model(scene: str = "orange") -> tuple[mj.MjModel, dict]:
-    """Compile an orange soft-contact or gray native-contact walk scene."""
+def compile_walk_model(scene: str = "orange", table_dz: float = 0.0) -> tuple[mj.MjModel, dict]:
+    """Compile a walk scene, optionally translating the gray table and box in world Z."""
     if scene not in ("orange", "gray"):
         raise ValueError("scene must be orange or gray")
+    table_dz = float(table_dz)
+    if not np.isfinite(table_dz):
+        raise ValueError("table_dz must be finite")
+    if scene == "orange" and table_dz != 0.0:
+        raise ValueError("table_dz is only supported for the gray scene")
     scene_path = SCENE_PATH if scene == "orange" else GRAY_SCENE_PATH
     profile = "soft" if scene == "orange" else "gray_native"
+    local_offset = None
+    if scene == "gray" and table_dz != 0.0:
+        baseline, _, _ = compile_model(profile, freeze_body=False, scene_path=scene_path)
+        baseline_data = mj.MjData(baseline)
+        mj.mj_forward(baseline, baseline_data)
+        frame_id = int(mj.mj_name2id(baseline, mj.mjtObj.mjOBJ_BODY, "measured_table_frame"))
+        if frame_id < 0:
+            raise RuntimeError("gray scene is missing measured_table_frame")
+        frame_rotation = np.asarray(baseline_data.xmat[frame_id], dtype=np.float64).reshape(3, 3)
+        local_offset = frame_rotation.T @ np.asarray([0.0, 0.0, table_dz], dtype=np.float64)
+        del baseline_data, baseline
     model, contact, locked_joints = compile_model(
         profile, freeze_body=False, scene_path=scene_path,
+        table_frame_local_offset=local_offset, table_dz=table_dz,
     )
     if locked_joints:
         raise RuntimeError("walk model unexpectedly contains body-lock joints")
@@ -555,7 +626,21 @@ def compile_walk_model(scene: str = "orange") -> tuple[mj.MjModel, dict]:
         if any(int(model.eq_type[index]) == int(mj.mjtEq.mjEQ_WELD)
                for index in range(model.neq)):
             raise RuntimeError("gray walk model unexpectedly contains a weld")
+    contact["table_dz_m"] = table_dz
     return model, contact
+
+
+def _compile_walk_model_from_hello(hello: dict[str, Any]) -> tuple[mj.MjModel, dict, float]:
+    """Compile the same walk scene/configuration advertised by a simulator hello."""
+    if not isinstance(hello, dict) or hello.get("scene") not in ("orange", "gray"):
+        raise ValueError("simulator hello must identify an orange or gray scene")
+    if "table_dz_m" not in hello:
+        raise ValueError("simulator hello is missing table_dz_m")
+    table_dz = float(hello["table_dz_m"])
+    if not np.isfinite(table_dz):
+        raise ValueError("simulator hello has a non-finite table_dz_m")
+    model, contact = compile_walk_model(str(hello["scene"]), table_dz=table_dz)
+    return model, contact, table_dz
 
 
 def model_signature(model: mj.MjModel) -> str:
@@ -566,8 +651,13 @@ def model_signature(model: mj.MjModel) -> str:
         "timestep": float(model.opt.timestep), "cone": int(model.opt.cone),
         "bodies": [mj.mj_id2name(model, mj.mjtObj.mjOBJ_BODY, i) or ""
                    for i in range(model.nbody)],
+        "body_pos": model.body_pos.tolist(),
+        "body_quat": model.body_quat.tolist(),
         "geoms": [mj.mj_id2name(model, mj.mjtObj.mjOBJ_GEOM, i) or ""
                   for i in range(model.ngeom)],
+        "geom_pos": model.geom_pos.tolist(),
+        "geom_quat": model.geom_quat.tolist(),
+        "geom_size": model.geom_size.tolist(),
         "joints": [mj.mj_id2name(model, mj.mjtObj.mjOBJ_JOINT, i) or ""
                    for i in range(model.njnt)],
         "cameras": [mj.mj_id2name(model, mj.mjtObj.mjOBJ_CAMERA, i) or ""

@@ -44,7 +44,7 @@ from boost.perception.policy_learning.v3_head import (
 )
 from boost.perception.policy_learning.gray_real_bundle_v3 import verify_bundle
 from boost.sim.mujoco.sim_eval_v2_common import (
-    HAND_CONFIG_PATH, SIM_CONFIG_PATH, compile_walk_model, load_yaml, model_signature,
+    HAND_CONFIG_PATH, SIM_CONFIG_PATH, _compile_walk_model_from_hello, load_yaml, model_signature,
 )
 from boost.sim.mujoco.sim_eval_v3_gc_soft import (
     _encode_theia_pair, _proprio_from_sim, _q29_from_sim, _render_rgb,
@@ -1310,6 +1310,7 @@ def _record_current_pose_skip(active_clients: list[dict[str, Any]]) -> Path:
     _write_json_once(path, {
         "label": "current_pose", "status": "skipped",
         "reason": "an existing gc_walk_client process was present; no simulator request was sent",
+        "table_dz_m": None,
         "active_clients": active_clients,
         "requests_sent": [],
     })
@@ -1432,10 +1433,6 @@ def run_diag_only(*, endpoint: str, policy_name: str, calib: str = "mean_shift",
     full_policy = _load_policy(policy_name, device=device)
     other_name = "gc_v3" if policy_name == "bc_v3" else "bc_v3"
     other_policy = _load_diagnostic_policy(other_name, device=device)
-    model, _contact = compile_walk_model(scene="gray")
-    model.opt.timestep = 0.002
-    data = mj.MjData(model)
-    renderer = mj.Renderer(model, width=640, height=480)
     hand_config = load_yaml(HAND_CONFIG_PATH)
     sim_config = load_yaml(SIM_CONFIG_PATH)
     norm = _load_norm()
@@ -1445,12 +1442,17 @@ def run_diag_only(*, endpoint: str, policy_name: str, calib: str = "mean_shift",
     socket.setsockopt(zmq.RCVTIMEO, 5000)
     socket.setsockopt(zmq.SNDTIMEO, 5000)
     socket.connect(endpoint)
+    renderer = None
     try:
         hello, _ = _send_readonly_request(socket, "hello")
         if hello.get("ok") is not True or hello.get("scene") != "gray":
             raise RuntimeError(f"endpoint is not a running gray simulator: {hello}")
+        model, _contact, table_dz_m = _compile_walk_model_from_hello(hello)
+        model.opt.timestep = 0.002
         if hello.get("model_signature") != model_signature(model):
             raise RuntimeError("gray simulator/client model_signature mismatch")
+        data = mj.MjData(model)
+        renderer = mj.Renderer(model, width=640, height=480)
         snapshot, arrays = _send_readonly_request(socket, "snapshot")
         if snapshot.get("ok") is not True or snapshot.get("scene") != "gray":
             raise RuntimeError(f"gray simulator snapshot failed: {snapshot}")
@@ -1472,13 +1474,15 @@ def run_diag_only(*, endpoint: str, policy_name: str, calib: str = "mean_shift",
             inferences={policy_name: full_policy, other_name: other_policy},
             kinematics=G1Dex1Model(),
         )
+        diagnostic["table_dz_m"] = table_dz_m
         output_dir = _write_diagnostic_artifact(sample, diagnostic)
         _print_diagnostic_summary(diagnostic)
         print(f"diag output: {output_dir}", flush=True)
         return diagnostic
     finally:
         socket.close(linger=0)
-        renderer.close()
+        if renderer is not None:
+            renderer.close()
         del full_policy, other_policy
         torch.cuda.empty_cache()
 

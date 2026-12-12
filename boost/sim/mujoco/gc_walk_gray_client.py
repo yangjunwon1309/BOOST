@@ -46,9 +46,10 @@ from boost.perception.policy_learning.v2_runtime import (
     _load_norm, _state_from_pooled, gc_abs_act,
 )
 from boost.sim.mujoco.gc_walk_protocol import decode_message, encode_message
+from boost.sim.mujoco.gray_alignment import _finger_pad_center_world
 from boost.sim.mujoco.hand_backends import Dex1Stroke
 from boost.sim.mujoco.sim_eval_v2_common import (
-    BODY_Q_COLUMNS, HAND_CONFIG_PATH, SIM_CONFIG_PATH, compile_walk_model,
+    BODY_Q_COLUMNS, HAND_CONFIG_PATH, SIM_CONFIG_PATH, _compile_walk_model_from_hello,
     load_yaml, model_signature,
 )
 from boost.sim.mujoco.sim_eval_v3_gc_soft import (
@@ -543,12 +544,7 @@ def _point_triangle_mesh_distance(point: np.ndarray, triangles: np.ndarray) -> f
 
 def _finger_center_and_gray_center(model: mj.MjModel, data: mj.MjData,
                                    flex_id: int) -> tuple[np.ndarray, np.ndarray]:
-    bodies = [int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, name)) for name in (
-        "right_dex1_finger_link_1", "right_dex1_finger_link_2",
-    )]
-    if min(bodies) < 0:
-        raise RuntimeError("gray scene is missing right Dex1 finger bodies")
-    return (0.5 * (data.xpos[bodies[0]] + data.xpos[bodies[1]])).copy(), _gray_center(model, data, flex_id)
+    return _finger_pad_center_world(model, data), _gray_center(model, data, flex_id)
 
 
 def _gray_relative_position(model: mj.MjModel, data: mj.MjData, flex_id: int) -> np.ndarray:
@@ -663,7 +659,10 @@ class GrayClient:
         self.socket.setsockopt(zmq.RCVTIMEO, 5000)
         self.socket.setsockopt(zmq.SNDTIMEO, 5000)
         self.socket.connect(endpoint)
-        self.model, self.contact = compile_walk_model(scene="gray")
+        hello, _ = self.request("hello")
+        if hello.get("scene") != "gray":
+            raise RuntimeError(f"connected simulator is not gray: scene={hello.get('scene')}")
+        self.model, self.contact, self.table_dz_m = _compile_walk_model_from_hello(hello)
         self.model.opt.timestep = 0.002
         self.data = mj.MjData(self.model)
         self.renderer = mj.Renderer(self.model, width=640, height=480)
@@ -707,9 +706,6 @@ class GrayClient:
             )
         elif not self.is_v3:
             self.gc_abs_check = None
-        hello, _ = self.request("hello")
-        if hello.get("scene") != "gray":
-            raise RuntimeError(f"connected simulator is not gray: scene={hello.get('scene')}")
         self.seed = int(hello.get("episode", -1))
         self.signature = model_signature(self.model)
         if hello.get("model_signature") != self.signature:
@@ -722,6 +718,8 @@ class GrayClient:
             "scene": "gray", "policy": policy, "checkpoint": str(self.checkpoint),
             "checkpoint_sha256": _sha256(self.checkpoint), "checkpoint_step": self._checkpoint_step(),
             "calib": calib, "seed": self.seed, "endpoint": endpoint,
+            "table_dz_m": self.table_dz_m,
+            "finger_center_def": "pad_geom_mid",
             "model_signature": self.signature, "contact_configuration": hello.get("contact_configuration", self.contact),
             "norm_path": str(NORM_PATH), "norm_sha256": _sha256(NORM_PATH),
             "sim_calib_path": str(self._sim_calib_path()),

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="480" viewBox="0 0 900 480">
+<rect width="100%" height="100%" fill="white"/>
+<style>text{font-family:DejaVu Sans,Arial,sans-serif;fill:#222}.grid{stroke:#ddd;stroke-width:1}.axis{stroke:#333;stroke-width:1.4}.curve{fill:none;stroke:#1769aa;stroke-width:2.6}.release{stroke:#c62828;stroke-width:1.5;stroke-dasharray:6 5}</style>
+<text x="450.0" y="27" text-anchor="middle" font-size="18">T5 — parcel center z during lift and release</text>
+<line class="grid" x1="86" y1="412.00" x2="876" y2="412.00"/>
+<text x="74" y="417.00" text-anchor="end" font-size="12">0.0</text>
+<line class="grid" x1="86" y1="371.56" x2="876" y2="371.56"/>
+<text x="74" y="376.56" text-anchor="end" font-size="12">0.1</text>
+<line class="grid" x1="86" y1="331.11" x2="876" y2="331.11"/>
+<text x="74" y="336.11" text-anchor="end" font-size="12">0.2</text>
+<line class="grid" x1="86" y1="290.67" x2="876" y2="290.67"/>
+<text x="74" y="295.67" text-anchor="end" font-size="12">0.3</text>
+<line class="grid" x1="86" y1="250.22" x2="876" y2="250.22"/>
+<text x="74" y="255.22" text-anchor="end" font-size="12">0.4</text>
+<line class="grid" x1="86" y1="209.78" x2="876" y2="209.78"/>
+<text x="74" y="214.78" text-anchor="end" font-size="12">0.5</text>
+<line class="grid" x1="86" y1="169.33" x2="876" y2="169.33"/>
+<text x="74" y="174.33" text-anchor="end" font-size="12">0.6</text>
+<line class="grid" x1="86" y1="128.89" x2="876" y2="128.89"/>
+<text x="74" y="133.89" text-anchor="end" font-size="12">0.7</text>
+<line class="grid" x1="86" y1="88.44" x2="876" y2="88.44"/>
+<text x="74" y="93.44" text-anchor="end" font-size="12">0.8</text>
+<line class="grid" x1="86" y1="48.00" x2="876" y2="48.00"/>
+<text x="74" y="53.00" text-anchor="end" font-size="12">0.9</text>
+<line class="grid" x1="86.00" y1="48" x2="86.00" y2="412"/>
+<text x="86.00" y="434" text-anchor="middle" font-size="12">0.00</text>
+<line class="grid" x1="184.75" y1="48" x2="184.75" y2="412"/>
+<text x="184.75" y="434" text-anchor="middle" font-size="12">0.25</text>
+<line class="grid" x1="283.50" y1="48" x2="283.50" y2="412"/>
+<text x="283.50" y="434" text-anchor="middle" font-size="12">0.50</text>
+<line class="grid" x1="382.25" y1="48" x2="382.25" y2="412"/>
+<text x="382.25" y="434" text-anchor="middle" font-size="12">0.75</text>
+<line class="grid" x1="481.00" y1="48" x2="481.00" y2="412"/>
+<text x="481.00" y="434" text-anchor="middle" font-size="12">1.00</text>
+<line class="grid" x1="579.75" y1="48" x2="579.75" y2="412"/>
+<text x="579.75" y="434" text-anchor="middle" font-size="12">1.25</text>
+<line class="grid" x1="678.50" y1="48" x2="678.50" y2="412"/>
+<text x="678.50" y="434" text-anchor="middle" font-size="12">1.50</text>
+<line class="grid" x1="777.25" y1="48" x2="777.25" y2="412"/>
+<text x="777.25" y="434" text-anchor="middle" font-size="12">1.75</text>
+<line class="grid" x1="876.00" y1="48" x2="876.00" y2="412"/>
+<text x="876.00" y="434" text-anchor="middle" font-size="12">2.00</text>
+<line class="axis" x1="86" y1="412" x2="876" y2="412"/>
+<line class="axis" x1="86" y1="48" x2="86" y2="412"/>
+<line class="release" x1="481.00" y1="48" x2="481.00" y2="412"/>
+<text x="488.00" y="64" font-size="12" fill="#c62828">release</text>
+<polyline class="curve" points="86.00,100.72 93.90,99.34 101.80,97.59 109.70,96.55 117.60,96.25 125.50,96.23 133.40,96.14 141.30,95.83 149.20,95.34 157.10,94.71 165.00,94.02 172.90,93.33 180.80,92.63 188.70,91.93 196.60,91.23 204.50,90.51 212.40,89.77 220.30,89.01 228.20,88.25 236.10,87.47 244.00,86.68 251.90,85.89 259.80,85.09 267.70,84.29 275.60,83.48 283.50,82.66 291.40,81.84 299.30,81.01 307.20,80.17 315.10,79.33 323.00,78.47 330.90,77.61 338.80,76.74 346.70,75.86 354.60,74.98 362.50,74.09 370.40,73.19 378.30,72.30 386.20,71.39 394.10,70.49 402.00,69.58 409.90,68.66 417.80,67.74 425.70,66.82 433.60,65.90 441.50,64.97 449.40,64.03 457.30,63.10 465.20,62.16 473.10,61.22 481.00,60.27 488.90,60.75 496.80,63.16 504.70,66.57 512.60,70.30 520.50,74.52 528.40,79.71 536.30,86.45 544.20,94.78 552.10,101.95 560.00,103.77 567.90,103.88 575.80,105.13 583.70,107.97 591.60,112.39 599.50,118.41 607.40,126.01 615.30,135.19 623.20,145.97 631.10,158.33 639.00,172.27 646.90,187.81 654.80,204.93 662.70,223.64 670.60,243.93 678.50,265.82 686.40,289.29 694.30,314.34 702.20,340.99 710.10,369.22 718.00,398.03 725.90,409.76 733.80,406.07 741.70,398.99 749.60,392.95 757.50,388.51 765.40,385.65 773.30,384.38 781.20,384.69 789.10,386.60 797.00,390.09 804.90,395.16 812.80,400.56 820.70,402.99 828.60,403.59 836.50,404.32 844.40,405.52 852.30,406.24 860.20,406.04 868.10,405.66 876.00,405.51"/>
+<text x="481.0" y="466" text-anchor="middle" font-size="14">simulation time (s)</text>
+<text x="22" y="230.0" text-anchor="middle" font-size="14" transform="rotate(-90 22 230.0)">parcel center z (m)</text>
+</svg>

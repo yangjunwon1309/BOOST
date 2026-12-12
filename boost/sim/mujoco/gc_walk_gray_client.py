@@ -93,7 +93,7 @@ def _phase_row_keys(rows: dict[str, np.ndarray]) -> list[tuple[str, int]]:
     return keys
 
 
-def _phase_load_real_data() -> dict[str, Any]:
+def _phase_load_real_data(gc_reference_path: Path | None = None) -> dict[str, Any]:
     """Load and key-align the saved v1, v2, v3, and align-prime row features."""
     from boost.perception.policy_learning.tcn_variant_report import _progress_rows
     from boost.perception.policy_learning.v2_common import V2_ROOT
@@ -147,6 +147,21 @@ def _phase_load_real_data() -> dict[str, Any]:
     real_keys = [(str(trial), int(row)) for trial, row in zip(real["trial"], real["row"], strict=True)]
     if len(real_keys) != len(set(real_keys)) or set(real_keys) != set(v1_keys):
         raise ValueError("v3 real_ref row keys do not match v1/v2 rows")
+    gc_reference_used = str(real_ref_path)
+    if gc_reference_path is not None and Path(gc_reference_path).is_file():
+        with np.load(gc_reference_path, allow_pickle=False) as saved:
+            if not {"trial", "row", "h_gc"}.issubset(saved.files):
+                raise ValueError(f"GC reference file lacks required keys: {gc_reference_path}")
+            reference_trial = saved["trial"].astype(str)
+            reference_row = saved["row"].astype(np.int64)
+            reference_h = saved["h_gc"].astype(np.float32)
+        if (not np.array_equal(reference_trial, real["trial"].astype(str))
+                or not np.array_equal(reference_row, real["row"].astype(np.int64))):
+            raise ValueError(f"GC reference (trial,row) order differs from diag/real_ref.npz: {gc_reference_path}")
+        if reference_h.shape != (len(real_keys), 128) or not np.isfinite(reference_h).all():
+            raise ValueError(f"GC reference h_gc has invalid shape/values: {reference_h.shape}")
+        real["h_gc"] = reference_h
+        gc_reference_used = str(Path(gc_reference_path).resolve())
     real_lookup = {key: index for index, key in enumerate(real_keys)}
     real_for_v1 = np.asarray([real_lookup[key] for key in v1_keys], dtype=np.int64)
     if not np.array_equal(v1["phase"], real["phase"][real_for_v1]):
@@ -208,6 +223,7 @@ def _phase_load_real_data() -> dict[str, Any]:
                   "real_ref": str(real_ref_path), "align_rows": str(align_dir / "features_rows.npy"),
                   "align_normalization": str(align_dir / "normalization.npz"),
                   "align_checkpoint": str(align_dir / "checkpoints/step_20000.pt"),
+                  "gc_reference_h_gc": gc_reference_used,
                   "check_v3_summary": str(V3_POLICY_ROOT / "check_v3/summary.json")},
     }
 
@@ -614,6 +630,7 @@ def _phase_run_with_models(*, data: dict[str, Any], model, sim_data, renderer,
         "panel_path": str(panel_path),
         "head_cam_calib": head_camera_renderer.metadata,
         "inputs": data["paths"],
+        "gc_reference_h_gc": data["paths"]["gc_reference_h_gc"],
     }
     from boost.perception.policy_learning.v3_gap_diag import _json_safe
     write_json_atomic(output_dir / "phase.json", _json_safe(result))
@@ -667,7 +684,8 @@ def run_phase_diag_only(*, endpoint: str = DEFAULT_ENDPOINT, label: str = "curre
     device = (client.device if client is not None
               else torch.device("cuda", torch.cuda.current_device()))
     torch.cuda.set_per_process_memory_fraction(0.5, device=device)
-    data = _phase_load_real_data()
+    gc_reference_path = getattr(client, "gc_reference_path", None) if client is not None else None
+    data = _phase_load_real_data(gc_reference_path=gc_reference_path)
 
     owned_socket = None
     owned_renderer = None
@@ -1331,6 +1349,13 @@ class GrayClient:
         self.calib = calib
         self.decision_interval = DECISION_CYCLES if policy in ("gc_abs", "gc_v3") else 1
         self.checkpoint = checkpoint_path.expanduser().resolve()
+        self.gc_reference_path = None
+        if policy == "gc_v3":
+            match = re.fullmatch(r"ema_(\d+)\.pt", self.checkpoint.name)
+            if match:
+                candidate = self.checkpoint.with_name(f"real_ref_h_gc_{match.group(1)}.npz")
+                if candidate.is_file():
+                    self.gc_reference_path = candidate
         self.v3_bundle = v3_bundle_path.expanduser().resolve()
         self.v3_bundle_grip_threshold = verify_bundle(self.v3_bundle) if self.is_v3 else None
         self.device = torch.device("cuda", torch.cuda.current_device())

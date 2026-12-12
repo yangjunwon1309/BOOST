@@ -952,9 +952,11 @@ def _heldout_decisions(rows: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return selected, future[selected], identities
 
 
-def _predict_training_rows(policy: str, rows: dict, indices: np.ndarray, *, step: int = 100_000):
+def _predict_training_rows(policy: str, rows: dict, indices: np.ndarray, *, step: int = 100_000,
+                           checkpoint_path: Path | None = None):
     device = torch.device("cuda")
-    checkpoint = V3_ROOT / policy / f"ema_{step}.pt"
+    checkpoint = (Path(checkpoint_path).expanduser().resolve() if checkpoint_path is not None
+                  else V3_ROOT / policy / f"ema_{step}.pt")
     state = torch.load(checkpoint, map_location=device, weights_only=True)
     pool = HeadTokenPool().to(device).eval()
     flow = ConditionalFlowVectorField(220 if policy == "bc" else 228, 50).to(device).eval()

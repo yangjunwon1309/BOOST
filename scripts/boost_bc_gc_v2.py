@@ -16,7 +16,8 @@ def main() -> int:
                                            "labels_abs_fullE", "gc_abs_fullE", "fullE_check", "eval_real",
                                            "sim_data", "sim_calib", "sim_eval", "report",
                                            "cmd_targets", "head_cache", "theia_base", "labels_cmd",
-                                           "head_tokens", "bc_v3", "gc_v3", "check_v3", "bundle_v3"))
+                                           "head_tokens", "bc_v3", "gc_v3", "check_v3", "bundle_v3",
+                                           "sim_views", "sim_tokens", "gc_align", "check_gc_align"))
     args = parser.parse_args()
     from boost.perception.dataset_config import BOOST_DATASET
     if BOOST_DATASET == "gray" and args.stage in ("labels", "gc", "sim_eval"):
@@ -24,7 +25,8 @@ def main() -> int:
     if BOOST_DATASET != "gray" and args.stage in ("labels_abs_fullE", "gc_abs_fullE", "fullE_check"):
         parser.error(f"stage {args.stage!r} is only available for BOOST_DATASET=gray")
     if BOOST_DATASET != "gray" and args.stage in ("cmd_targets", "head_cache", "theia_base", "labels_cmd",
-                                                  "head_tokens", "bc_v3", "gc_v3", "check_v3", "bundle_v3"):
+                                                  "head_tokens", "bc_v3", "gc_v3", "check_v3", "bundle_v3",
+                                                  "sim_views", "sim_tokens", "gc_align", "check_gc_align"):
         parser.error(f"stage {args.stage!r} is only available for BOOST_DATASET=gray")
     if args.stage == "state":
         from boost.perception.policy_learning.v2_dataset import run_v2_state
@@ -71,11 +73,13 @@ def main() -> int:
             from boost.perception.policy_learning.v2_sim_eval import run_sim_proxy_evaluation
             result = run_sim_proxy_evaluation()
     elif args.stage in ("cmd_targets", "head_cache", "theia_base", "labels_cmd",
-                        "head_tokens", "bc_v3", "gc_v3", "check_v3", "bundle_v3"):
+                        "head_tokens", "bc_v3", "gc_v3", "check_v3", "bundle_v3",
+                        "sim_views", "sim_tokens", "gc_align", "check_gc_align"):
         import os
         os.environ.setdefault("HF_HUB_CACHE", "/home/yjw/data/boost/models/theia-base_hf_cache")
         os.environ.setdefault("HF_MODULES_CACHE", "/home/yjw/data/boost/models/theia-base_hf_modules")
         from boost.perception.policy_learning import v3_stages
+        from boost.perception.policy_learning import v3_gc_align
         result = {
             "cmd_targets": v3_stages.run_cmd_targets,
             "head_cache": v3_stages.run_head_cache,
@@ -86,6 +90,10 @@ def main() -> int:
             "gc_v3": v3_stages.run_gc_v3,
             "check_v3": v3_stages.run_check_v3,
             "bundle_v3": v3_stages.run_bundle_v3,
+            "sim_views": v3_gc_align.run_sim_views,
+            "sim_tokens": v3_gc_align.run_sim_tokens,
+            "gc_align": v3_gc_align.run_gc_align,
+            "check_gc_align": v3_gc_align.run_check_gc_align,
         }[args.stage]()
     else:
         if BOOST_DATASET == "gray":

@@ -633,7 +633,8 @@ def run_region_diag_only(*, endpoint: str = _gray.DEFAULT_ENDPOINT, label: str =
     device = client.device if client is not None else torch.device("cuda", torch.cuda.current_device())
     torch.cuda.set_per_process_memory_fraction(0.5, device=device)
     started = time.perf_counter()
-    data = _gray._phase_load_real_data()
+    gc_reference_path = getattr(client, "gc_reference_path", None) if client is not None else None
+    data = _gray._phase_load_real_data(gc_reference_path=gc_reference_path)
 
     owned_socket = None
     owned_renderer = None
@@ -783,6 +784,7 @@ def run_region_diag_only(*, endpoint: str = _gray.DEFAULT_ENDPOINT, label: str =
                 "cumulative.png", "attention_gc.png",
             )},
             "inputs": data["paths"], "endpoint_mode": endpoint_mode,
+            "gc_reference_h_gc": data["paths"]["gc_reference_h_gc"],
             "wall_time_s": float(time.perf_counter() - started),
         }
         json_path = output_dir / "region.json"

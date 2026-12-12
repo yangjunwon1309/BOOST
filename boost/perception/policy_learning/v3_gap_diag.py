@@ -1320,8 +1320,10 @@ def _record_current_pose_skip(active_clients: list[dict[str, Any]]) -> Path:
 def _render_sample_features(model, data, renderer, full_policy, other_policy,
                             hand_config: dict[str, Any], sim_config: dict[str, Any],
                             norm: dict[str, np.ndarray], *, calib: str,
-                            snapshot: dict[str, Any]) -> dict[str, Any]:
-    head_rgb = _render_rgb(renderer, data, "head_camera_left")
+                            snapshot: dict[str, Any], head_rgb: np.ndarray | None = None,
+                            head_cam_calib: dict[str, Any] | None = None) -> dict[str, Any]:
+    if head_rgb is None:
+        head_rgb = _render_rgb(renderer, data, "head_camera_left")
     wrist_rgb = _render_rgb(renderer, data, "right_wrist_camera")
     view = head_view_from_rgb(head_rgb)
     view_tensor = torch.from_numpy(view[None].copy()).to(
@@ -1374,6 +1376,7 @@ def _render_sample_features(model, data, renderer, full_policy, other_policy,
         "source": "sim", "sim_time": float(snapshot["sim_time"]),
         "snapshot": snapshot_info, "calib": calib,
         "head_rgb": head_rgb, "wrist_rgb": wrist_rgb,
+        "head_cam_calib": head_cam_calib,
         "theta_rad": None,
     }
 
@@ -1395,6 +1398,7 @@ def _finish_diagnostic(sample: dict[str, Any], *, label: str, k: int,
             inferences={policy_name: inference}, kinematics=kinematics,
         ))
     diagnostic["actions"] = action_results
+    diagnostic["head_cam_calib"] = sample.get("head_cam_calib")
     return diagnostic
 
 
@@ -1407,7 +1411,8 @@ def _send_readonly_request(socket, command: str):
 
 
 def run_diag_only(*, endpoint: str, policy_name: str, calib: str = "mean_shift",
-                  label: str = "current_pose", k: int = 20) -> dict[str, Any]:
+                  label: str = "current_pose", k: int = 20,
+                  head_cam_calib: str = "auto") -> dict[str, Any]:
     """Read one live gray snapshot; the only requests sent are hello and snapshot."""
     if policy_name not in POLICY_NAMES:
         raise ValueError("diag-only requires a v3 policy; use bc_v3 or gc_v3")
@@ -1443,6 +1448,7 @@ def run_diag_only(*, endpoint: str, policy_name: str, calib: str = "mean_shift",
     socket.setsockopt(zmq.SNDTIMEO, 5000)
     socket.connect(endpoint)
     renderer = None
+    head_camera = None
     try:
         hello, _ = _send_readonly_request(socket, "hello")
         if hello.get("ok") is not True or hello.get("scene") != "gray":
@@ -1453,6 +1459,13 @@ def run_diag_only(*, endpoint: str, policy_name: str, calib: str = "mean_shift",
             raise RuntimeError("gray simulator/client model_signature mismatch")
         data = mj.MjData(model)
         renderer = mj.Renderer(model, width=640, height=480)
+        from boost.sim.mujoco.head_camera_model import HeadCameraRenderer
+        from boost.perception.policy_learning.v3_common import V3_ROOT
+
+        head_camera = HeadCameraRenderer(
+            model, head_cam_calib, V3_ROOT / "head_cam_calib.json",
+            legacy_renderer=renderer,
+        )
         snapshot, arrays = _send_readonly_request(socket, "snapshot")
         if snapshot.get("ok") is not True or snapshot.get("scene") != "gray":
             raise RuntimeError(f"gray simulator snapshot failed: {snapshot}")
@@ -1467,6 +1480,7 @@ def run_diag_only(*, endpoint: str, policy_name: str, calib: str = "mean_shift",
         sample = _render_sample_features(
             model, data, renderer, full_policy, other_policy, hand_config, sim_config,
             norm, calib=calib, snapshot=snapshot,
+            head_rgb=head_camera.render(data), head_cam_calib=head_camera.metadata,
         )
         sample["theta_rad"] = theta
         diagnostic = _finish_diagnostic(
@@ -1481,6 +1495,8 @@ def run_diag_only(*, endpoint: str, policy_name: str, calib: str = "mean_shift",
         return diagnostic
     finally:
         socket.close(linger=0)
+        if head_camera is not None:
+            head_camera.close()
         if renderer is not None:
             renderer.close()
         del full_policy, other_policy

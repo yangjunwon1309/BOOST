@@ -49,6 +49,7 @@ from boost.sim.mujoco.gc_walk_protocol import decode_message, encode_message
 from boost.sim.mujoco.gray_alignment import _finger_pad_center_world
 from boost.sim.mujoco.grasp_assist import GrayEpisodeTelemetry
 from boost.sim.mujoco.hand_backends import Dex1Stroke
+from boost.sim.mujoco.head_camera_model import HeadCameraRenderer
 from boost.sim.mujoco.sim_eval_v2_common import (
     BODY_Q_COLUMNS, HAND_CONFIG_PATH, SIM_CONFIG_PATH, _compile_walk_model_from_hello,
     load_yaml, model_signature,
@@ -70,6 +71,7 @@ TIME_ALIGN_PATH = GRAPH_ROOT / "graph/time_align.json"
 GRASP_RULE_PATH = ANALYSIS_ROOT / "grasp_rule/summary.json"
 GRAY_V3_REPORT_PATH = Path(__file__).resolve().parents[3] / "docs/reports/boost_sim_gray_v3_walk.md"
 PHASE_DIAG_OUTPUT_ROOT = ANALYSIS_ROOT / "sim_real_phase_v3"
+HEAD_CAM_CALIB_PATH = V3_POLICY_ROOT / "head_cam_calib.json"
 DECISION_CYCLES = 5
 PHYSICS_STEPS_PER_CYCLE = 20
 LIFT_THRESHOLD_M = 0.03
@@ -351,6 +353,7 @@ def _phase_panel(output_path: Path, data: dict[str, Any], sim_head: np.ndarray,
 
 def _phase_run_with_models(*, data: dict[str, Any], model, sim_data, renderer,
                            snapshot: dict[str, Any], arrays: dict[str, np.ndarray],
+                           head_camera_renderer: HeadCameraRenderer,
                            full_policy, other_policy, hand_config: dict[str, Any],
                            sim_config: dict[str, Any], norm: dict[str, np.ndarray],
                            theta: float, table_dz_m: float, device: torch.device,
@@ -392,7 +395,7 @@ def _phase_run_with_models(*, data: dict[str, Any], model, sim_data, renderer,
     sim_data.time = float(snapshot["sim_time"])
     mj.mj_forward(model, sim_data)
 
-    sim_head = _render_rgb(renderer, sim_data, "head_camera_left")
+    sim_head = head_camera_renderer.render(sim_data)
     sim_wrist = _render_rgb(renderer, sim_data, "right_wrist_camera")
     view = head_view_from_rgb(sim_head)
     view_tensor = torch.from_numpy(view[None].copy()).to(device=device, dtype=torch.uint8)
@@ -600,6 +603,7 @@ def _phase_run_with_models(*, data: dict[str, Any], model, sim_data, renderer,
         "real_parcel_pose_available": False,
         "grip_close_threshold_rad": float(theta),
         "panel_path": str(panel_path),
+        "head_cam_calib": head_camera_renderer.metadata,
         "inputs": data["paths"],
     }
     from boost.perception.policy_learning.v3_gap_diag import _json_safe
@@ -629,7 +633,8 @@ def _pelvis_position_from_world(model: mj.MjModel, data: mj.MjData,
 
 
 def run_phase_diag_only(*, endpoint: str = DEFAULT_ENDPOINT, label: str = "current",
-                        policy_name: str = "gc_v3", client=None) -> dict[str, Any]:
+                        policy_name: str = "gc_v3", client=None,
+                        head_cam_calib: str = "auto") -> dict[str, Any]:
     """Run phase/zhat diagnosis using only hello and snapshot simulator requests."""
     from boost.perception.policy_learning import v3_gap_diag
 
@@ -657,6 +662,7 @@ def run_phase_diag_only(*, endpoint: str = DEFAULT_ENDPOINT, label: str = "curre
 
     owned_socket = None
     owned_renderer = None
+    owned_head_camera = None
     owned_full_policy = None
     other_policy = None
     try:
@@ -684,6 +690,10 @@ def run_phase_diag_only(*, endpoint: str = DEFAULT_ENDPOINT, label: str = "curre
                 raise RuntimeError("gray simulator/client model_signature mismatch")
             sim_data = mj.MjData(model)
             owned_renderer = mj.Renderer(model, width=640, height=480)
+            owned_head_camera = HeadCameraRenderer(
+                model, head_cam_calib, HEAD_CAM_CALIB_PATH,
+                legacy_renderer=owned_renderer,
+            )
             snapshot, arrays = v3_gap_diag._send_readonly_request(owned_socket, "snapshot")
             if snapshot.get("ok") is not True or snapshot.get("scene") != "gray":
                 raise RuntimeError(f"gray simulator snapshot failed: {snapshot}")
@@ -697,6 +707,7 @@ def run_phase_diag_only(*, endpoint: str = DEFAULT_ENDPOINT, label: str = "curre
             other_policy = v3_gap_diag._load_diagnostic_policy(other_name, device=device)
             hand_config, sim_config, norm = client.hand, client.sim, client.norm
             model, sim_data, owned_renderer = client.model, client.data, client.renderer
+            owned_head_camera = client.head_camera_renderer
             theta, table_dz_m = float(client.v3_bundle_grip_threshold), float(client.table_dz_m)
             snapshot, arrays = client.request("snapshot")
             if snapshot.get("ok") is not True or snapshot.get("scene") != "gray":
@@ -704,6 +715,7 @@ def run_phase_diag_only(*, endpoint: str = DEFAULT_ENDPOINT, label: str = "curre
 
         result = _phase_run_with_models(
             data=data, model=model, sim_data=sim_data, renderer=owned_renderer,
+            head_camera_renderer=owned_head_camera,
             snapshot=snapshot, arrays=arrays, full_policy=full_policy,
             other_policy=other_policy, hand_config=hand_config, sim_config=sim_config,
             norm=norm, theta=theta, table_dz_m=table_dz_m, device=device, label=label,
@@ -714,6 +726,8 @@ def run_phase_diag_only(*, endpoint: str = DEFAULT_ENDPOINT, label: str = "curre
         if owned_socket is not None:
             owned_socket.close(linger=0)
         if client is None and owned_renderer is not None:
+            if owned_head_camera is not None:
+                owned_head_camera.close()
             owned_renderer.close()
         if client is None and owned_full_policy is not None:
             del owned_full_policy
@@ -1293,7 +1307,7 @@ def _gc_abs_equivalence_check(samples: list[dict[str, Any]], norm: dict[str, np.
 class GrayClient:
     def __init__(self, endpoint: str, *, policy: str, checkpoint_path: Path,
                  calib: str, v3_bundle_path: Path = V3_BUNDLE_ROOT,
-                 output_root: Path = OUTPUT_ROOT):
+                 output_root: Path = OUTPUT_ROOT, head_cam_calib: str = "auto"):
         if policy not in ("bc", "gc_abs", "bc_v3", "gc_v3"):
             raise ValueError("gray policy must be bc, gc_abs, bc_v3, or gc_v3")
         if calib not in ("mean_shift", "raw", "hybrid"):
@@ -1303,6 +1317,7 @@ class GrayClient:
         if not torch.cuda.is_available():
             raise RuntimeError("gray policy inference requires CUDA")
         self.policy_name = policy
+        self.head_cam_calib_request = head_cam_calib
         self.is_v3 = policy in ("bc_v3", "gc_v3")
         self.calib = calib
         self.decision_interval = DECISION_CYCLES if policy in ("gc_abs", "gc_v3") else 1
@@ -1335,6 +1350,10 @@ class GrayClient:
         self.model.opt.timestep = 0.002
         self.data = mj.MjData(self.model)
         self.renderer = mj.Renderer(self.model, width=640, height=480)
+        self.head_camera_renderer = HeadCameraRenderer(
+            self.model, head_cam_calib, HEAD_CAM_CALIB_PATH,
+            legacy_renderer=self.renderer,
+        )
         self.gray_flex_id = int(mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_FLEX, "parcel_gray"))
         if self.gray_flex_id < 0:
             raise RuntimeError("client gray model has no parcel_gray flex")
@@ -1401,6 +1420,7 @@ class GrayClient:
                 "grip_close_threshold_rad": self.v3_bundle_grip_threshold,
             } if self.is_v3 else None),
             "head_calib": "none" if self.is_v3 else None,
+            "head_cam_calib": self.head_camera_renderer.metadata,
             "v3_startup_checks": self.v3_startup_checks,
             "grasp_rule_closed_threshold": self.grasp_threshold,
             "gpu_preflight": {key: value for key, value in self.gpu.items()
@@ -1415,6 +1435,7 @@ class GrayClient:
         print(
             f"[gray walk client] run_dir={self.run_dir} scene=gray seed={self.seed} "
             f"policy={policy} checkpoint={self.checkpoint} calib={calib} "
+            f"head-cam={self.head_camera_renderer.metadata['mode']} "
             f"input-check=pass signature=match",
             flush=True,
         )
@@ -1447,7 +1468,7 @@ class GrayClient:
     def _v3_condition(self) -> np.ndarray:
         if self.v3_policy is None:
             raise RuntimeError("v3 observation requested for a non-v3 policy")
-        head = _render_rgb(self.renderer, self.data, "head_camera_left")
+        head = self.head_camera_renderer.render(self.data)
         wrist = _render_rgb(self.renderer, self.data, "right_wrist_camera")
         head_feature = self.v3_policy.head_feature_v3(head_view_from_rgb(head))
         pooled = _encode_theia_pair(self.theia, head, wrist)
@@ -1515,6 +1536,8 @@ class GrayClient:
         sample = v3_gap_diag._render_sample_features(
             self.model, self.data, self.renderer, self.v3_policy, other_policy,
             self.hand, self.sim, self.norm, calib=self.calib, snapshot=payload,
+            head_rgb=self.head_camera_renderer.render(self.data),
+            head_cam_calib=self.head_camera_renderer.metadata,
         )
         sample["theta_rad"] = float(self.v3_bundle_grip_threshold)
         diagnostic = v3_gap_diag._finish_diagnostic(
@@ -1535,7 +1558,8 @@ class GrayClient:
         if self.active:
             raise RuntimeError("diag-phase is unavailable while a policy run is active")
         run_phase_diag_only(endpoint=self.endpoint, label=label,
-                            policy_name=self.policy_name, client=self)
+                            policy_name=self.policy_name, client=self,
+                            head_cam_calib=self.head_cam_calib_request)
 
     def _run_episode(self, yes: bool, max_cycles: int | None) -> None:
         before, arrays = self.request("snapshot")
@@ -1932,6 +1956,7 @@ class GrayClient:
             "scene": "gray", "policy": self.policy_name, "checkpoint": str(self.checkpoint),
             "calib": self.calib, "seed": self.seed,
             "head_calib": "none" if self.is_v3 else None,
+            "head_cam_calib": self.head_camera_renderer.metadata,
             "v3_bundle": str(self.v3_bundle) if self.is_v3 else None,
             "decisions": decisions,
         })
@@ -1961,6 +1986,7 @@ class GrayClient:
                 pass
         self.monitor.close()
         try:
+            self.head_camera_renderer.close()
             self.renderer.close()
             self.socket.close(0)
             torch.cuda.empty_cache()
@@ -2138,6 +2164,7 @@ def main(args) -> int:
             run_phase_diag_only(
                 endpoint=args.endpoint, policy_name=args.policy,
                 label=getattr(args, "label", None) or "current",
+                head_cam_calib=getattr(args, "head_cam_calib", "auto"),
             )
         else:
             from boost.perception.policy_learning.v3_gap_diag import run_diag_only
@@ -2146,6 +2173,7 @@ def main(args) -> int:
                 endpoint=args.endpoint, policy_name=args.policy, calib=args.calib,
                 label=getattr(args, "label", None) or "current_pose",
                 k=int(getattr(args, "k", 20)),
+                head_cam_calib=getattr(args, "head_cam_calib", "auto"),
             )
         return 0
     checkpoint = args.checkpoint
@@ -2167,6 +2195,7 @@ def main(args) -> int:
     client = GrayClient(
         args.endpoint, policy=args.policy, checkpoint_path=checkpoint,
         calib=args.calib, v3_bundle_path=getattr(args, "v3_bundle", None) or V3_BUNDLE_ROOT,
+        head_cam_calib=getattr(args, "head_cam_calib", "auto"),
     )
     try:
         commands = "check | run [--yes] [--max-cycles N] | release | quit"

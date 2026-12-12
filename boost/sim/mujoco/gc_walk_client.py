@@ -917,6 +917,8 @@ def main() -> int:
     )
     parser.add_argument("--v3-bundle", type=Path, default=None,
                         help="gray v3 input bundle (defaults to the attached SSD bundle)")
+    parser.add_argument("--head-cam-calib", default="auto",
+                        help="gray head-camera calibration: auto, none, or a calibration JSON path")
     parser.add_argument("--diag-only", action="store_true",
                         help="read one gray sim snapshot for v3 sim/real gap diagnostics")
     parser.add_argument("--diag-kind", choices=("phase",), default=None,

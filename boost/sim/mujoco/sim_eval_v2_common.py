@@ -308,6 +308,7 @@ def _write_compile_xml(
     table_frame_local_offset: np.ndarray | None = None,
     table_dz: float = 0.0,
     fix_gray_right_flap: bool = False,
+    include_wide_head_camera: bool = False,
 ) -> tuple[Path, Path, list[str], list[Path]]:
     robot_tree = ET.parse(ROBOT_XML_PATH)
     robot_root = robot_tree.getroot()
@@ -367,6 +368,27 @@ def _write_compile_xml(
             if duplicate_elsewhere:
                 raise RuntimeError(f"{attributes['name']} exists on a different body in the robot XML")
             ET.SubElement(body, "camera", attributes)
+    if include_wide_head_camera:
+        torso = bodies.get("torso_link")
+        native = next((camera for camera in torso.findall("camera")
+                       if camera.get("name") == "head_camera_left"), None) if torso is not None else None
+        if native is None:
+            raise RuntimeError("wide head camera requires head_camera_left under torso_link")
+        focal_wide = 341.7959
+        wide_height = 620
+        fovy = math.degrees(2.0 * math.atan((wide_height / 2.0) / focal_wide))
+        attributes = {
+            "name": "head_camera_left_wide", "pos": native.attrib["pos"],
+            "quat": native.attrib["quat"], "fovy": f"{fovy:.12g}",
+        }
+        existing = [camera for camera in torso.findall("camera")
+                    if camera.get("name") == attributes["name"]]
+        if existing:
+            if len(existing) != 1 or any(existing[0].get(key) != value
+                                         for key, value in attributes.items()):
+                raise RuntimeError("head_camera_left_wide differs from the required camera")
+        else:
+            ET.SubElement(torso, "camera", attributes)
     locked_joint_names: list[str] = []
     if freeze_body:
         equality = robot_root.find("equality")
@@ -575,12 +597,14 @@ def compile_model(
     table_frame_local_offset: np.ndarray | None = None,
     table_dz: float = 0.0,
     fix_gray_right_flap: bool = False,
+    include_wide_head_camera: bool = False,
 ) -> tuple[mj.MjModel, dict, list[str]]:
     scene_path = Path(scene_path).resolve()
     scene_temp, robot_temp, locked_joints, support_temps = _write_compile_xml(
         freeze_body=freeze_body, scene_path=scene_path,
         table_frame_local_offset=table_frame_local_offset, table_dz=table_dz,
         fix_gray_right_flap=fix_gray_right_flap,
+        include_wide_head_camera=include_wide_head_camera,
     )
     try:
         model = mj.MjModel.from_xml_path(str(scene_temp))
@@ -589,6 +613,9 @@ def compile_model(
         robot_temp.unlink(missing_ok=True)
         for path in support_temps:
             path.unlink(missing_ok=True)
+    if include_wide_head_camera:
+        model.vis.global_.offwidth = max(int(model.vis.global_.offwidth), 880)
+        model.vis.global_.offheight = max(int(model.vis.global_.offheight), 620)
     contact = configure_contact_model(model, profile)
     required = [*CAMERA_NAMES, "table_overview"]
     camera_ids = {name: int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_CAMERA, name)) for name in required}
@@ -617,7 +644,10 @@ def compile_walk_model(scene: str = "orange", table_dz: float = 0.0) -> tuple[mj
     profile = "soft" if scene == "orange" else "gray_native"
     local_offset = None
     if scene == "gray" and table_dz != 0.0:
-        baseline, _, _ = compile_model(profile, freeze_body=False, scene_path=scene_path)
+        baseline, _, _ = compile_model(
+            profile, freeze_body=False, scene_path=scene_path,
+            include_wide_head_camera=(scene == "gray"),
+        )
         baseline_data = mj.MjData(baseline)
         mj.mj_forward(baseline, baseline_data)
         frame_id = int(mj.mj_name2id(baseline, mj.mjtObj.mjOBJ_BODY, "measured_table_frame"))
@@ -630,6 +660,7 @@ def compile_walk_model(scene: str = "orange", table_dz: float = 0.0) -> tuple[mj
         profile, freeze_body=False, scene_path=scene_path,
         table_frame_local_offset=local_offset, table_dz=table_dz,
         fix_gray_right_flap=(scene == "gray"),
+        include_wide_head_camera=(scene == "gray"),
     )
     if locked_joints:
         raise RuntimeError("walk model unexpectedly contains body-lock joints")

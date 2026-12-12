@@ -75,6 +75,30 @@ def _json_write(path: Path, value: dict) -> None:
     os.replace(temp, path)
 
 
+def _publish_file(source: Path, destination: Path) -> None:
+    """Publish one artifact atomically, including across the SSD mount boundary."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        if source.exists() and _sha256(source) != _sha256(destination):
+            raise PolicyLearningError(f"refusing to replace different existing output: {destination}")
+        if source.exists():
+            source.unlink()
+        return
+    if not source.is_file():
+        raise PolicyLearningError(f"publish source is missing: {source}")
+    if source.stat().st_dev == destination.parent.stat().st_dev:
+        os.replace(source, destination)
+        return
+    temporary = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+    try:
+        shutil.copy2(source, temporary)
+        os.replace(temporary, destination)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    source.unlink()
+
+
 def _root_xyz(model, pelvis_xyz: np.ndarray) -> np.ndarray:
     pelvis_id = int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, "pelvis"))
     free_id = int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, "floating_base_joint"))
@@ -217,12 +241,10 @@ def _recover_completed_sim_views(outputs: list[Path], config: dict) -> dict:
         raise PolicyLearningError("sim_views summary exists without its marker; refusing to replace it")
     temp_dirs = sorted(V3_ROOT.glob("head_cache_sim.building.*"), key=lambda path: path.stat().st_mtime)
     temp_dir = next((path for path in reversed(temp_dirs)
-                     if (path / "contact_sheet.png").is_file()
-                     and (path / "contact_sheet_preview.png").is_file()), None)
+                     if ((path / "contact_sheet.png").is_file() or CONTACT_SHEET.is_file())
+                     and ((path / "contact_sheet_preview.png").is_file() or CONTACT_PREVIEW.is_file())), None)
     if temp_dir is None:
         raise PolicyLearningError("completed sim_views cache has no temporary contact sheet")
-    if CONTACT_SHEET.exists() or CONTACT_PREVIEW.exists():
-        raise PolicyLearningError("contact sheet destination exists without sim_views marker; refusing overwrite")
 
     started = time.perf_counter()
     input_paths = _inputs_sim_views()
@@ -343,8 +365,8 @@ def _recover_completed_sim_views(outputs: list[Path], config: dict) -> dict:
                 clamp_count += counts[2]
     contact_path = temp_dir / "contact_sheet.png"
     preview_path = temp_dir / "contact_sheet_preview.png"
-    contact = cv2.imread(str(contact_path), cv2.IMREAD_COLOR)
-    preview = cv2.imread(str(preview_path), cv2.IMREAD_COLOR)
+    contact = cv2.imread(str(contact_path if contact_path.is_file() else CONTACT_SHEET), cv2.IMREAD_COLOR)
+    preview = cv2.imread(str(preview_path if preview_path.is_file() else CONTACT_PREVIEW), cv2.IMREAD_COLOR)
     if contact is None or preview is None:
         raise PolicyLearningError("recovered contact sheet images could not be read")
     stat_output = subprocess.check_output(["stat", "-c", "%W %Y", str(SIM_VIEWS_DIR / "views.npy")], text=True).split()
@@ -372,10 +394,8 @@ def _recover_completed_sim_views(outputs: list[Path], config: dict) -> dict:
     }
     if render_seconds is None:
         raise PolicyLearningError("could not recover sim_views render duration from filesystem timestamps")
-    CONTACT_SHEET.parent.mkdir(parents=True, exist_ok=True)
-    CONTACT_PREVIEW.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(contact_path, CONTACT_SHEET)
-    os.replace(preview_path, CONTACT_PREVIEW)
+    _publish_file(contact_path, CONTACT_SHEET)
+    _publish_file(preview_path, CONTACT_PREVIEW)
     shutil.rmtree(temp_dir)
     json_once(SIM_VIEWS_DIR / "summary.json", summary)
     return finish_stage("sim_views", input_sha, config_sha, outputs, summary)
@@ -596,10 +616,8 @@ def run_sim_views() -> dict:
     SIM_VIEWS_DIR.mkdir(parents=True, exist_ok=False)
     os.replace(temp_dir / "views.npy", outputs[0])
     os.replace(temp_dir / "rendered.npy", outputs[1])
-    CONTACT_SHEET.parent.mkdir(parents=True, exist_ok=True)
-    CONTACT_PREVIEW.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(temp_dir / "contact_sheet.png", CONTACT_SHEET)
-    os.replace(temp_dir / "contact_sheet_preview.png", CONTACT_PREVIEW)
+    _publish_file(temp_dir / "contact_sheet.png", CONTACT_SHEET)
+    _publish_file(temp_dir / "contact_sheet_preview.png", CONTACT_PREVIEW)
     shutil.rmtree(temp_dir)
     json_once(outputs[2], summary)
     return finish_stage("sim_views", input_sha, config_sha, outputs, summary)

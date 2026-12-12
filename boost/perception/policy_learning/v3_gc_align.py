@@ -7,6 +7,7 @@ import json
 import math
 import os
 import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -53,6 +54,7 @@ CHECKPOINTS = (5_000, 10_000, 15_000, 20_000, 25_000)
 cv2.setNumThreads(1)
 IMPLEMENTATION_ERRORS = [
     "Before stage execution, matched GC alignment label shape to the existing 65-slot labels (64 candidates plus the existing MAP slot); no prior artifacts were modified.",
+    "sim_views first publish attempt: created the SSD contact-sheet parent before cross-filesystem publish; recovered the completed frame cache and reran only P1/statistics, without rerendering frames.",
 ]
 
 
@@ -200,6 +202,185 @@ def _inputs_sim_views() -> list[Path]:
             SIM_CONFIG_PATH, head_cam_calib.ROBOT_XML_PATH]
 
 
+def _recover_completed_sim_views(outputs: list[Path], config: dict) -> dict:
+    """Finish publishing frame arrays from a render completed before a publish error."""
+    from boost.sim.mujoco import head_cam_calib
+    from boost.sim.mujoco.episode_objects import EpisodeObjects
+    from boost.sim.mujoco.gray_alignment import _box_inner_bounds, _table_top, select_reference
+    from boost.sim.mujoco.head_camera_model import HeadCameraRenderer
+    from boost.sim.mujoco.sim_eval_v2_common import compile_walk_model, model_signature
+
+    marker = V3_ROOT / "sim_views.done.json"
+    if marker.exists() or not (SIM_VIEWS_DIR / "views.npy").is_file() or not (SIM_VIEWS_DIR / "rendered.npy").is_file():
+        raise PolicyLearningError("no complete unpublished sim_views cache is available to recover")
+    if (SIM_VIEWS_DIR / "summary.json").exists():
+        raise PolicyLearningError("sim_views summary exists without its marker; refusing to replace it")
+    temp_dirs = sorted(V3_ROOT.glob("head_cache_sim.building.*"), key=lambda path: path.stat().st_mtime)
+    temp_dir = next((path for path in reversed(temp_dirs)
+                     if (path / "contact_sheet.png").is_file()
+                     and (path / "contact_sheet_preview.png").is_file()), None)
+    if temp_dir is None:
+        raise PolicyLearningError("completed sim_views cache has no temporary contact sheet")
+    if CONTACT_SHEET.exists() or CONTACT_PREVIEW.exists():
+        raise PolicyLearningError("contact sheet destination exists without sim_views marker; refusing overwrite")
+
+    started = time.perf_counter()
+    input_paths = _inputs_sim_views()
+    _input_hashes, input_sha = stages.stage_hash(input_paths)
+    config_sha = stages.sha256_json(config)
+    rows = stages._load_npz(ROWS)
+    real_views = np.load(HEAD_VIEWS, mmap_mode="r", allow_pickle=False)
+    row_frame = np.asarray(np.load(HEAD_ROW_FRAME, mmap_mode="r", allow_pickle=False), dtype=np.int64)
+    with np.load(HEAD_FRAMES, allow_pickle=False) as saved:
+        frames = {key: saved[key].copy() for key in saved.files}
+    sim_views = np.load(SIM_VIEWS_DIR / "views.npy", mmap_mode="r", allow_pickle=False)
+    rendered = np.load(SIM_VIEWS_DIR / "rendered.npy", mmap_mode="r", allow_pickle=False)
+    if (sim_views.shape != real_views.shape or sim_views.dtype != np.uint8
+            or rendered.shape != (len(real_views),) or rendered.dtype != np.bool_
+            or not bool(np.all(rendered[np.unique(row_frame)]))):
+        raise PolicyLearningError("unpublished sim_views arrays are incomplete or misaligned")
+    frame_to_row = np.full(len(real_views), -1, dtype=np.int64)
+    for row, frame in enumerate(row_frame):
+        if frame < 0 or frame >= len(real_views):
+            raise PolicyLearningError(f"row_frame[{row}] is out of range during recovery: {frame}")
+        if frame_to_row[frame] < 0:
+            frame_to_row[frame] = row
+
+    align = read_json(ALIGN_REF)
+    trials_ref = {str(item["trial"]): item for item in align["trials"]}
+    median_ref = select_reference(align, "median")
+    model, _contact = compile_walk_model("gray", table_dz=TABLE_DZ)
+    model.opt.timestep = 0.002
+    data = mj.MjData(model)
+    mj.mj_forward(model, data)
+    table_top, _ = _table_top(model, data)
+    pelvis_z = float(table_top[2] - float(align["h_table_real_m"]))
+    pelvis_xyz = np.asarray([0.0, 0.0, pelvis_z], dtype=np.float64)
+    root_xyz = _root_xyz(model, pelvis_xyz)
+    flex_id = int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_FLEX, "parcel_gray"))
+    if flex_id < 0:
+        raise PolicyLearningError("compiled gray model has no parcel_gray flex during recovery")
+    objects = EpisodeObjects(model, data, None, gray_flex_id=flex_id,
+                             gray_rng=np.random.default_rng(0))
+    objects.reset(model, data)
+    start_vertex = int(model.flex_vertadr[flex_id])
+    stop_vertex = start_vertex + int(model.flex_vertnum[flex_id])
+    spawn_vertices = np.asarray(data.flexvert_xpos[start_vertex:stop_vertex], dtype=np.float64).copy()
+    spawn_center = spawn_vertices.mean(axis=0)
+    box_pos, box_rot, _, _ = _box_inner_bounds(model, data)
+    parcel_half_xy = np.max(np.abs((spawn_vertices - box_pos) @ box_rot)[:, :2], axis=0)
+    renderer = HeadCameraRenderer(model, "auto", CALIBRATION)
+    robot_model, _, _, _ = head_cam_calib._temporary_robot_model()
+    robot_data = mj.MjData(robot_model)
+    robot_renderer = HeadCameraRenderer(robot_model, "auto", CALIBRATION)
+    scene_geoms = head_cam_calib._robot_geom_ids(model)
+    robot_geoms = head_cam_calib._robot_geom_ids(robot_model)
+    selection = read_json(CALIBRATION)["selection"]
+    validation = [selection["frames"][int(index)] for index in selection["validation_frame_indices"]]
+    intersection = union = 0
+    p1_per_frame = []
+    p1_started = time.perf_counter()
+    renderer.wide_renderer.enable_segmentation_rendering()
+    robot_renderer.wide_renderer.enable_segmentation_rendering()
+    try:
+        for item in validation:
+            row = int(item["global_row"])
+            q29 = np.asarray(rows["q29"][row], dtype=np.float64)
+            grip = float(rows["state_raw"][row, 145])
+            head_cam_calib._set_robot_configuration(model, data, q29, grip, root_xyz=root_xyz)
+            _set_identity_root(model, data, root_xyz)
+            objects.reset(model, data)
+            robot_root = _root_xyz(robot_model, pelvis_xyz)
+            head_cam_calib._set_robot_configuration(robot_model, robot_data, q29, grip, root_xyz=robot_root)
+            _set_identity_root(robot_model, robot_data, robot_root)
+            scene_mask, robot_mask = _robot_masks_iou(renderer, renderer.camera, data, scene_geoms,
+                                                      robot_renderer, robot_renderer.camera,
+                                                      robot_data, robot_geoms)
+            hit = int(np.count_nonzero((scene_mask > 0) & (robot_mask > 0)))
+            total = int(np.count_nonzero((scene_mask > 0) | (robot_mask > 0)))
+            intersection += hit
+            union += total
+            p1_per_frame.append({"trial": str(item["trial"]), "row": int(item["row"]),
+                                 "intersection": hit, "union": total,
+                                 "iou": float(hit / total) if total else 1.0})
+    finally:
+        renderer.close()
+        robot_renderer.close()
+    p1_iou = float(intersection / union) if union else 1.0
+    if p1_iou < 0.95:
+        raise PolicyLearningError(f"recovered sim_views P1 robot-mask IoU {p1_iou:.6f} < 0.95")
+
+    phases = np.asarray(rows["phase"], dtype=np.int32)
+    names = rows["trial_names"].astype(str)
+    row_trial = np.asarray(rows["row_trial"], dtype=np.int64)
+    trial_phase_counts: dict[str, dict[int, int]] = {}
+    for frame in np.flatnonzero(rendered & (frame_to_row >= 0)):
+        row = int(frame_to_row[frame])
+        trial = str(names[row_trial[row]])
+        phase = int(phases[row])
+        trial_phase_counts.setdefault(trial, {0: 0, 1: 0, 2: 0})[phase] += 1
+    phase_counts = {str(phase): int(sum(counts[phase] for counts in trial_phase_counts.values()))
+                    for phase in (0, 1, 2)}
+    outside_count = clamp_count = 0
+    fallback_trials = []
+    for trial, counts in trial_phase_counts.items():
+        reference = trials_ref.get(trial)
+        if reference is None:
+            fallback_trials.append(trial)
+            reference = {"g_tip": median_ref["g"], "b_tip": median_ref["b"]}
+        if counts[0]:
+            target = pelvis_xyz + np.asarray(reference["g_tip"], dtype=np.float64)
+            target[2] = spawn_center[2]
+            if not _table_contains_parcel(model, data, target, parcel_half_xy):
+                outside_count += counts[0]
+        if counts[2]:
+            target = pelvis_xyz + np.asarray(reference["b_tip"], dtype=np.float64)
+            target[2] = spawn_center[2]
+            box_pos, box_rot, lower, upper = _box_inner_bounds(model, data)
+            local = box_rot.T @ (target - box_pos)
+            clamped = np.clip(local[:2], lower + parcel_half_xy, upper - parcel_half_xy)
+            if not np.array_equal(clamped, local[:2]):
+                clamp_count += counts[2]
+    contact_path = temp_dir / "contact_sheet.png"
+    preview_path = temp_dir / "contact_sheet_preview.png"
+    contact = cv2.imread(str(contact_path), cv2.IMREAD_COLOR)
+    preview = cv2.imread(str(preview_path), cv2.IMREAD_COLOR)
+    if contact is None or preview is None:
+        raise PolicyLearningError("recovered contact sheet images could not be read")
+    stat_output = subprocess.check_output(["stat", "-c", "%W %Y", str(SIM_VIEWS_DIR / "views.npy")], text=True).split()
+    birth_time, modify_time = int(stat_output[0]), int(stat_output[1])
+    render_seconds = float(max(0, modify_time - birth_time)) if birth_time > 0 else None
+    recovery_seconds = time.perf_counter() - started
+    summary = {
+        "stage": "sim_views", "root_pose": {"pelvis_xyz_world_m": pelvis_xyz.tolist(),
+                                              "pelvis_quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                                              "free_joint_qpos_xyz": root_xyz.tolist()},
+        "table_dz_m": TABLE_DZ, "h_table_real_m": float(align["h_table_real_m"]),
+        "calibration_sha256": _sha256(CALIBRATION), "model_signature": model_signature(model),
+        "phase_frame_counts": phase_counts, "rendered_frame_count": int(np.count_nonzero(rendered)),
+        "unlinked_frame_count": int(len(rendered) - np.count_nonzero(rendered)),
+        "phase0_target_outside_table_count": outside_count, "phase2_clamped_count": clamp_count,
+        "median_fallback_trial_count": len(fallback_trials), "median_fallback_trials": sorted(fallback_trials),
+        "p1": {"pass": True, "validation_frame_count": len(validation), "aggregate_iou": p1_iou,
+               "per_frame": p1_per_frame, "rechecked_after_publish_error": True},
+        "contact_sheet": {"path": str(CONTACT_SHEET), "preview_path": str(CONTACT_PREVIEW),
+                          "shape": list(cv2.cvtColor(contact, cv2.COLOR_BGR2RGB).shape),
+                          "preview_shape": list(cv2.cvtColor(preview, cv2.COLOR_BGR2RGB).shape)},
+        "render_seconds": render_seconds, "publish_recovery_seconds": recovery_seconds,
+        "seconds": (render_seconds + recovery_seconds) if render_seconds is not None else None,
+        "recovered_completed_render": True,
+    }
+    if render_seconds is None:
+        raise PolicyLearningError("could not recover sim_views render duration from filesystem timestamps")
+    CONTACT_SHEET.parent.mkdir(parents=True, exist_ok=True)
+    CONTACT_PREVIEW.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(contact_path, CONTACT_SHEET)
+    os.replace(preview_path, CONTACT_PREVIEW)
+    shutil.rmtree(temp_dir)
+    json_once(SIM_VIEWS_DIR / "summary.json", summary)
+    return finish_stage("sim_views", input_sha, config_sha, outputs, summary)
+
+
 def run_sim_views() -> dict:
     from boost.sim.mujoco import head_cam_calib
     from boost.sim.mujoco.episode_objects import EpisodeObjects
@@ -213,7 +394,13 @@ def run_sim_views() -> dict:
               "view": [192, 256], "frames": "smallest global row linked to frame", "physics": "mj_forward only",
               "parcel_phase": {"0": "g_tip; spawn z", "1": "Dex1 finger pad center", "2": "clamped b_tip; spawn z"},
               "p1": "15 saved validation frames; aggregate robot segmentation IoU >= 0.95"}
-    started, input_sha, config_sha, done = stage_start("sim_views", _inputs_sim_views(), config, outputs)
+    if ((V3_ROOT / "sim_views.done.json").is_file()):
+        started, input_sha, config_sha, done = stage_start("sim_views", _inputs_sim_views(), config, outputs)
+    elif ((SIM_VIEWS_DIR / "views.npy").is_file() and (SIM_VIEWS_DIR / "rendered.npy").is_file()
+          and not (SIM_VIEWS_DIR / "summary.json").exists()):
+        return _recover_completed_sim_views(outputs, config)
+    else:
+        started, input_sha, config_sha, done = stage_start("sim_views", _inputs_sim_views(), config, outputs)
     if done is not None:
         return {"stage": "sim_views", "skipped": True, **done["result"]}
     for path in outputs:
@@ -409,6 +596,8 @@ def run_sim_views() -> dict:
     SIM_VIEWS_DIR.mkdir(parents=True, exist_ok=False)
     os.replace(temp_dir / "views.npy", outputs[0])
     os.replace(temp_dir / "rendered.npy", outputs[1])
+    CONTACT_SHEET.parent.mkdir(parents=True, exist_ok=True)
+    CONTACT_PREVIEW.parent.mkdir(parents=True, exist_ok=True)
     os.replace(temp_dir / "contact_sheet.png", CONTACT_SHEET)
     os.replace(temp_dir / "contact_sheet_preview.png", CONTACT_PREVIEW)
     shutil.rmtree(temp_dir)

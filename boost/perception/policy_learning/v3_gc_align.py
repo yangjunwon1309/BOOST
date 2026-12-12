@@ -63,6 +63,7 @@ IMPLEMENTATION_ERRORS_V2: list[str] = [
     "G1 first reported 100% phase-0 outside-table because parcel half extents were measured from the box origin; changed v2 extents to be centered on the parcel spawn center and kept world-XY/table-frame and box-frame extents separate.",
     "sim_tokens_v2 initially labeled its summary stage as sim_tokens; corrected the metadata and done-marker hash without rerunning token encoding.",
     "gc_align_v2 attempt 1 was systemd-oomd killed after loading both 5.82 GB token caches into pinned host memory; v2 now reads both caches through read-only memmaps and gathers only each batch, preserving token values and training loss.",
+    "gc_align_v2 training completed 15,000 steps and wrote all five checkpoints, but finalization initially targeted the v1 summary path; corrected it to use the active settings train directory and recovered v2 bookkeeping without rerunning training.",
 ]
 
 
@@ -1347,7 +1348,7 @@ def run_gc_align(settings: GCAlignSettings = V1_SETTINGS) -> dict:
               "gpu_peak_reserved_bytes": int(torch.cuda.max_memory_reserved(device)),
               "seconds": time.perf_counter() - started, "training_seconds": time.perf_counter() - training_started,
               "config": config}
-    json_once(GC_ALIGN_DIR / "summary.json", result)
+    json_once(settings.train_dir / "summary.json", result)
     del real_storage, sim_storage, pool, flow, real_tokens, sim_tokens
     torch.cuda.empty_cache()
     return finish_stage(settings.train_stage, input_sha, config_sha, out_paths, result)

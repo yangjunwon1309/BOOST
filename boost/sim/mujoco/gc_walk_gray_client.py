@@ -304,6 +304,7 @@ def _phase_real_image_pair(data: dict[str, Any], row_index: int) -> tuple[np.nda
     from boost.perception.policy_learning import v3_gap_diag
 
     trial = str(data["trial_by_row"][row_index])
+    real_index = int(data["real_for_v1"][row_index])
     frame_index = int(data["real"]["frame_index"][real_index])
     sequence = int(data["frames"]["sequence"][frame_index])
     head_path = v3_gap_diag._image_path(trial, "head", sequence)

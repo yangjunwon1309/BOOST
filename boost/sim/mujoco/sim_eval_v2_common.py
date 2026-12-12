@@ -307,6 +307,7 @@ def _write_compile_xml(
     freeze_body: bool = True, *, scene_path: Path = SCENE_PATH,
     table_frame_local_offset: np.ndarray | None = None,
     table_dz: float = 0.0,
+    fix_gray_right_flap: bool = False,
 ) -> tuple[Path, Path, list[str], list[Path]]:
     robot_tree = ET.parse(ROBOT_XML_PATH)
     robot_root = robot_tree.getroot()
@@ -386,6 +387,8 @@ def _write_compile_xml(
         })
 
     scene_path = Path(scene_path).resolve()
+    if fix_gray_right_flap and scene_path != GRAY_SCENE_PATH.resolve():
+        raise ValueError("gray right-flap adjustment is only valid for the gray scene")
     scene_tree = ET.parse(scene_path)
     scene_root = scene_tree.getroot()
     robot_temp = None
@@ -404,10 +407,9 @@ def _write_compile_xml(
                 break
         else:
             raise RuntimeError("scene XML does not include the expected G1 Dex1 model")
-        if table_frame_local_offset is not None:
-            local_offset = np.asarray(table_frame_local_offset, dtype=np.float64)
-            if local_offset.shape != (3,) or not np.all(np.isfinite(local_offset)):
-                raise ValueError("table frame offset must be a finite 3-vector")
+        if table_frame_local_offset is not None or fix_gray_right_flap:
+            local_offset = (np.asarray(table_frame_local_offset, dtype=np.float64)
+                            if table_frame_local_offset is not None else np.zeros(3, dtype=np.float64))
             world_include = next((element for element in scene_root.findall("include")
                                   if Path(element.get("file", "")).name == "world.xml"), None)
             if world_include is None:
@@ -416,30 +418,45 @@ def _write_compile_xml(
             world_tree = ET.parse(original_world)
             world_root = world_tree.getroot()
             bodies = {element.get("name"): element for element in world_root.iter("body")}
-            for body_name in ("fixed_worktable", "fixed_open_cardboard_box"):
-                body = bodies.get(body_name)
-                if body is None:
-                    raise RuntimeError(f"world.xml is missing {body_name}")
-                position = np.fromstring(body.get("pos", "0 0 0"), sep=" ", dtype=np.float64)
-                if position.shape != (3,):
-                    raise RuntimeError(f"world.xml has invalid {body_name} position")
-                body.set("pos", " ".join(f"{value:.17g}" for value in position + local_offset))
-            legs = [element for element in world_root.iter("geom")
-                    if (element.get("name") or "").startswith("table_leg_")]
-            if len(legs) != 4:
-                raise RuntimeError(f"world.xml must contain four table_leg_* geoms, got {len(legs)}")
-            for geom in legs:
-                size = np.fromstring(geom.get("size", ""), sep=" ", dtype=np.float64)
-                position = np.fromstring(geom.get("pos", "0 0 0"), sep=" ", dtype=np.float64)
-                if size.shape != (3,) or position.shape != (3,):
-                    raise RuntimeError(f"world.xml has invalid {geom.get('name')} position/size")
-                size[2] += float(table_dz) / 2.0
-                if size[2] <= 0.0:
-                    raise ValueError("table height adjustment would make a table leg non-positive")
-                geom.set("size", " ".join(f"{value:.17g}" for value in size))
-                geom.set("pos", " ".join(
-                    f"{value:.17g}" for value in position - local_offset / 2.0
-                ))
+            if table_frame_local_offset is not None:
+                if local_offset.shape != (3,) or not np.all(np.isfinite(local_offset)):
+                    raise ValueError("table frame offset must be a finite 3-vector")
+                for body_name in ("fixed_worktable", "fixed_open_cardboard_box"):
+                    body = bodies.get(body_name)
+                    if body is None:
+                        raise RuntimeError(f"world.xml is missing {body_name}")
+                    position = np.fromstring(body.get("pos", "0 0 0"), sep=" ", dtype=np.float64)
+                    if position.shape != (3,):
+                        raise RuntimeError(f"world.xml has invalid {body_name} position")
+                    body.set("pos", " ".join(f"{value:.17g}" for value in position + local_offset))
+                legs = [element for element in world_root.iter("geom")
+                        if (element.get("name") or "").startswith("table_leg_")]
+                if len(legs) != 4:
+                    raise RuntimeError(f"world.xml must contain four table_leg_* geoms, got {len(legs)}")
+                for geom in legs:
+                    size = np.fromstring(geom.get("size", ""), sep=" ", dtype=np.float64)
+                    position = np.fromstring(geom.get("pos", "0 0 0"), sep=" ", dtype=np.float64)
+                    if size.shape != (3,) or position.shape != (3,):
+                        raise RuntimeError(f"world.xml has invalid {geom.get('name')} position/size")
+                    size[2] += float(table_dz) / 2.0
+                    if size[2] <= 0.0:
+                        raise ValueError("table height adjustment would make a table leg non-positive")
+                    geom.set("size", " ".join(f"{value:.17g}" for value in size))
+                    geom.set("pos", " ".join(
+                        f"{value:.17g}" for value in position - local_offset / 2.0
+                    ))
+            if fix_gray_right_flap:
+                flap = bodies.get("box_flap_right_body")
+                if flap is None:
+                    raise RuntimeError("gray world.xml is missing box_flap_right_body")
+                if len([geom for geom in flap.findall("geom")
+                        if geom.get("name") in ("box_flap_right", "box_flap_right_visual")]) != 2:
+                    raise RuntimeError("right box flap must retain both expected geoms")
+                for joint in list(flap.findall("joint")):
+                    if joint.get("name") == "box_flap_right_hinge":
+                        flap.remove(joint)
+                flap.set("pos", "0.1025 0 0.1135")
+                flap.set("quat", "0.70710678 0 0.70710678 0")
             with tempfile.NamedTemporaryFile(
                 mode="wb", suffix=".xml", prefix="sim_eval_v2_world_",
                 dir=original_world.parent, delete=False,
@@ -557,11 +574,13 @@ def compile_model(
     profile: str, freeze_body: bool = True, *, scene_path: Path = SCENE_PATH,
     table_frame_local_offset: np.ndarray | None = None,
     table_dz: float = 0.0,
+    fix_gray_right_flap: bool = False,
 ) -> tuple[mj.MjModel, dict, list[str]]:
     scene_path = Path(scene_path).resolve()
     scene_temp, robot_temp, locked_joints, support_temps = _write_compile_xml(
         freeze_body=freeze_body, scene_path=scene_path,
         table_frame_local_offset=table_frame_local_offset, table_dz=table_dz,
+        fix_gray_right_flap=fix_gray_right_flap,
     )
     try:
         model = mj.MjModel.from_xml_path(str(scene_temp))
@@ -610,6 +629,7 @@ def compile_walk_model(scene: str = "orange", table_dz: float = 0.0) -> tuple[mj
     model, contact, locked_joints = compile_model(
         profile, freeze_body=False, scene_path=scene_path,
         table_frame_local_offset=local_offset, table_dz=table_dz,
+        fix_gray_right_flap=(scene == "gray"),
     )
     if locked_joints:
         raise RuntimeError("walk model unexpectedly contains body-lock joints")

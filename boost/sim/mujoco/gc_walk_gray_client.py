@@ -47,6 +47,7 @@ from boost.perception.policy_learning.v2_runtime import (
 )
 from boost.sim.mujoco.gc_walk_protocol import decode_message, encode_message
 from boost.sim.mujoco.gray_alignment import _finger_pad_center_world
+from boost.sim.mujoco.grasp_assist import GrayEpisodeTelemetry
 from boost.sim.mujoco.hand_backends import Dex1Stroke
 from boost.sim.mujoco.sim_eval_v2_common import (
     BODY_Q_COLUMNS, HAND_CONFIG_PATH, SIM_CONFIG_PATH, _compile_walk_model_from_hello,
@@ -392,6 +393,26 @@ def _right_threshold() -> dict[str, Any]:
     }
 
 
+def _apply_gray_episode_reply(reply: dict[str, Any], telemetry: GrayEpisodeTelemetry,
+                              *, started: float, center0: np.ndarray,
+                              parcel_center: np.ndarray,
+                              decisions: list[dict[str, Any]],
+                              events: dict[str, Any]) -> tuple[np.ndarray, bool]:
+    """Record F5 replies and reset event baselines after successful placement."""
+    replaced = telemetry.update(reply, started)
+    if replaced:
+        print(
+            f"[client] parcel 재배치 seq={reply.get('parcel_place_seq')} "
+            f"t={float(reply.get('parcel_place_time', reply['sim_time'])):.3f}",
+            flush=True,
+        )
+        center0 = np.asarray(parcel_center, dtype=np.float64).copy()
+        events.update({"grasp": None, "transport": None, "success": None})
+        if decisions:
+            decisions[-1]["parcel_replaced"] = True
+    return center0, replaced
+
+
 def _contact_names(payload: dict, arrays: dict) -> list[dict[str, Any]]:
     contacts = np.asarray(arrays.get("contacts", np.empty((0, 4))), dtype=np.float64).reshape(-1, 4)
     names = payload.get("contact_names", [])
@@ -719,6 +740,7 @@ class GrayClient:
             "checkpoint_sha256": _sha256(self.checkpoint), "checkpoint_step": self._checkpoint_step(),
             "calib": calib, "seed": self.seed, "endpoint": endpoint,
             "table_dz_m": self.table_dz_m,
+            "grasp_assist": hello.get("grasp_assist", {"enabled": False}),
             "finger_center_def": "pad_geom_mid",
             "model_signature": self.signature, "contact_configuration": hello.get("contact_configuration", self.contact),
             "norm_path": str(NORM_PATH), "norm_sha256": _sha256(NORM_PATH),
@@ -878,6 +900,7 @@ class GrayClient:
             return
         self.active = True
         started = float(begun["sim_time"])
+        telemetry = GrayEpisodeTelemetry.from_reply(begun)
         begin_pelvis_xyz = self.data.qpos[:3].astype(float).copy()
         wall_started = time.perf_counter()
         center0 = _gray_center(self.model, self.data, self.gray_flex_id)
@@ -892,6 +915,7 @@ class GrayClient:
         finger_force_max = 0.0
         other_force_max = 0.0
         other_force_pair = None
+        assist_force_max = 0.0
         min_surface = _gray_surface_distance(self.model, self.data, self.finger_geoms, self.gray_flex_id)
         events = {"grasp": None, "transport": None, "success": None}
         success_open_cycles = 0
@@ -900,7 +924,8 @@ class GrayClient:
         decisions: list[dict[str, Any]] = []
         cycle_values: dict[str, list[Any]] = {key: [] for key in (
             "sim_time", "root_qpos7", "q29", "right_arm_command7", "grip_command",
-            "right_jaw_q", "gray_center_xyz", "step_stats",
+            "right_jaw_q", "gray_center_xyz", "step_stats", "parcel_place_seq",
+            "assist_attached", "assist_attach_seq",
         )}
         grip_values: list[float] = []
         ik_failed_count = 0
@@ -1066,6 +1091,8 @@ class GrayClient:
                     if active_arm_command is None:
                         raise RuntimeError("gray policy did not produce the initial arm command")
 
+                if cycle % self.decision_interval == 0 and decisions:
+                    decisions[-1].setdefault("parcel_replaced", False)
                 closed = grip_command <= float(self.grasp_threshold["theta_median_rad"])
                 transitions += int(closed != last_closed)
                 last_closed = closed
@@ -1098,6 +1125,13 @@ class GrayClient:
                         stop_status, failure = "discarded", "nan"
                         break
                     raise RuntimeError(f"gray step rejected: {reply.get('reason')}")
+                parcel_center = _gray_center(self.model, self.data, self.gray_flex_id)
+                center0, parcel_replaced = _apply_gray_episode_reply(
+                    reply, telemetry, started=started, center0=center0,
+                    parcel_center=parcel_center, decisions=decisions, events=events,
+                )
+                if parcel_replaced:
+                    success_open_cycles = 0
                 stats = reply.get("step_stats", {})
                 if closed:
                     finger_contacts_max = max(finger_contacts_max, int(
@@ -1110,10 +1144,13 @@ class GrayClient:
                         relative = _gray_relative_position(self.model, self.data, self.gray_flex_id)
                         slip_max_m = max(slip_max_m, float(np.linalg.norm(relative - close_relative)))
                 other_force = float(stats.get("nonfinger_robot_object_normal_force_max_n", 0.0))
+                assist_force_max = max(
+                    assist_force_max,
+                    float(stats.get("grasp_assist_nonpad_contact_normal_force_max_n", 0.0)),
+                )
                 if other_force > other_force_max:
                     other_force_max = other_force
                     other_force_pair = stats.get("nonfinger_robot_object_geom_pair")
-                parcel_center = _gray_center(self.model, self.data, self.gray_flex_id)
                 min_surface = min(min_surface, _gray_surface_distance(
                     self.model, self.data, self.finger_geoms, self.gray_flex_id,
                 ))
@@ -1143,11 +1180,16 @@ class GrayClient:
                 cycle_values["grip_command"].append(grip_command)
                 cycle_values["right_jaw_q"].append(jaw_q)
                 cycle_values["gray_center_xyz"].append(parcel_center.copy())
+                cycle_values["parcel_place_seq"].append(int(reply.get("parcel_place_seq", 0)))
+                cycle_values["assist_attached"].append(bool(reply.get("assist_attached", False)))
+                cycle_values["assist_attach_seq"].append(int(reply.get("assist_attach_seq", 0)))
                 cycle_values["step_stats"].append([
                     float(stats.get("right_finger_parcel_contact_count_max", 0)),
                     float(stats.get("right_finger_parcel_normal_force_max_n", 0.0)),
                     other_force, float(stats.get("pelvis_z_min_m", self.data.qpos[2])),
                     float(stats.get("pelvis_z_max_m", self.data.qpos[2])),
+                    float(stats.get("grasp_assist_nonpad_contact_normal_force_max_n", 0.0)),
+                    float(stats.get("grasp_assist_tracking_error_max_mm", 0.0)),
                 ])
                 cycle += 1
                 if events["success"] is not None:
@@ -1170,6 +1212,7 @@ class GrayClient:
             "stage": "gray_policy_walk", "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "scene": "gray", "policy": self.policy_name,
             "checkpoint": str(self.checkpoint), "calib": self.calib, "seed": self.seed,
+            "grasp_assist": self.run_record.get("grasp_assist", {"enabled": False}),
             "status": stop_status, "episode_index": self.seed,
             "cycles": len(cycle_values["sim_time"]), "physics_steps": len(cycle_values["sim_time"]) * PHYSICS_STEPS_PER_CYCLE,
             "simulated_seconds": float(self.data.time - started), "event_times_s": events,
@@ -1183,6 +1226,11 @@ class GrayClient:
             "episode_min_hand_parcel_surface_distance_mm": float(min_surface * 1000.0),
             "nonfinger_robot_object_normal_force_max_n": other_force_max,
             "nonfinger_robot_object_geom_pair": other_force_pair,
+            "parcel_replacement_count": telemetry.place_count,
+            "grasp_assist_attach_count": telemetry.attach_count,
+            "grasp_assist_attached_duration_s": telemetry.attached_duration_s,
+            "grasp_assist_first_attach_time_s": telemetry.first_attach_time_s,
+            "grasp_assist_nonpad_contact_normal_force_max_n": assist_force_max,
             "policy_grip_output_p50_rad": _finite_percentiles(grip_values, (50,))["p50"],
             "policy_grip_output_min_rad": min(grip_values) if grip_values else None,
             "closed_decision_fraction": closed_cycles / max(1, len(cycle_values["sim_time"])),
@@ -1290,7 +1338,8 @@ def _report(root: Path, out: Path) -> None:
         "success", "failure", "close surface mm", "close center mm", "finger contacts max",
         "finger force max N", "closed slip 1s mm", "min hand surface mm", "IK fail rate",
         "target movement p50 mm", "decision latency p50 ms", "decision latency p90 ms",
-        "gripper transitions", "wall s",
+        "gripper transitions", "F5 re-places", "assist attachments", "assist attached s",
+        "first assist s", "assist nonpad force N", "wall s",
     )
     lines = ["# BOOST sim 평가 — gray parcel walk 추론", "", f"결과 root: `{root}`", "",
              "| " + " | ".join(headers) + " |", "|" + "|".join(["---"] * len(headers)) + "|"]
@@ -1308,7 +1357,10 @@ def _report(root: Path, out: Path) -> None:
             item.get("ik_failure_rate", item.get("gc_ik_failure_rate")),
             item.get("target_movement_mm_p50", item.get("gc_target_movement_mm_p50")),
             item.get("decision_latency_ms_p50"), item.get("decision_latency_ms_p90"),
-            item.get("gripper_open_close_transition_count"), item.get("wall_time_s"),
+            item.get("gripper_open_close_transition_count"), item.get("parcel_replacement_count"),
+            item.get("grasp_assist_attach_count"), item.get("grasp_assist_attached_duration_s"),
+            item.get("grasp_assist_first_attach_time_s"),
+            item.get("grasp_assist_nonpad_contact_normal_force_max_n"), item.get("wall_time_s"),
         )
         lines.append("| " + " | ".join("—" if value is None else str(value) for value in values) + " |")
     lines += ["", "## 정책별 결과", "", "| policy | runs | grasp | transport | success | failure causes |", "|---|---:|---:|---:|---:|---|"]
@@ -1353,6 +1405,7 @@ def _report(root: Path, out: Path) -> None:
             f"GC abs equality={(record.get('gc_abs_equivalence') or {}).get('pass')}; "
             f"v3 checks={(record.get('v3_startup_checks') or {}).get('pass')}; "
             f"head calib={record.get('head_calib')}; "
+            f"grasp_assist=`{json.dumps(record.get('grasp_assist', {}), sort_keys=True)}`; "
             f"contact profile={config.get('profile')}; mutated={config.get('mutated')}; "
             f"contact config=`{json.dumps(config, sort_keys=True)}`"
         )

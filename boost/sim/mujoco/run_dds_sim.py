@@ -309,6 +309,14 @@ def parse_args() -> argparse.Namespace:
         help="gray walk table/box world-Z offset in meters",
     )
     parser.add_argument(
+        "--grasp-assist", choices=("on", "off"), default="on",
+        help="enable gray-only Dex1 proximity grasp assistance",
+    )
+    parser.add_argument("--grasp-assist-radius", type=float, default=0.02,
+                        help="gray grasp-assist surface-distance threshold in meters")
+    parser.add_argument("--grasp-assist-window", type=float, default=0.5,
+                        help="gray grasp-assist time window after the close command in seconds")
+    parser.add_argument(
         "--parcel-ref", default="median",
         help="gray F5 alignment reference: median or a trial name in align_ref.json",
     )

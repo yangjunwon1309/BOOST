@@ -136,12 +136,12 @@ class EpisodeObjects:
         if flex_id < 0 or flex_id >= model.nflex:
             raise ValueError(f"invalid gray parcel flex id: {flex_id}")
 
-        # F5 first restores the complete saved spawn state. Rejection below
-        # rolls back to that same pre-placement state.
+        # F5 starts from the saved spawn state, but a rejected placement must
+        # leave the object where it was before the request.
+        previous_qpos = data.qpos[self._positions].copy()
+        previous_qvel = data.qvel[self._velocities].copy()
+        previous_warmstart = data.qacc_warmstart[self._velocities].copy()
         self.reset(model, data)
-        rollback_qpos = data.qpos[self._positions].copy()
-        rollback_qvel = data.qvel[self._velocities].copy()
-        rollback_warmstart = data.qacc_warmstart[self._velocities].copy()
 
         start = int(model.flex_vertadr[flex_id])
         stop = start + int(model.flex_vertnum[flex_id])
@@ -216,9 +216,9 @@ class EpisodeObjects:
             reason = "parcel_penetrates_non_table_geom"
 
         if reason is not None:
-            data.qpos[self._positions] = rollback_qpos
-            data.qvel[self._velocities] = rollback_qvel
-            data.qacc_warmstart[self._velocities] = rollback_warmstart
+            data.qpos[self._positions] = previous_qpos
+            data.qvel[self._velocities] = previous_qvel
+            data.qacc_warmstart[self._velocities] = previous_warmstart
             mujoco.mj_forward(model, data)
 
         final_vertices = np.asarray(data.flexvert_xpos[start:stop], dtype=np.float64)

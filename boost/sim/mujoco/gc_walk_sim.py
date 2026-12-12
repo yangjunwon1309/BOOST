@@ -25,6 +25,7 @@ from boost.sim.mujoco.gray_alignment import (
     select_reference,
 )
 from boost.sim.mujoco.hand_backends import Dex1Stroke
+from boost.sim.mujoco.grasp_assist import GrayGraspAssist, GrayParcelPlacementRequests
 from boost.sim.mujoco.path_dds_bridge import ARM_KD, ARM_KP
 from boost.sim.mujoco.sim_eval_v2_common import (
     BODY_Q_COLUMNS,
@@ -56,6 +57,18 @@ PHYSICS_DT = 0.002
 STEPS_PER_CYCLE = 20
 DEFAULT_ENDPOINT = "tcp://127.0.0.1:5591"
 GRAY_PARCEL_Y_STEP_M = 0.01
+GRAY_REAL_CONFIG_PATH = Path("/media/yjw/Extreme SSD/boost_eval_in_gray_v3/real_config.json")
+DEFAULT_GRAY_GRIP_CLOSE_THRESHOLD_RAD = 4.60249
+
+
+def _gray_grip_close_threshold() -> tuple[float, str]:
+    if not GRAY_REAL_CONFIG_PATH.is_file():
+        return DEFAULT_GRAY_GRIP_CLOSE_THRESHOLD_RAD, "fallback"
+    value = json.loads(GRAY_REAL_CONFIG_PATH.read_text(encoding="utf-8"))
+    theta = float(value["grip_close_threshold_rad"])
+    if not math.isfinite(theta):
+        raise ValueError("real_config grip_close_threshold_rad must be finite")
+    return theta, str(GRAY_REAL_CONFIG_PATH)
 
 
 def _joint_name(model: mujoco.MjModel, geom_id: int) -> str:
@@ -199,6 +212,12 @@ def run(args, repo_root: Path) -> int:
     table_dz = float(getattr(args, "table_dz", 0.0))
     if not math.isfinite(table_dz):
         raise ValueError("--table-dz must be finite")
+    grasp_radius = float(getattr(args, "grasp_assist_radius", 0.02))
+    grasp_window = float(getattr(args, "grasp_assist_window", 0.5))
+    if not math.isfinite(grasp_radius) or grasp_radius < 0.0:
+        raise ValueError("--grasp-assist-radius must be finite and non-negative")
+    if not math.isfinite(grasp_window) or grasp_window < 0.0:
+        raise ValueError("--grasp-assist-window must be finite and non-negative")
     if scene == "orange" and (args.gc_eval_episode is None or not 0 <= int(args.gc_eval_episode) < 16):
         raise ValueError("orange --gc-eval-episode must be in [0, 15]")
     if scene == "gray" and args.gc_eval_episode is not None:
@@ -267,6 +286,13 @@ def run(args, repo_root: Path) -> int:
                        gray_rng=np.random.default_rng(seed))
         mujoco.mj_forward(model, data)
         scene_objects = EpisodeObjects.from_current(model, data)
+        theta, theta_source = _gray_grip_close_threshold()
+        grasp_assist = GrayGraspAssist(
+            model, gray_flex_id, theta_rad=theta,
+            radius_m=grasp_radius, window_s=grasp_window,
+            enabled=getattr(args, "grasp_assist", "on") == "on",
+        )
+        parcel_placement = GrayParcelPlacementRequests()
         parcel_joint = -1
         parcel_qpos = -1
     else:
@@ -279,6 +305,9 @@ def run(args, repo_root: Path) -> int:
         data.qpos[parcel_qpos:parcel_qpos + 7] = np.r_[state.T_world_parcel[:3, 3], parcel_quat]
         mujoco.mj_forward(model, data)
         scene_objects = EpisodeObjects.from_current(model, data)
+        grasp_assist = None
+        parcel_placement = None
+        theta_source = None
     actuator_map = _actuator_by_joint(model)
     body_ids, _, _ = _joint_addresses(model, BODY_JOINTS)
     body_actuators = np.asarray([actuator_map[int(joint)] for joint in body_ids], dtype=int)
@@ -327,8 +356,8 @@ def run(args, repo_root: Path) -> int:
 
     mode = "HOLD"
     nonnormal_warning = False
+    release_f5_warned = False
     reset_objects = False
-    place_gray_aligned_requested = False
     arm_target14 = data.qpos[body_qpos][15:29].copy()
     arm_lpf14 = arm_target14.copy()
     arm_tau14 = np.zeros(14, dtype=np.float64)
@@ -379,7 +408,14 @@ def run(args, repo_root: Path) -> int:
         gray_parcel_y_moves: list[float] = []
 
         def on_key(key: int):
-            nonlocal reset_objects, place_gray_aligned_requested, nonnormal_warning
+            nonlocal reset_objects, nonnormal_warning, release_f5_warned
+            if scene == "gray" and key == glfw.KEY_F5:
+                if mode in ("NORMAL", "HOLD", "EPISODE"):
+                    parcel_placement.request(mode)
+                elif mode == "RELEASE" and not release_f5_warned:
+                    print("[GC walk sim] F5 ignored while mode=RELEASE", flush=True)
+                    release_f5_warned = True
+                return
             if scene == "gray" and mode in ("NORMAL", "HOLD"):
                 if key == glfw.KEY_J:
                     gray_parcel_y_moves.append(-GRAY_PARCEL_Y_STEP_M)
@@ -389,10 +425,7 @@ def run(args, repo_root: Path) -> int:
                     return
             if mode == "NORMAL":
                 if key == glfw.KEY_F5:
-                    if scene == "gray":
-                        place_gray_aligned_requested = True
-                    else:
-                        reset_objects = True
+                    reset_objects = True
                 else:
                     keyboard.on_key(key)
             elif not nonnormal_warning:
@@ -494,7 +527,11 @@ def run(args, repo_root: Path) -> int:
     def advance_one():
         nonlocal physics_steps
         set_control()
+        if grasp_assist is not None:
+            grasp_assist.before_substep(data, mode=mode, grip_q=right_grip_q)
         mujoco.mj_step(model, data)
+        if grasp_assist is not None:
+            grasp_assist.after_substep(data)
         physics_steps += 1
 
     def snapshot():
@@ -504,7 +541,13 @@ def run(args, repo_root: Path) -> int:
             scene=scene, gray_flex_id=gray_flex_id,
         ))
         if scene == "gray":
-            payload.update({"episode": seed, "scene": "gray"})
+            payload.update({
+                "episode": seed, "scene": "gray",
+                "parcel_place_seq": parcel_placement.sequence,
+                "parcel_place_time": parcel_placement.time_s,
+                "grasp_assist": {**grasp_assist.config(), "theta_source": theta_source},
+                **grasp_assist.snapshot(),
+            })
         else:
             payload.update({"episode": int(args.gc_eval_episode), "trial": state.trial,
                             "split": state.split, "scene": "orange"})
@@ -523,6 +566,13 @@ def run(args, repo_root: Path) -> int:
                      "contact_configuration": contact_record}
             if scene == "orange":
                 reply.update({"trial": state.trial, "split": state.split})
+            else:
+                reply["grasp_assist"] = {**grasp_assist.config(), "theta_source": theta_source}
+                reply.update({
+                    "parcel_place_seq": parcel_placement.sequence,
+                    "parcel_place_time": parcel_placement.time_s,
+                    **grasp_assist.snapshot(),
+                })
             return encode_message(reply)
         if op == "snapshot":
             return snapshot()
@@ -584,6 +634,11 @@ def run(args, repo_root: Path) -> int:
                 "nonfinger_robot_object_geom_pair": other_names,
                 "pelvis_z_min_m": z_min, "pelvis_z_max_m": z_max,
             }
+            if grasp_assist is not None:
+                body["step_stats"].update({
+                    "grasp_assist_nonpad_contact_normal_force_max_n":
+                        grasp_assist.max_nonpad_contact_force_n,
+                })
             return encode_message(body, out_arrays)
         if op == "end":
             if mode != "EPISODE":
@@ -602,6 +657,8 @@ def run(args, repo_root: Path) -> int:
                 return encode_message({"ok": False, "reason": "duration_s must be finite and positive"})
             right_grip_q = stroke.open_rad
             mode = "RELEASE"
+            if grasp_assist is not None:
+                grasp_assist.detach()
             return snapshot()
         return encode_message({"ok": False, "reason": f"unknown command {op!r}"})
 
@@ -615,6 +672,61 @@ def run(args, repo_root: Path) -> int:
                 if scene == "gray" else "F5 restores objects."
             )
             print(f"[GC walk sim] W/S/A/D/Q/R move; Space stops; {f5_message}", flush=True)
+        def process_gray_parcel_placement() -> None:
+            pelvis_position = np.asarray(data.xpos[pelvis_id], dtype=np.float64).copy()
+            pelvis_rotation = np.asarray(data.xmat[pelvis_id], dtype=np.float64).reshape(3, 3).copy()
+            target_world = pelvis_position + pelvis_rotation @ np.asarray(
+                parcel_reference["g"], dtype=np.float64,
+            )
+            pelvis_yaw = float(np.arctan2(pelvis_rotation[1, 0], pelvis_rotation[0, 0]))
+            rollback_qpos = data.qpos[scene_objects._positions].copy()
+            rollback_qvel = data.qvel[scene_objects._velocities].copy()
+            rollback_warmstart = data.qacc_warmstart[scene_objects._velocities].copy()
+
+            def rollback_parcel() -> None:
+                data.qpos[scene_objects._positions] = rollback_qpos
+                data.qvel[scene_objects._velocities] = rollback_qvel
+                data.qacc_warmstart[scene_objects._velocities] = rollback_warmstart
+                mujoco.mj_forward(model, data)
+
+            placement = parcel_placement.process(
+                mode, data,
+                lambda: scene_objects.place_gray_aligned(
+                    model, data, gray_flex_id, target_world[:2], pelvis_yaw,
+                ),
+                assist=grasp_assist, rollback=rollback_parcel,
+            )
+            if placement is None:
+                return
+            vertex_start = int(model.flex_vertadr[gray_flex_id])
+            vertex_stop = vertex_start + int(model.flex_vertnum[gray_flex_id])
+            parcel_center_world = np.asarray(
+                data.flexvert_xpos[vertex_start:vertex_stop], dtype=np.float64,
+            ).mean(axis=0)
+            parcel_center_pelvis = pelvis_rotation.T @ (parcel_center_world - pelvis_position)
+            target_error_mm = float(np.linalg.norm(
+                parcel_center_pelvis[:2] - np.asarray(parcel_reference["g"], dtype=np.float64)[:2]
+            ) * 1000.0)
+            collision_geoms = sorted({
+                name for contact in placement.get("collisions", []) for name in contact["geoms"]
+            })
+            print(
+                f"[GC walk sim] F5 (mode={mode}) parcel 재배치 "
+                f"seq={parcel_placement.sequence} t={parcel_placement.time_s:.3f}; "
+                f"ref={parcel_reference['name']} target_pelvis_xy_m="
+                f"{np.asarray(parcel_reference['g'], dtype=np.float64)[:2].round(5).tolist()} "
+                f"target_world_xyz_m={target_world.round(5).tolist()} "
+                f"parcel_target_center_world_xyz_m="
+                f"{np.asarray(placement.get('target_center_world_m', [np.nan] * 3)).round(5).tolist()} "
+                f"parcel_center_pelvis_xy_m={parcel_center_pelvis[:2].round(5).tolist()} "
+                f"target_delta_mm={target_error_mm:.3f} "
+                f"contact_check={placement.get('contact_check', 'failed')} "
+                f"placed={placement.get('placed', False)} reason={placement.get('reason')} "
+                f"collision_count={len(placement.get('collisions', []))} "
+                f"collision_geoms={collision_geoms}",
+                flush=True,
+            )
+
         sim_period = float(model.opt.timestep)
         next_tick = time.monotonic()
         next_nav = next_tick
@@ -628,44 +740,8 @@ def run(args, repo_root: Path) -> int:
                 reset_objects = False
                 scene_objects.reset(model, data)
                 print("[GC walk sim] F5 restored the parcel and object state.", flush=True)
-            if place_gray_aligned_requested and mode == "NORMAL":
-                place_gray_aligned_requested = False
-                pelvis_position = np.asarray(data.xpos[pelvis_id], dtype=np.float64).copy()
-                pelvis_rotation = np.asarray(data.xmat[pelvis_id], dtype=np.float64).reshape(3, 3).copy()
-                target_world = pelvis_position + pelvis_rotation @ np.asarray(
-                    parcel_reference["g"], dtype=np.float64,
-                )
-                pelvis_yaw = float(np.arctan2(pelvis_rotation[1, 0], pelvis_rotation[0, 0]))
-                placement = scene_objects.place_gray_aligned(
-                    model, data, gray_flex_id, target_world[:2], pelvis_yaw,
-                )
-                vertex_start = int(model.flex_vertadr[gray_flex_id])
-                vertex_stop = vertex_start + int(model.flex_vertnum[gray_flex_id])
-                parcel_center_world = np.asarray(
-                    data.flexvert_xpos[vertex_start:vertex_stop], dtype=np.float64,
-                ).mean(axis=0)
-                parcel_center_pelvis = pelvis_rotation.T @ (parcel_center_world - pelvis_position)
-                target_error_mm = float(np.linalg.norm(
-                    parcel_center_pelvis[:2] - np.asarray(parcel_reference["g"], dtype=np.float64)[:2]
-                ) * 1000.0)
-                collision_geoms = sorted({
-                    name for contact in placement["collisions"] for name in contact["geoms"]
-                })
-                print(
-                    "[GC walk sim] F5 real-aligned placement "
-                    f"ref={parcel_reference['name']} target_pelvis_xy_m="
-                    f"{np.asarray(parcel_reference['g'], dtype=np.float64)[:2].round(5).tolist()} "
-                    f"target_world_xyz_m={target_world.round(5).tolist()} "
-                    f"parcel_target_center_world_xyz_m="
-                    f"{np.asarray(placement['target_center_world_m']).round(5).tolist()} "
-                    f"parcel_center_pelvis_xy_m={parcel_center_pelvis[:2].round(5).tolist()} "
-                    f"target_delta_mm={target_error_mm:.3f} "
-                    f"contact_check={placement['contact_check']} "
-                    f"placed={placement['placed']} reason={placement['reason']} "
-                    f"collision_count={len(placement['collisions'])} "
-                    f"collision_geoms={collision_geoms}",
-                    flush=True,
-                )
+            if scene == "gray" and parcel_placement.pending and mode in ("NORMAL", "HOLD", "EPISODE"):
+                process_gray_parcel_placement()
             if scene == "gray" and viewer is not None and gray_parcel_y_moves:
                 delta_y = float(sum(gray_parcel_y_moves))
                 gray_parcel_y_moves.clear()

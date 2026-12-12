@@ -1702,6 +1702,13 @@ def write_report_v2() -> Path:
     tokens = read_json(V2_SETTINGS.tokens_dir / "summary.json")
     training = read_json(V2_SETTINGS.train_dir / "summary.json")
     checks = read_json(V2_SETTINGS.check_dir / "summary.json")
+    if training.get("gpu_peak_allocated_bytes") is None:
+        training_gpu = (f"nvidia-smi memory.used sampled max "
+                        f"{training['gpu_memory_observed_nvidia_smi_peak_mib']} MiB; "
+                        "torch allocator peak unavailable")
+    else:
+        training_gpu = (f"torch allocated {training['gpu_peak_allocated_bytes']} bytes; "
+                        f"reserved {training['gpu_peak_reserved_bytes']} bytes")
     v1 = read_json(CHECK_DIR / "summary.json")["checkpoints"]
     v1_by_step = {str(item["step"]): item for item in v1}
     if "orig" not in v1_by_step or "10000" not in v1_by_step:
@@ -1740,7 +1747,7 @@ def write_report_v2() -> Path:
              "| Stage | seconds | details |", "|---|---:|---|",
              f"| sim_views_v2 | {views['seconds']:.3f} | render {views['render_seconds']:.3f}s; {views['rendered_frame_count']} rendered |",
              f"| sim_tokens_v2 | {tokens['seconds']:.3f} | cache `{tokens['cache_path']}`; {tokens['cache_bytes']} bytes; GPU peak {tokens['gpu_peak_allocated_bytes']} bytes |",
-             f"| gc_align_v2 | {training['seconds']:.3f} | train {training['training_seconds']:.3f}s; GPU peak {training['gpu_peak_allocated_bytes']} bytes |",
+             f"| gc_align_v2 | {training['seconds']:.3f} | train {training['training_seconds']:.3f}s; GPU {training_gpu} |",
              f"| check_gc_align_v2 | {checks['seconds']:.3f} | {checks['heldout_decision_count']} held-out decisions |",
              "", "## GC checkpoint metrics", "",
              "| Checkpoint | C1 WP1 position error p50/p90 mm (phase 0,1,2) | C1 IK failure rate | C1 grip-close ratio (phase 0,1,2) | C2 sim/real h²/var | C3 sim start fraction | C3 sim | C3 real upper bound |",

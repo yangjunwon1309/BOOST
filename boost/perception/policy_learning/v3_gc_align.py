@@ -61,6 +61,7 @@ IMPLEMENTATION_ERRORS = [
 IMPLEMENTATION_ERRORS_V2: list[str] = [
     "G1 preflight initially recomputed robot FK for phase-0/phase-2 targets, which depend only on the fixed root pose; narrowed FK to phase 1 and resumed before any v2 outputs were published.",
     "G1 first reported 100% phase-0 outside-table because parcel half extents were measured from the box origin; changed v2 extents to be centered on the parcel spawn center and kept world-XY/table-frame and box-frame extents separate.",
+    "sim_tokens_v2 initially labeled its summary stage as sim_tokens; corrected the metadata and done-marker hash without rerunning token encoding.",
 ]
 
 
@@ -1110,7 +1111,7 @@ def run_sim_tokens(settings: GCAlignSettings = V1_SETTINGS) -> dict:
             diff = torch.max(torch.abs(pool(cached_tensor) - pool(recalc_tensor))).item()
         diffs.append(float(diff))
     os.replace(partial, cache_path)
-    summary = {"stage": "sim_tokens", "cache_path": str(cache_path), "shape": list(shape),
+    summary = {"stage": settings.tokens_stage, "cache_path": str(cache_path), "shape": list(shape),
                "dtype": "float16", "cache_bytes": expected,
                "used_ssd_fallback": cache_path.parent == (ANALYSIS_ROOT / f"v3_head_tokens_sim{'_v2' if settings.version == 'v2' else ''}"),
                "verification": {"frame_ids": [int(value) for value in verify_ids],

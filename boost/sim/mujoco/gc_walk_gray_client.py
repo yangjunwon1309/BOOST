@@ -71,6 +71,7 @@ TIME_ALIGN_PATH = GRAPH_ROOT / "graph/time_align.json"
 GRASP_RULE_PATH = ANALYSIS_ROOT / "grasp_rule/summary.json"
 GRAY_V3_REPORT_PATH = Path(__file__).resolve().parents[3] / "docs/reports/boost_sim_gray_v3_walk.md"
 PHASE_DIAG_OUTPUT_ROOT = ANALYSIS_ROOT / "sim_real_phase_v3"
+REGION_DIAG_OUTPUT_ROOT = ANALYSIS_ROOT / "sim_real_region_v3"
 HEAD_CAM_CALIB_PATH = V3_POLICY_ROOT / "head_cam_calib.json"
 DECISION_CYCLES = 5
 PHYSICS_STEPS_PER_CYCLE = 20
@@ -586,6 +587,7 @@ def _phase_run_with_models(*, data: dict[str, Any], model, sim_data, renderer,
         },
         "real_start_pair_r0": {
             "trial": r0_trial, "row": int(data["v1"]["row_ids"][r0_index]),
+            "global_v1_index": r0_index,
             "u": float(data["u"][r0_index]), "phase": int(data["phase"][r0_index]),
             "hand_position_distance_m": float(hand_distances.min()),
         },
@@ -600,6 +602,12 @@ def _phase_run_with_models(*, data: dict[str, Any], model, sim_data, renderer,
         },
         "align_camera_swaps": camera_swaps,
         "actions": action_metrics,
+        "sim_inputs": {
+            "wrist_feature": wrist_sim.astype(float).tolist(),
+            "proprio_normalized": proprio_normalized.astype(float).tolist(),
+            "pad_now_pelvis_m": pad_now.astype(float).tolist(),
+            "parcel_position_pelvis_m": parcel_now.astype(float).tolist(),
+        },
         "real_gc_action_checks": real_action_checks,
         "real_parcel_pose_available": False,
         "grip_close_threshold_rad": float(theta),
@@ -1562,6 +1570,17 @@ class GrayClient:
                             policy_name=self.policy_name, client=self,
                             head_cam_calib=self.head_cam_calib_request)
 
+    def diagnose_region_snapshot(self, label: str = "current") -> None:
+        if not self.is_v3 or self.v3_policy is None:
+            raise RuntimeError("diag-region is available only for BC v3 or GC v3 clients")
+        if self.active:
+            raise RuntimeError("diag-region is unavailable while a policy run is active")
+        from boost.sim.mujoco.gc_walk_gray_region import run_region_diag_only
+
+        run_region_diag_only(endpoint=self.endpoint, label=label,
+                             policy_name=self.policy_name, client=self,
+                             head_cam_calib=self.head_cam_calib_request)
+
     def _run_episode(self, yes: bool, max_cycles: int | None) -> None:
         before, arrays = self.request("snapshot")
         if not before.get("ok"):
@@ -2159,7 +2178,15 @@ def main(args) -> int:
         if args.policy not in ("bc_v3", "gc_v3"):
             raise ValueError("--diag-only requires --policy bc_v3 or gc_v3")
         diag_kind = getattr(args, "diag_kind", None)
-        if diag_kind == "phase":
+        if diag_kind == "region":
+            from boost.sim.mujoco.gc_walk_gray_region import run_region_diag_only
+
+            run_region_diag_only(
+                endpoint=args.endpoint, policy_name=args.policy,
+                label=getattr(args, "label", None) or "current",
+                head_cam_calib=getattr(args, "head_cam_calib", "auto"),
+            )
+        elif diag_kind == "phase":
             if args.calib != "mean_shift":
                 raise ValueError("--diag-kind phase uses the specified mean_shift state")
             run_phase_diag_only(
@@ -2202,6 +2229,7 @@ def main(args) -> int:
         commands = "check | run [--yes] [--max-cycles N] | release | quit"
         if client.is_v3:
             commands = ("check | diag [--label NAME] [--k 20] | diag-phase [--label NAME] | "
+                        "diag-region [--label NAME] | "
                         "run [--yes] [--max-cycles N] | release | quit")
         print(f"Commands: {commands}", flush=True)
         print("The run command has no default duration limit; type stop to end it.", flush=True)
@@ -2241,6 +2269,16 @@ def main(args) -> int:
                 parser.add_argument("--label", default="current")
                 options = parser.parse_args(command[1:])
                 client.diagnose_phase_snapshot(options.label)
+            elif command[0] == "diag-region":
+                if not client.is_v3:
+                    print("diag-region is available only for BC v3 or GC v3 clients", flush=True)
+                    continue
+                import argparse
+
+                parser = argparse.ArgumentParser(prog="diag-region", add_help=False)
+                parser.add_argument("--label", default="current")
+                options = parser.parse_args(command[1:])
+                client.diagnose_region_snapshot(options.label)
             elif command[0] == "release":
                 client.release()
             elif command[0] == "quit":

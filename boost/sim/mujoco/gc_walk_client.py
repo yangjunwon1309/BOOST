@@ -921,8 +921,8 @@ def main() -> int:
                         help="gray head-camera calibration: auto, none, or a calibration JSON path")
     parser.add_argument("--diag-only", action="store_true",
                         help="read one gray sim snapshot for v3 sim/real gap diagnostics")
-    parser.add_argument("--diag-kind", choices=("phase",), default=None,
-                        help="select the gray phase/GC zhat diagnostic; default diag-only behavior is unchanged")
+    parser.add_argument("--diag-kind", choices=("phase", "region"), default=None,
+                        help="select the gray phase or head-region diagnostic; default diag-only behavior is unchanged")
     parser.add_argument("--label", default=None, help="diagnostic sample label")
     parser.add_argument("--k", type=int, default=20, help="diagnostic real support trial count")
     args = parser.parse_args()

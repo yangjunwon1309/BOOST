@@ -62,6 +62,7 @@ IMPLEMENTATION_ERRORS_V2: list[str] = [
     "G1 preflight initially recomputed robot FK for phase-0/phase-2 targets, which depend only on the fixed root pose; narrowed FK to phase 1 and resumed before any v2 outputs were published.",
     "G1 first reported 100% phase-0 outside-table because parcel half extents were measured from the box origin; changed v2 extents to be centered on the parcel spawn center and kept world-XY/table-frame and box-frame extents separate.",
     "sim_tokens_v2 initially labeled its summary stage as sim_tokens; corrected the metadata and done-marker hash without rerunning token encoding.",
+    "gc_align_v2 attempt 1 was systemd-oomd killed after loading both 5.82 GB token caches into pinned host memory; v2 now reads both caches through read-only memmaps and gathers only each batch, preserving token values and training loss.",
 ]
 
 
@@ -1142,6 +1143,20 @@ def _gather_token_batch(storage, mode: str, frame_indices: torch.Tensor, device,
     return torch.from_numpy(np.array(values, copy=True)).to(device=device, dtype=torch.float16).to(dtype=torch.float32)
 
 
+def _open_head_tokens_memmap(path: Path, device: torch.device) -> tuple[np.ndarray, str, dict]:
+    started = time.perf_counter()
+    cache = np.load(path, mmap_mode="r", allow_pickle=False)
+    if cache.ndim != 3 or tuple(cache.shape[1:]) != (196, 768) or cache.dtype != np.float16:
+        raise PolicyLearningError(f"head token cache has invalid shape/dtype: {cache.shape}/{cache.dtype}")
+    cuda_free, cuda_total = torch.cuda.mem_get_info(device)
+    host_available = stages._mem_available_bytes()
+    info = {"mode": "memmap_fp16", "token_bytes": int(cache.nbytes),
+            "cuda_free_bytes_before": int(cuda_free), "cuda_total_bytes": int(cuda_total),
+            "mem_available_bytes_before": int(host_available), "load_seconds": time.perf_counter() - started,
+            "storage_reason": "v2 batch-gather memmap to avoid simultaneous pinned copies of real and sim tokens"}
+    return cache, "memmap_fp16", info
+
+
 def _align_lr(step: int, total_steps: int = STEPS) -> float:
     if step < 500:
         return 1e-4 * step / 500.0
@@ -1167,6 +1182,8 @@ def run_gc_align(settings: GCAlignSettings = V1_SETTINGS) -> dict:
               "lr": {"peak": 1e-4, "warmup": 500, "cosine_end": settings.steps},
               "ema": "_ema_decay(100000 + local_step)", "seed": 0,
               "checkpoints": list(settings.checkpoints)}
+    if settings.version == "v2":
+        config["token_storage"] = "read-only fp16 memmaps; batch gather to GPU"
     out_paths = [settings.train_dir / f"ema_{step}.pt" for step in settings.checkpoints] + [settings.train_dir / "summary.json"]
     started, input_sha, config_sha, done = stage_start(settings.train_stage, inputs, config, out_paths)
     if done is not None:
@@ -1192,8 +1209,12 @@ def run_gc_align(settings: GCAlignSettings = V1_SETTINGS) -> dict:
     sample_gen = torch.Generator(device=device).manual_seed(0)
     rows = stages._load_npz(ROWS, ("states", "train_mask", "row_trial", "row_ids", "trial_names", "zhat_raw", "mprev"))
     row_frame_np = np.asarray(np.load(HEAD_ROW_FRAME, mmap_mode="r", allow_pickle=False), dtype=np.int64)
-    real_storage, real_mode, real_info = stages._preload_head_tokens(real_cache_path, device)
-    sim_storage, sim_mode, sim_info = stages._preload_head_tokens(sim_cache_path, device)
+    if settings.version == "v2":
+        real_storage, real_mode, real_info = _open_head_tokens_memmap(real_cache_path, device)
+        sim_storage, sim_mode, sim_info = _open_head_tokens_memmap(sim_cache_path, device)
+    else:
+        real_storage, real_mode, real_info = stages._preload_head_tokens(real_cache_path, device)
+        sim_storage, sim_mode, sim_info = stages._preload_head_tokens(sim_cache_path, device)
     if len(row_frame_np) != len(rows["states"]) or np.any(row_frame_np < 0):
         raise PolicyLearningError("row_frame contains an invalid GC training frame")
     rendered = np.load(settings.views_dir / "rendered.npy", mmap_mode="r", allow_pickle=False)

@@ -60,6 +60,7 @@ IMPLEMENTATION_ERRORS = [
 ]
 IMPLEMENTATION_ERRORS_V2: list[str] = [
     "G1 preflight initially recomputed robot FK for phase-0/phase-2 targets, which depend only on the fixed root pose; narrowed FK to phase 1 and resumed before any v2 outputs were published.",
+    "G1 first reported 100% phase-0 outside-table because parcel half extents were measured from the box origin; changed v2 extents to be centered on the parcel spawn center and kept world-XY/table-frame and box-frame extents separate.",
 ]
 
 
@@ -826,8 +827,9 @@ def _run_sim_views_v2(settings: GCAlignSettings) -> dict:
     spawn_vertices = np.asarray(data.flexvert_xpos[start:stop], dtype=np.float64).copy()
     spawn_center = spawn_vertices.mean(axis=0)
     box_position, box_rotation, _, _ = _box_inner_bounds(model, data)
-    spawn_box = (spawn_vertices - box_position) @ box_rotation
-    parcel_half_xy = np.max(np.abs(spawn_box[:, :2]), axis=0)
+    spawn_centered_box = (spawn_vertices - spawn_center) @ box_rotation
+    parcel_half_box_xy = np.max(np.abs(spawn_centered_box[:, :2]), axis=0)
+    parcel_half_world_xy = np.max(np.abs(spawn_vertices - spawn_center)[:, :2], axis=0)
 
     # Calculate every selected frame's parcel target before initializing any renderer.
     target_by_frame: dict[int, np.ndarray] = {}
@@ -849,7 +851,7 @@ def _run_sim_views_v2(settings: GCAlignSettings) -> dict:
             fallback_trials.add(trial)
         if phase == 0:
             target = np.r_[_pelvis_xy_to_world(pelvis_position, pelvis_yaw, reference["g_tip"]), spawn_center[2]]
-            if not _table_contains_parcel(model, data, target, parcel_half_xy):
+            if not _table_contains_parcel(model, data, target, parcel_half_world_xy):
                 phase0_outside.append({"frame": int(frame), "trial": trial, "row": int(rows["row_ids"][row]),
                                        "target_world_xyz_m": target.tolist()})
             median_xy = _pelvis_xy_to_world(pelvis_position, pelvis_yaw, median_ref["g"])
@@ -868,7 +870,7 @@ def _run_sim_views_v2(settings: GCAlignSettings) -> dict:
             target = np.r_[target_xy, spawn_center[2]]
             box_position, box_rotation, lower, upper = _box_inner_bounds(model, data)
             local = box_rotation.T @ (target - box_position)
-            lower_center, upper_center = lower + parcel_half_xy, upper - parcel_half_xy
+            lower_center, upper_center = lower + parcel_half_box_xy, upper - parcel_half_box_xy
             clipped = np.clip(local[:2], lower_center, upper_center)
             phase2_clamp_distances.append(float(np.linalg.norm(clipped - local[:2])))
             local[:2] = clipped

@@ -54,7 +54,8 @@ CHECKPOINTS = (5_000, 10_000, 15_000, 20_000, 25_000)
 cv2.setNumThreads(1)
 IMPLEMENTATION_ERRORS = [
     "Before stage execution, matched GC alignment label shape to the existing 65-slot labels (64 candidates plus the existing MAP slot); no prior artifacts were modified.",
-    "sim_views first publish attempt: created the SSD contact-sheet parent before cross-filesystem publish; recovered the completed frame cache and reran only P1/statistics, without rerendering frames.",
+    "sim_views publish attempt 1: the SSD contact-sheet parent was missing; added parent creation and recovered the completed local frame cache without rerendering.",
+    "sim_views publish attempt 2: os.replace cannot cross the internal and SSD filesystems; added SSD-local temporary copy plus atomic rename and completed recovery without rerendering.",
 ]
 
 

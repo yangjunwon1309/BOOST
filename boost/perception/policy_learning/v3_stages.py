@@ -736,9 +736,11 @@ def _load_base_model(*, device: torch.device = DEVICE):
 
 def _train_v3(policy: str, *, label_dir: Path | None = None,
               output_dir: Path | None = None, stage_name: str | None = None,
-              label_done_marker: Path | None = None) -> dict:
+              label_done_marker: Path | None = None,
+              marker_root: Path | None = None) -> dict:
     if policy not in ("bc", "gc"):
         raise PolicyLearningError(f"unknown v3 policy {policy}")
+    custom_stage = stage_name is not None or output_dir is not None or marker_root is not None
     stage = stage_name or f"{policy}_v3"
     label_dir = LABEL_DIR if label_dir is None else Path(label_dir)
     output_dir = V3_ROOT / policy if output_dir is None else Path(output_dir)
@@ -755,8 +757,12 @@ def _train_v3(policy: str, *, label_dir: Path | None = None,
               "head_input": "cached Theia-base tokens (full view)",
               "augmentation": "token-grid affine crop s~U(0.85,1), uniform offset, bilinear, border",
               "flow": "same as v2; EMA applies to pool and flow"}
+    if custom_stage:
+        config["output_dir"] = str(output_dir)
+        config["marker_root"] = str(marker_root)
     outputs = [output_dir / f"ema_{step}.pt" for step in FLOW_CHECKPOINTS] + [output_dir / "summary.json"]
-    started, input_sha, config_sha, done = stage_start(stage, inputs, config, outputs)
+    started, input_sha, config_sha, done = stage_start(stage, inputs, config, outputs,
+                                                       marker_root=marker_root)
     if done is not None:
         return {"stage": stage, "skipped": True, **done["result"]}
     if not torch.cuda.is_available():
@@ -928,7 +934,8 @@ def _train_v3(policy: str, *, label_dir: Path | None = None,
         token_copy_event.synchronize()
     del token_store, pool, flow, rest_gpu, row_frame_gpu
     torch.cuda.empty_cache()
-    return finish_stage(stage, input_sha, config_sha, outputs, summary)
+    return finish_stage(stage, input_sha, config_sha, outputs, summary,
+                        marker_root=marker_root)
 
 
 def run_bc_v3() -> dict:

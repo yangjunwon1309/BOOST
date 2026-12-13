@@ -32,8 +32,9 @@ def stage_hash(paths: list[Path]) -> tuple[dict[str, str], str]:
 
 
 def validate_stage(stage: str, input_sha: str, config_sha: str,
-                   outputs: list[Path]) -> dict | None:
-    marker = V3_ROOT / f"{stage}.done.json"
+                   outputs: list[Path], *, marker_root: Path | None = None) -> dict | None:
+    marker_root = V3_ROOT if marker_root is None else Path(marker_root)
+    marker = marker_root / f"{stage}.done.json"
     if not marker.is_file():
         existing = [str(path) for path in outputs if path.exists()]
         if existing:
@@ -52,9 +53,11 @@ def validate_stage(stage: str, input_sha: str, config_sha: str,
 
 
 def finish_stage(stage: str, input_sha: str, config_sha: str,
-                 outputs: list[Path], result: dict) -> dict:
-    V3_ROOT.mkdir(parents=True, exist_ok=True)
-    write_json_once(V3_ROOT / f"{stage}.done.json", {
+                 outputs: list[Path], result: dict, *,
+                 marker_root: Path | None = None) -> dict:
+    marker_root = V3_ROOT if marker_root is None else Path(marker_root)
+    marker_root.mkdir(parents=True, exist_ok=True)
+    write_json_once(marker_root / f"{stage}.done.json", {
         "stage": stage, "input_sha256": input_sha, "config_sha256": config_sha,
         "outputs": {str(path): sha256_file(path) for path in outputs}, "result": result,
     })
@@ -69,14 +72,16 @@ def json_once(path: Path, value: object) -> None:
 
 
 def stage_start(stage: str, paths: list[Path], config: dict,
-                outputs: list[Path]) -> tuple[float, str, str, dict | None]:
+                outputs: list[Path], *,
+                marker_root: Path | None = None) -> tuple[float, str, str, dict | None]:
     import time
 
     _require_gray()
+    marker_root = V3_ROOT if marker_root is None else Path(marker_root)
     inputs, input_sha = stage_hash(paths)
     config_sha = sha256_json(config)
-    done = validate_stage(stage, input_sha, config_sha, outputs)
+    done = validate_stage(stage, input_sha, config_sha, outputs, marker_root=marker_root)
     if done is not None:
         return time.perf_counter(), input_sha, config_sha, done
-    V3_ROOT.mkdir(parents=True, exist_ok=True)
+    marker_root.mkdir(parents=True, exist_ok=True)
     return time.perf_counter(), input_sha, config_sha, None

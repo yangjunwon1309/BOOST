@@ -26,15 +26,28 @@ NODES = stages.NODES
 SPLIT = stages.SPLIT
 ALIGN_REF = V3_ROOT / "align_ref_v2.json"
 LABEL_DIR = V3_ROOT / "labels_cmd"
-LABEL_OBJ_DIR = V3_ROOT / "labels_cmd_obj"
-GC_OBJ_DIR = V3_ROOT / "gc_obj"
-CHECK_DIR = V3_ROOT / "check_gc_obj"
+SSD_ROOT = Path("/media/yjw/Extreme SSD")
+OUTPUT_ROOT = ANALYSIS_ROOT / "policy_v3_gc_obj"
+LABEL_OBJ_DIR = OUTPUT_ROOT / "labels_cmd_obj"
+GC_OBJ_DIR = OUTPUT_ROOT / "gc_obj"
+CHECK_DIR = OUTPUT_ROOT / "check_gc_obj"
 DIAG_REAL_REF = V3_ROOT / "diag/real_ref.npz"
 FIGURE_DIR = ANALYSIS_ROOT / "parcel_follow_obj"
 REPORT_PATH = Path(__file__).resolve().parents[3] / "docs/reports/boost_gray_v3_gc_obj.md"
 
 _LABEL_NAMES = ("row_index.npy", "zhat.npy", "mprev.npy", "goals.npy", "weights.npy",
                 "energy.npy", "candidate_ids.npy", "map_weights.npy", "map_slot.npy")
+
+
+def _require_ssd_output() -> None:
+    if not SSD_ROOT.is_mount():
+        raise PolicyLearningError(f"SSD is not mounted; refusing to write gc_obj outputs: {SSD_ROOT}")
+    try:
+        ANALYSIS_ROOT.resolve().relative_to(SSD_ROOT.resolve())
+    except ValueError as exc:
+        raise PolicyLearningError(
+            f"gray analysis output must be on the SSD under {SSD_ROOT}: {ANALYSIS_ROOT}") from exc
+    OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
 
 
 def _load_npz(path: Path) -> dict[str, np.ndarray]:
@@ -288,6 +301,7 @@ def _labels_cmd_obj_inputs() -> tuple[list[Path], list[Path]]:
 
 
 def run_labels_cmd_obj() -> dict:
+    _require_ssd_output()
     inputs, outputs = _labels_cmd_obj_inputs()
     config = {
         "stage": "labels_cmd_obj", "source_labels": "labels_cmd unchanged",
@@ -296,8 +310,10 @@ def run_labels_cmd_obj() -> dict:
         "alpha": "clip((t_q-t_g)/(t_b-t_g),0,1)", "apply_to": "same xyz displacement to all five waypoints; rotation and grip unchanged",
         "selection": "mean of grasp/release train-window demo row-error p50",
         "event_location_requires_event_row": True,
+        "output_root": str(OUTPUT_ROOT),
     }
-    started, input_sha, config_sha, done = stage_start("labels_cmd_obj", inputs, config, outputs)
+    started, input_sha, config_sha, done = stage_start(
+        "labels_cmd_obj", inputs, config, outputs, marker_root=OUTPUT_ROOT)
     if done is not None:
         return {"stage": "labels_cmd_obj", "skipped": True, **done["result"]}
 
@@ -425,13 +441,16 @@ def run_labels_cmd_obj() -> dict:
     if LABEL_OBJ_DIR.exists():
         raise PolicyLearningError(f"refusing to replace existing label output {LABEL_OBJ_DIR}")
     os.replace(building, LABEL_OBJ_DIR)
-    return finish_stage("labels_cmd_obj", input_sha, config_sha, outputs, summary)
+    return finish_stage("labels_cmd_obj", input_sha, config_sha, outputs, summary,
+                        marker_root=OUTPUT_ROOT)
 
 
 def run_gc_obj() -> dict:
+    _require_ssd_output()
     return stages._train_v3("gc", label_dir=LABEL_OBJ_DIR, output_dir=GC_OBJ_DIR,
                             stage_name="gc_obj",
-                            label_done_marker=V3_ROOT / "labels_cmd_obj.done.json")
+                            label_done_marker=OUTPUT_ROOT / "labels_cmd_obj.done.json",
+                            marker_root=OUTPUT_ROOT)
 
 
 def _check_window_entries(rows: dict, split: dict, align: dict) -> tuple[dict, dict]:
@@ -735,9 +754,9 @@ def _check_inputs(token_path: Path) -> tuple[list[Path], list[Path]]:
     inputs = [ROWS, CMD_FILE, CMD_NORM, NODES, SPLIT, ALIGN_REF,
               V3_ROOT / "bc/ema_100000.pt", V3_ROOT / "gc/ema_100000.pt",
               *checkpoint_paths, V3_ROOT / "bc/summary.json", V3_ROOT / "gc/summary.json",
-              V3_ROOT / "gc_obj/summary.json", V3_ROOT / "labels_cmd.done.json",
-              V3_ROOT / "labels_cmd_obj.done.json", V3_ROOT / "gc_v3.done.json",
-              V3_ROOT / "gc_obj.done.json", V3_ROOT / "bc_v3.done.json",
+              GC_OBJ_DIR / "summary.json", V3_ROOT / "labels_cmd.done.json",
+              OUTPUT_ROOT / "labels_cmd_obj.done.json", V3_ROOT / "gc_v3.done.json",
+              OUTPUT_ROOT / "gc_obj.done.json", V3_ROOT / "bc_v3.done.json",
               V3_ROOT / "check_v3/summary.json", V3_ROOT / "check_v3.done.json",
               V3_ROOT / "diag/real_ref.npz", V1_ROOT / "data/rows.npz",
               V2_ROOT / "norm.npz", stages.HEAD_ROW_FRAME, stages.HEAD_TOKENS_SUMMARY,
@@ -751,6 +770,7 @@ def _check_inputs(token_path: Path) -> tuple[list[Path], list[Path]]:
 
 
 def run_check_gc_obj() -> dict:
+    _require_ssd_output()
     token_path = stages._head_tokens_path()
     inputs, outputs = _check_inputs(token_path)
     config = {
@@ -758,9 +778,11 @@ def run_check_gc_obj() -> dict:
         "C1": "heldout decisions; legacy r+5 and corrected current r; _decision_metrics",
         "C2": "parcel_follow windows; train/held-out; axes xyz; event measured pad and demo references",
         "C3": "gc_obj checkpoint HeadTokenPool output; exact diag/real_ref key order",
-        "analysis_root": str(ANALYSIS_ROOT), "flow_sample_steps": 10,
+        "analysis_root": str(ANALYSIS_ROOT), "output_root": str(OUTPUT_ROOT),
+        "flow_sample_steps": 10,
     }
-    started, input_sha, config_sha, done = stage_start("check_gc_obj", inputs, config, outputs)
+    started, input_sha, config_sha, done = stage_start(
+        "check_gc_obj", inputs, config, outputs, marker_root=OUTPUT_ROOT)
     if done is not None:
         return {"stage": "check_gc_obj", "skipped": True, **done["result"]}
     if not torch.cuda.is_available():
@@ -814,7 +836,8 @@ def run_check_gc_obj() -> dict:
     CHECK_DIR.mkdir(parents=True, exist_ok=False)
     json_once(CHECK_DIR / "summary.json", result)
     REPORT_PATH.write_text(report, encoding="utf-8")
-    return finish_stage("check_gc_obj", input_sha, config_sha, outputs, result)
+    return finish_stage("check_gc_obj", input_sha, config_sha, outputs, result,
+                        marker_root=OUTPUT_ROOT)
 
 
 def _fmt(value, digits=4):
@@ -870,6 +893,8 @@ def _render_report(summary: dict) -> str:
     for item in train["loss_and_timing"]:
         lines.append(f"| {item['step']} | {_fmt(item['mse'], 7)} | {_fmt(item['step_seconds'], 6)} | {_fmt(item['eta_seconds'], 6)} |")
     lines += ["", f"체크포인트: {', '.join(str(step) for step in FLOW_CHECKPOINTS)}.",
+              f"산출물 경로: `{OUTPUT_ROOT}` (라벨, 체크포인트, 검사 결과, 완료 표식).",
+              f"checkpoint 경로: `{GC_OBJ_DIR}/ema_{{step}}.pt`.",
               f"단계 wall time (s): labels_cmd_obj {_fmt(label_summary['seconds'], 6)}; gc_obj {_fmt(train['seconds'], 6)}; check_gc_obj {_fmt(summary['seconds'], 6)}.",
               "", "## C1 — held-out real 행동", "",
               f"결정 행 {summary['C1']['row_count']}; phase count {summary['C1']['phase_counts']}.",
@@ -923,6 +948,7 @@ def _render_report(summary: dict) -> str:
               "", "## 부록: 수정 내역", "",
               "- `_train_v3`에 label/output/stage 경로 인자를 추가했습니다. 기본 호출의 stage 이름, config, 입력 목록, 출력 경로는 유지됩니다.",
               "- gc_obj는 기존 GC v3 training 설정과 token loading 경로를 사용하고 label directory만 전환했습니다.",
+              f"- `labels_cmd_obj`, `gc_obj`, `check_gc_obj` 산출물과 done marker는 `{OUTPUT_ROOT}`에 저장했습니다. 재사용 입력은 기존 V3_ROOT에서 읽습니다.",
               "- 해당 phase event row가 없는 trial의 측정 사건 위치를 `null`로 두도록 수정하고 결과를 재생성했습니다. 수정 전 label stage 결과는 `.r1`로 보존했습니다.", ""]
     return "\n".join(lines)
 

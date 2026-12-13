@@ -1347,9 +1347,12 @@ def _gc_abs_equivalence_check(samples: list[dict[str, Any]], norm: dict[str, np.
 class GrayClient:
     def __init__(self, endpoint: str, *, policy: str, checkpoint_path: Path,
                  calib: str, v3_bundle_path: Path = V3_BUNDLE_ROOT,
-                 output_root: Path = OUTPUT_ROOT, head_cam_calib: str = "auto"):
+                 output_root: Path = OUTPUT_ROOT, head_cam_calib: str = "auto",
+                 record_shadow: bool = False):
         if policy not in ("bc", "gc_abs", "bc_v3", "gc_v3"):
             raise ValueError("gray policy must be bc, gc_abs, bc_v3, or gc_v3")
+        if record_shadow and policy != "bc_v3":
+            raise ValueError("--record-shadow is allowed only with --policy bc_v3")
         if calib not in ("mean_shift", "raw", "hybrid"):
             raise ValueError("calib must be mean_shift, raw, or hybrid")
         torch.set_num_threads(1)
@@ -1357,6 +1360,7 @@ class GrayClient:
         if not torch.cuda.is_available():
             raise RuntimeError("gray policy inference requires CUDA")
         self.policy_name = policy
+        self.record_shadow = bool(record_shadow)
         self.head_cam_calib_request = head_cam_calib
         self.is_v3 = policy in ("bc_v3", "gc_v3")
         self.calib = calib
@@ -1512,12 +1516,13 @@ class GrayClient:
         proprio = _proprio_from_sim(self.model, self.data, self.hand, self.sim)
         return {**pooled, "proprio": proprio}
 
-    def _v3_condition(self) -> np.ndarray:
+    def _v3_condition(self) -> tuple[np.ndarray, np.ndarray]:
         if self.v3_policy is None:
             raise RuntimeError("v3 observation requested for a non-v3 policy")
         head = self.head_camera_renderer.render(self.data)
+        head_view_rgb = head_view_from_rgb(head)
         wrist = _render_rgb(self.renderer, self.data, "right_wrist_camera")
-        head_feature = self.v3_policy.head_feature_v3(head_view_from_rgb(head))
+        head_feature = self.v3_policy.head_feature_v3(head_view_rgb)
         pooled = _encode_theia_pair(self.theia, head, wrist)
         proprio = _proprio_from_sim(self.model, self.data, self.hand, self.sim)
         observation = {**pooled, "proprio": proprio}
@@ -1525,7 +1530,77 @@ class GrayClient:
         base = np.concatenate((head_feature, normalized_rest)).astype(np.float32)
         if base.shape != (220,) or not np.all(np.isfinite(base)):
             raise RuntimeError(f"gray v3 condition is invalid: shape={base.shape}")
-        return base
+        return base, head_view_rgb
+
+    def _record_shadow_sample(self, records: list[dict[str, Any]], previous,
+                              *, cycle: int, started: float, head_view_rgb: np.ndarray,
+                              rest92: np.ndarray, wp1: np.ndarray, grip_command: float,
+                              assist_attached: bool) -> tuple[np.ndarray, np.ndarray]:
+        hand_p, hand_R = self._hand_pose_pelvis()
+        if previous is None:
+            zhat = np.zeros(7, dtype=np.float32)
+            mprev = 0
+        else:
+            prev_p, prev_R = previous
+            zhat = np.r_[
+                prev_R.T @ (hand_p - prev_p),
+                Rotation.from_matrix(prev_R.T @ hand_R).as_rotvec(),
+                grip_command,
+            ].astype(np.float32)
+            mprev = 1
+        pad_world = _finger_pad_center_world(self.model, self.data)
+        parcel_world = _gray_center(self.model, self.data, self.gray_flex_id)
+        records.append({
+            "cycle": int(cycle), "sim_time": float(self.data.time - started),
+            "head_view": np.asarray(head_view_rgb, dtype=np.uint8).copy(),
+            "rest92": np.asarray(rest92, dtype=np.float32).copy(),
+            "hand_p": np.asarray(hand_p, dtype=np.float32),
+            "hand_R": np.asarray(hand_R, dtype=np.float32),
+            "zhat": zhat, "mprev": int(mprev),
+            "pad_now": _pelvis_position_from_world(self.model, self.data, pad_world).astype(np.float32),
+            "parcel": _pelvis_position_from_world(self.model, self.data, parcel_world).astype(np.float32),
+            "bc_wp1": np.asarray(wp1, dtype=np.float32).copy(),
+            "bc_grip": float(grip_command), "assist_attached": bool(assist_attached),
+        })
+        return np.asarray(hand_p, dtype=np.float64).copy(), np.asarray(hand_R, dtype=np.float64).copy()
+
+    def _save_shadow_samples(self, records: list[dict[str, Any]], *, status: str,
+                             failure: str | None) -> None:
+        arrays = {
+            "cycle": np.asarray([item["cycle"] for item in records], dtype=np.int64),
+            "sim_time": np.asarray([item["sim_time"] for item in records], dtype=np.float64),
+            "head_view": np.stack([item["head_view"] for item in records])
+            if records else np.empty((0, 192, 256, 3), dtype=np.uint8),
+            "rest92": np.stack([item["rest92"] for item in records]).astype(np.float32)
+            if records else np.empty((0, 92), dtype=np.float32),
+            "hand_p": np.stack([item["hand_p"] for item in records]).astype(np.float32)
+            if records else np.empty((0, 3), dtype=np.float32),
+            "hand_R": np.stack([item["hand_R"] for item in records]).astype(np.float32)
+            if records else np.empty((0, 3, 3), dtype=np.float32),
+            "zhat": np.stack([item["zhat"] for item in records]).astype(np.float32)
+            if records else np.empty((0, 7), dtype=np.float32),
+            "mprev": np.asarray([item["mprev"] for item in records], dtype=np.uint8),
+            "pad_now": np.stack([item["pad_now"] for item in records]).astype(np.float32)
+            if records else np.empty((0, 3), dtype=np.float32),
+            "parcel": np.stack([item["parcel"] for item in records]).astype(np.float32)
+            if records else np.empty((0, 3), dtype=np.float32),
+            "bc_wp1": np.stack([item["bc_wp1"] for item in records]).astype(np.float32)
+            if records else np.empty((0, 10), dtype=np.float32),
+            "bc_grip": np.asarray([item["bc_grip"] for item in records], dtype=np.float32),
+            "assist_attached": np.asarray([item["assist_attached"] for item in records], dtype=bool),
+        }
+        destination = self.run_dir / "shadow_inputs.npz"
+        _atomic_npz(destination, **arrays)
+        print(f"[shadow] saved {len(records)} samples to {destination} ({status}; failure={failure})",
+              flush=True)
+        try:
+            from boost.sim.mujoco.gc_shadow_report import run_shadow_report
+
+            run_shadow_report(destination.parent, shared_head_encoder=self.v3_policy.head_encoder)
+        except Exception as exc:
+            # Preserve the BC run result even if offline report dependencies or
+            # input files are unavailable; shadow_inputs.npz remains reusable.
+            print(f"[shadow] report failed after saving inputs: {type(exc).__name__}: {exc}", flush=True)
 
     def _bc_action(self, observation: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
         state = _state_from_pooled(observation, self.norm, self.calib)
@@ -1639,6 +1714,7 @@ class GrayClient:
         self.active = True
         started = float(begun["sim_time"])
         telemetry = GrayEpisodeTelemetry.from_reply(begun)
+        assist_attached_current = bool(begun.get("assist_attached", False))
         begin_pelvis_xyz = self.data.qpos[:3].astype(float).copy()
         wall_started = time.perf_counter()
         center0 = _gray_center(self.model, self.data, self.gray_flex_id)
@@ -1675,6 +1751,8 @@ class GrayClient:
         grip_raw_values: list[float] = []
         grip_sent_values: list[float] = []
         prior_hand_pose = None
+        shadow_records: list[dict[str, Any]] = []
+        shadow_previous = None
         active_arm_command = None
         cycle = 0
         stop_status = "complete"
@@ -1706,7 +1784,7 @@ class GrayClient:
                 if cycle % self.decision_interval == 0:
                     if self.is_v3:
                         decision_started = time.perf_counter()
-                        base = self._v3_condition()
+                        base, shadow_head_view = self._v3_condition()
                         q29 = _q29_from_sim(self.model, self.data).astype(np.float64)
                         if self.policy_name == "gc_v3" and prior_hand_pose is not None:
                             p_prev, R_prev = prior_hand_pose
@@ -1768,6 +1846,13 @@ class GrayClient:
                             "zhat": zhat.astype(float).tolist(), "mprev": mprev,
                             "decision_latency_ms": latency,
                         })
+                        if self.record_shadow and cycle % 5 == 0:
+                            shadow_previous = self._record_shadow_sample(
+                                shadow_records, shadow_previous, cycle=cycle, started=started,
+                                head_view_rgb=shadow_head_view, rest92=base[128:220], wp1=wp1,
+                                grip_command=grip_command,
+                                assist_attached=assist_attached_current,
+                            )
                         if self.policy_name == "gc_v3":
                             prior_hand_pose = self._hand_pose_pelvis()
                     else:
@@ -1863,6 +1948,7 @@ class GrayClient:
                         stop_status, failure = "discarded", "nan"
                         break
                     raise RuntimeError(f"gray step rejected: {reply.get('reason')}")
+                assist_attached_current = bool(reply.get("assist_attached", assist_attached_current))
                 parcel_center = _gray_center(self.model, self.data, self.gray_flex_id)
                 center0, parcel_replaced = _apply_gray_episode_reply(
                     reply, telemetry, started=started, center0=center0,
@@ -1934,6 +2020,9 @@ class GrayClient:
                     break
         except KeyboardInterrupt:
             stop_status, failure = "operator_stopped", "operator_stopped"
+        except Exception as exc:
+            stop_status, failure = "error", f"{type(exc).__name__}: {exc}"
+            raise
         finally:
             if self.active:
                 try:
@@ -1941,6 +2030,14 @@ class GrayClient:
                 except (zmq.ZMQError, OSError):
                     pass
                 self.active = False
+            if self.record_shadow:
+                try:
+                    self._save_shadow_samples(
+                        shadow_records, status=stop_status, failure=failure,
+                    )
+                except Exception as exc:
+                    print(f"[shadow] could not save/report shadow inputs: {type(exc).__name__}: {exc}",
+                          flush=True)
         if failure is None and events["success"] is None and stop_status == "complete":
             if events["grasp"] is None:
                 failure = "no_grasp"
@@ -2212,6 +2309,9 @@ def _report(root: Path, out: Path) -> None:
 
 
 def main(args) -> int:
+    record_shadow = bool(getattr(args, "record_shadow", False))
+    if record_shadow and args.policy != "bc_v3":
+        raise ValueError("--record-shadow is allowed only with --policy bc_v3")
     if getattr(args, "diag_only", False):
         if args.policy not in ("bc_v3", "gc_v3"):
             raise ValueError("--diag-only requires --policy bc_v3 or gc_v3")
@@ -2262,6 +2362,7 @@ def main(args) -> int:
         args.endpoint, policy=args.policy, checkpoint_path=checkpoint,
         calib=args.calib, v3_bundle_path=getattr(args, "v3_bundle", None) or V3_BUNDLE_ROOT,
         head_cam_calib=getattr(args, "head_cam_calib", "auto"),
+        record_shadow=record_shadow,
     )
     try:
         commands = "check | run [--yes] [--max-cycles N] | release | quit"

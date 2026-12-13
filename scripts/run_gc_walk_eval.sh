@@ -7,7 +7,7 @@ EXTRA_PYTHON="/home/yjw/.cache/boost-sim-eval-v3/site-packages"
 PIXI_ENV="/home/yjw/.cache/boost-sim-eval-v3/.pixi/envs/default/bin"
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--parcel-ref median|TRIAL] [--table-dz M] [--grasp-assist on|off] [--grasp-assist-radius M] [--grasp-assist-window S] [--camera-preview]|align-ref|align-ref-v2|align-check|table-dz-check|client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D] [--diag-only [--diag-kind phase|region] --label NAME --k 20]|report-gray|report-gap}" >&2
+  echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--parcel-ref median|TRIAL] [--table-dz M] [--grasp-assist on|off] [--grasp-assist-radius M] [--grasp-assist-window S] [--camera-preview]|align-ref|align-ref-v2|align-check|table-dz-check|client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D] [--diag-only [--diag-kind phase|region] --label NAME --k 20] [--record-shadow]|report-gray|report-gap|shadow-report --run-dir DIR}" >&2
   exit 2
 fi
 action="$1"
@@ -178,7 +178,7 @@ case "${action}" in
       fi
     done
     if (( ! policy_set )); then
-      echo "usage: $0 client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D] [--diag-only [--diag-kind phase|region] --label NAME --k 20]" >&2
+      echo "usage: $0 client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D] [--diag-only [--diag-kind phase|region] --label NAME --k 20] [--record-shadow]" >&2
       exit 2
     fi
     memory_max_bytes="$((available_kib * 1024 * 55 / 100))"
@@ -197,6 +197,20 @@ case "${action}" in
       BOOST_SIM_EVAL_MEMORY_MAX_BYTES="${memory_max_bytes}" \
       "${client_env[@]}" \
       "${PYTHON}" -m boost.sim.mujoco.gc_walk_client "${client_args[@]}"
+    ;;
+  shadow-report)
+    if [[ $# -ne 2 || "$1" != "--run-dir" || -z "$2" ]]; then
+      echo "usage: $0 shadow-report --run-dir DIR" >&2
+      exit 2
+    fi
+    memory_max_bytes="$((available_kib * 1024 * 55 / 100))"
+    systemd-run --user --scope \
+      --unit="boost-gc-shadow-report-$(date +%s)" \
+      -p "MemoryMax=${memory_max_bytes}" \
+      -p "CPUQuota=200%" \
+      env BOOST_DATASET=gray OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
+      PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${PYTHONPATH}" PATH="${PATH}" \
+      "${PYTHON}" -m boost.sim.mujoco.gc_shadow_report --run-dir "$2"
     ;;
   align-ref)
     exec env BOOST_DATASET=gray "${PYTHON}" -m boost.sim.mujoco.gray_alignment align-ref
@@ -217,7 +231,7 @@ case "${action}" in
     exec env BOOST_DATASET=gray "${PYTHON}" -m boost.sim.mujoco.gc_walk_client report-gray "$@"
     ;;
   *)
-    echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--parcel-ref median|TRIAL] [--table-dz M] [--camera-preview]|align-ref|align-ref-v2|align-check|table-dz-check|client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D] [--diag-only [--diag-kind phase|region] --label NAME --k 20]|report-gray|report-gap}" >&2
+    echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--parcel-ref median|TRIAL] [--table-dz M] [--camera-preview]|align-ref|align-ref-v2|align-check|table-dz-check|client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D] [--diag-only [--diag-kind phase|region] --label NAME --k 20] [--record-shadow]|report-gray|report-gap|shadow-report --run-dir DIR}" >&2
     exit 2
     ;;
 esac

@@ -23,6 +23,11 @@ def _payload_hashes(root: Path) -> dict[str, str]:
     }
 
 
+def _is_runtime_cache_file(relative: str) -> bool:
+    """Return whether a bundle path is Python bytecode created at import time."""
+    return "__pycache__" in Path(relative).parts
+
+
 def write_manifest(root: Path) -> None:
     payload = _payload_hashes(root)
     (root / "manifest.json").write_text(
@@ -43,16 +48,28 @@ def verify_bundle(root: str | Path) -> float:
     metadata = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
     expected = metadata.get("sha256")
     actual = _payload_hashes(root)
-    if actual != expected:
-        bad = [key for key in sorted(actual.keys() | expected.keys()) if actual.get(key) != expected.get(key)]
+    # Keep checking every stable file recorded by the bundle manifest.  Ignore
+    # Python bytecode and only unmanifested additions beneath the bundled HF
+    # module cache, which Transformers may materialize during local inference.
+    expected_stable = {key: value for key, value in expected.items()
+                       if not _is_runtime_cache_file(key)}
+    actual_stable = {key: value for key, value in actual.items()
+                     if not _is_runtime_cache_file(key)
+                     and (key in expected or not key.startswith("hf_modules_extra/"))}
+    if actual_stable != expected_stable:
+        bad = [key for key in sorted(actual_stable.keys() | expected_stable.keys())
+               if actual_stable.get(key) != expected_stable.get(key)]
         raise ValueError(f"Gray v3 bundle SHA256 mismatch: {', '.join(bad[:20])}")
     sums = {}
     for line in (root / "manifest.sha256").read_text(encoding="utf-8").splitlines():
         digest, relative = line.split("  ", 1)
         sums[relative] = digest
-    check = {**actual, "manifest.json": sha256_file(root / "manifest.json")}
-    if sums != check:
-        bad = [key for key in sorted(sums.keys() | check.keys()) if sums.get(key) != check.get(key)]
+    sums_stable = {key: value for key, value in sums.items()
+                   if not _is_runtime_cache_file(key)}
+    check = {**actual_stable, "manifest.json": sha256_file(root / "manifest.json")}
+    if sums_stable != check:
+        bad = [key for key in sorted(sums_stable.keys() | check.keys())
+               if sums_stable.get(key) != check.get(key)]
         raise ValueError(f"Gray v3 manifest.sha256 mismatch: {', '.join(bad[:20])}")
     config = json.loads((root / "real_config.json").read_text(encoding="utf-8"))
     threshold = float(config["grip_close_threshold_rad"])

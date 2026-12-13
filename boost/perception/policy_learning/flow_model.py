@@ -90,10 +90,18 @@ class ConditionalFlowVectorField(nn.Module):
 
 @torch.no_grad()
 def flow_sample(model: ConditionalFlowVectorField, condition: torch.Tensor,
-                *, steps: int = 10) -> torch.Tensor:
+                *, steps: int = 10,
+                initial: torch.Tensor | None = None) -> torch.Tensor:
     if steps < 1:
         raise ValueError("Euler step count must be positive")
-    value = torch.zeros((len(condition), model.action_dim), dtype=condition.dtype, device=condition.device)
+    shape = (len(condition), model.action_dim)
+    if initial is None:
+        value = torch.zeros(shape, dtype=condition.dtype, device=condition.device)
+    else:
+        value = torch.as_tensor(initial, dtype=condition.dtype, device=condition.device)
+        if value.shape != shape or not torch.isfinite(value).all():
+            raise ValueError(f"initial flow noise must be finite with shape {shape}, got {tuple(value.shape)}")
+        value = value.clone()
     delta = 1.0 / steps
     for index in range(steps):
         time_value = torch.full((len(condition), 1), index * delta,

@@ -921,6 +921,14 @@ def main() -> int:
                         help="gray head-camera calibration: auto, none, or a calibration JSON path")
     parser.add_argument("--record-shadow", action="store_true",
                         help="record BC v3 samples for offline GC shadow inference (gray only)")
+    parser.add_argument("--readout-every", type=int, default=1,
+                        help="emit decision readout every N 0.2 s intervals; 0 disables it")
+    parser.add_argument("--readout-noise", choices=("on", "off"), default="on",
+                        help="include eight Gaussian-initialized flow samples in decision readout")
+    parser.add_argument("--flow-noise", choices=("zero", "gauss"), default="zero",
+                        help="flow initial state for executed v3 actions")
+    parser.add_argument("--flow-seed", type=int, default=0,
+                        help="base seed for --flow-noise gauss")
     parser.add_argument("--diag-only", action="store_true",
                         help="read one gray sim snapshot for v3 sim/real gap diagnostics")
     parser.add_argument("--diag-kind", choices=("phase", "region"), default=None,
@@ -930,6 +938,11 @@ def main() -> int:
     args = parser.parse_args()
     if args.record_shadow and (args.scene != "gray" or args.policy != "bc_v3"):
         parser.error("--record-shadow requires --scene gray --policy bc_v3")
+    if args.readout_every < 0:
+        parser.error("--readout-every must be non-negative")
+    if args.scene != "gray" and (args.readout_every != 1 or args.readout_noise != "on"
+                                  or args.flow_noise != "zero"):
+        parser.error("decision readout and flow noise require --scene gray")
     if args.diag_kind is not None and not args.diag_only:
         parser.error("--diag-kind requires --diag-only")
     if not NORM_PATH.is_file():

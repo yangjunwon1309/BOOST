@@ -38,6 +38,8 @@ from boost.perception.policy_learning.ik import G1Dex1Model, RIGHT_ARM_JOINT_NAM
 from boost.perception.policy_learning.v2_absolute import transform_from_absolute
 from boost.perception.policy_learning.v2_dataset import NORM_PATH, ROWS_PATH
 from boost.perception.policy_learning.gc_v2_inference import PolicyInference, project_camera
+from boost.perception.policy_learning.v2_runtime import transform_pooled
+from boost.perception.policy_learning.decision_readout import DecisionReadout
 from boost.perception.policy_learning.v3_common import BUNDLE_ROOT as V3_BUNDLE_ROOT, V3_ROOT as V3_POLICY_ROOT
 from boost.perception.policy_learning.v3_head import head_view, head_view_from_rgb
 from boost.perception.policy_learning.gray_real_bundle_v3 import verify_bundle
@@ -1365,7 +1367,8 @@ class GrayClient:
     def __init__(self, endpoint: str, *, policy: str, checkpoint_path: Path,
                  calib: str, v3_bundle_path: Path = V3_BUNDLE_ROOT,
                  output_root: Path = OUTPUT_ROOT, head_cam_calib: str = "auto",
-                 record_shadow: bool = False):
+                 record_shadow: bool = False, readout_every: int = 1,
+                 readout_noise: bool = True, flow_noise: str = "zero", flow_seed: int = 0):
         if policy not in ("bc", "gc_abs", "bc_v3", "gc_v3"):
             raise ValueError("gray policy must be bc, gc_abs, bc_v3, or gc_v3")
         if record_shadow and policy != "bc_v3":
@@ -1378,6 +1381,14 @@ class GrayClient:
             raise RuntimeError("gray policy inference requires CUDA")
         self.policy_name = policy
         self.record_shadow = bool(record_shadow)
+        if readout_every < 0 or flow_noise not in ("zero", "gauss"):
+            raise ValueError("invalid decision readout or flow-noise option")
+        if (readout_every or flow_noise != "zero") and not policy in ("bc_v3", "gc_v3"):
+            raise ValueError("decision readout and flow noise are available only for v3 policies")
+        self.readout_every = int(readout_every)
+        self.readout_noise = bool(readout_noise)
+        self.flow_noise = flow_noise
+        self.flow_seed = int(flow_seed)
         self.head_cam_calib_request = head_cam_calib
         self.is_v3 = policy in ("bc_v3", "gc_v3")
         self.calib = calib
@@ -1453,9 +1464,13 @@ class GrayClient:
                 self.v3_policy, self.v3_bundle, self.norm, self.input_samples,
             )
             self.gc_abs_check = None
+            self.decision_readout = (DecisionReadout(
+                V3_POLICY_ROOT / "readout", self.checkpoint, policy, self.device,
+            ) if self.readout_every else None)
         else:
             self.theia = load_theia_model()
             self.policy_model = _strict_load(self.checkpoint, policy, self.device)
+            self.decision_readout = None
         if policy == "gc_abs":
             self.gc_abs_check = _gc_abs_equivalence_check(
                 self.input_samples, self.norm, calib, self.policy_model, self.device,
@@ -1492,6 +1507,12 @@ class GrayClient:
             "head_cam_calib": self.head_camera_renderer.metadata,
             "v3_startup_checks": self.v3_startup_checks,
             "grasp_rule_closed_threshold": self.grasp_threshold,
+            "decision_readout": ({
+                "enabled": bool(self.decision_readout),
+                "pack": str(V3_POLICY_ROOT / "readout") if self.decision_readout else None,
+                "every": self.readout_every, "noise": self.readout_noise,
+            }),
+            "flow_noise": {"mode": self.flow_noise, "seed": self.flow_seed},
             "gpu_preflight": {key: value for key, value in self.gpu.items()
                               if key != "baseline_kernel_lines"},
             "memory_max_bytes": memory_max,
@@ -1534,7 +1555,7 @@ class GrayClient:
         proprio = _proprio_from_sim(self.model, self.data, self.hand, self.sim)
         return {**pooled, "proprio": proprio}
 
-    def _v3_condition(self) -> tuple[np.ndarray, np.ndarray]:
+    def _v3_condition(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if self.v3_policy is None:
             raise RuntimeError("v3 observation requested for a non-v3 policy")
         head = self.head_camera_renderer.render(self.data)
@@ -1548,7 +1569,11 @@ class GrayClient:
         base = np.concatenate((head_feature, normalized_rest)).astype(np.float32)
         if base.shape != (220,) or not np.all(np.isfinite(base)):
             raise RuntimeError(f"gray v3 condition is invalid: shape={base.shape}")
-        return base, head_view_rgb
+        pooled_pair = np.stack((
+            transform_pooled(pooled["head_pooled"], "head", self.calib),
+            transform_pooled(pooled["right_wrist_pooled"], "right_wrist", self.calib),
+        )).astype(np.float32)
+        return base, head_view_rgb, pooled_pair
 
     def _record_shadow_sample(self, records: list[dict[str, Any]], previous,
                               *, cycle: int, started: float, head_view_rgb: np.ndarray,
@@ -1758,6 +1783,22 @@ class GrayClient:
         transitions = 0
         closed_cycles = 0
         decisions: list[dict[str, Any]] = []
+        readout_records: list[dict[str, Any]] = []
+        readout_file = (self.run_dir / f"readout_r{run_number:02d}.jsonl"
+                        if self.decision_readout is not None else None)
+        readout_stream = (readout_file.open("x", encoding="utf-8", buffering=1)
+                          if readout_file is not None else None)
+        readout_schedule_count = 0
+        geo_reference = None
+        if (self.decision_readout is not None
+                and int(begun.get("parcel_place_seq", 0)) > 0):
+            pelvis_id = int(mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "pelvis"))
+            pelvis_rotation = np.asarray(self.data.xmat[pelvis_id], dtype=np.float64).reshape(3, 3)
+            pelvis_position = np.asarray(self.data.xpos[pelvis_id], dtype=np.float64)
+            geo_reference = {
+                "g_ref_world": pelvis_position + pelvis_rotation @ self.decision_readout.data["g_median"],
+                "parcel_place_world": center0.copy(),
+            }
         cycle_values: dict[str, list[Any]] = {key: [] for key in (
             "sim_time", "root_qpos7", "q29", "right_arm_command7", "grip_command",
             "right_jaw_q", "gray_center_xyz", "step_stats", "parcel_place_seq",
@@ -1781,6 +1822,7 @@ class GrayClient:
         failure = None
         try:
             while True:
+                readout_pending = None
                 if self.monitor.stop_episode.is_set():
                     stop_status = "discarded"
                     failure = self.monitor.stop_reason
@@ -1806,7 +1848,7 @@ class GrayClient:
                 if cycle % self.decision_interval == 0:
                     if self.is_v3:
                         decision_started = time.perf_counter()
-                        base, shadow_head_view = self._v3_condition()
+                        base, shadow_head_view, pooled_pair = self._v3_condition()
                         q29 = _q29_from_sim(self.model, self.data).astype(np.float64)
                         if self.policy_name == "gc_v3" and prior_hand_pose is not None:
                             p_prev, R_prev = prior_hand_pose
@@ -1820,7 +1862,15 @@ class GrayClient:
                         else:
                             zhat = np.zeros(7, dtype=np.float32)
                             mprev = 0
-                        chunk = self.v3_policy.predict_v3(base, zhat, mprev)
+                        decision_index = len(decisions)
+                        if self.flow_noise == "gauss":
+                            generator = torch.Generator(device=self.device)
+                            generator.manual_seed(self.flow_seed + decision_index)
+                            initial = torch.randn((1, 50), generator=generator,
+                                                  device=self.device, dtype=torch.float32)
+                            chunk = self.v3_policy.sample_v3(base, zhat, mprev, initial=initial)
+                        else:
+                            chunk = self.v3_policy.predict_v3(base, zhat, mprev)
                         if chunk.shape != (5, 10) or not np.all(np.isfinite(chunk)):
                             raise RuntimeError(f"gray v3 action chunk is invalid: {chunk.shape}")
                         wp1 = chunk[0]
@@ -1868,6 +1918,23 @@ class GrayClient:
                             "zhat": zhat.astype(float).tolist(), "mprev": mprev,
                             "decision_latency_ms": latency,
                         })
+                        readout_boundary = (self.policy_name == "gc_v3" or cycle % 5 == 0)
+                        if self.decision_readout is not None and readout_boundary:
+                            schedule_index = readout_schedule_count
+                            readout_schedule_count += 1
+                            if schedule_index % self.readout_every == 0:
+                                hand_position, hand_rotation = self._hand_pose_pelvis()
+                                hand_pose = np.eye(4, dtype=np.float64)
+                                hand_pose[:3, :3] = hand_rotation
+                                hand_pose[:3, 3] = hand_position
+                                readout_pending = {
+                                    "decision_index": len(decisions) - 1,
+                                    "decision_number": decision_index,
+                                    "time_s": float(self.data.time - started),
+                                    "base": base.copy(), "zhat": zhat.copy(), "mprev": int(mprev),
+                                    "chunk": chunk.copy(), "hand_pose": hand_pose,
+                                    "pooled_pair": pooled_pair.copy(),
+                                }
                         if self.record_shadow and cycle % 5 == 0:
                             shadow_previous = self._record_shadow_sample(
                                 shadow_records, shadow_previous, cycle=cycle, started=started,
@@ -1978,6 +2045,89 @@ class GrayClient:
                 )
                 if parcel_replaced:
                     success_open_cycles = 0
+                    if geo_reference is None and self.decision_readout is not None:
+                        pelvis_id = int(mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "pelvis"))
+                        pelvis_rotation = np.asarray(self.data.xmat[pelvis_id], dtype=np.float64).reshape(3, 3)
+                        pelvis_position = np.asarray(self.data.xpos[pelvis_id], dtype=np.float64)
+                        g_ref_world = pelvis_position + pelvis_rotation @ self.decision_readout.data["g_median"]
+                        geo_reference = {
+                            "g_ref_world": g_ref_world,
+                            "parcel_place_world": parcel_center.copy(),
+                        }
+                if readout_pending is not None and readout_stream is not None:
+                    try:
+                        pelvis_id = int(mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "pelvis"))
+                        pelvis_rotation = np.asarray(self.data.xmat[pelvis_id], dtype=np.float64).reshape(3, 3)
+                        pelvis_position = np.asarray(self.data.xpos[pelvis_id], dtype=np.float64)
+                        pad_world = _finger_pad_center_world(self.model, self.data)
+                        pad_pelvis = pelvis_rotation.T @ (pad_world - pelvis_position)
+                        parcel_pelvis = pelvis_rotation.T @ (parcel_center - pelvis_position)
+                        d_vector = pad_pelvis - parcel_pelvis
+                        geo_close = None
+                        if geo_reference is not None:
+                            reference_world = (geo_reference["g_ref_world"]
+                                               + parcel_center - geo_reference["parcel_place_world"])
+                            pad_relative = pelvis_rotation.T @ (pad_world - reference_world)
+                            geo_close = self.decision_readout.geo_close(pad_relative)
+
+                        noise_sampler = None
+                        if self.readout_noise:
+                            def noise_sampler(seed: int, count: int) -> np.ndarray:
+                                generator = torch.Generator(device=self.device)
+                                generator.manual_seed(int(seed))
+                                initial = torch.randn((count, 50), generator=generator,
+                                                      device=self.device, dtype=torch.float32)
+                                states = np.repeat(readout_pending["base"][None, :], count, axis=0)
+                                previous = np.repeat(readout_pending["zhat"][None, :], count, axis=0)
+                                valid = np.full(count, readout_pending["mprev"], dtype=np.float32)
+                                return self.v3_policy.sample_v3(
+                                    states, previous, valid, initial=initial,
+                                )
+
+                        readout_value, readout_line = self.decision_readout.step(
+                            t_s=readout_pending["time_s"],
+                            action_chunk=readout_pending["chunk"],
+                            current_hand_pose=readout_pending["hand_pose"],
+                            h=readout_pending["base"][:128],
+                            pooled_pair=readout_pending["pooled_pair"],
+                            noise_sampler=noise_sampler,
+                        )
+                        readout_value.update({
+                            "d_parcel": {
+                                "distance_mm": float(np.linalg.norm(d_vector) * 1000.0),
+                                "height_delta_mm": float(d_vector[2] * 1000.0),
+                            },
+                            "assist_attached": assist_attached_current,
+                            "geo_close": geo_close,
+                        })
+                        if geo_close is None:
+                            geo_text = "기준 없음"
+                        else:
+                            geo_text = (f"{100 * geo_close['close_wp0_ratio']:.0f}%/"
+                                        f"{100 * geo_close['close_wp1_ratio']:.0f}% "
+                                        f"d={geo_close['nearest_distance_mm']:.1f}mm")
+                        readout_line += (
+                            f" | d_parcel={readout_value['d_parcel']['distance_mm']:.1f}mm "
+                            f"Δz={readout_value['d_parcel']['height_delta_mm']:+.1f}mm "
+                            f"assist={'on' if assist_attached_current else 'off'} geo_close={geo_text}"
+                        )
+                        readout_value["console_line"] = readout_line
+                        readout_value["decision_number"] = readout_pending["decision_number"]
+                        decisions[readout_pending["decision_index"]]["readout"] = readout_value
+                        readout_records.append(readout_value)
+                        readout_stream.write(json.dumps(readout_value, ensure_ascii=False,
+                                                        allow_nan=False) + "\n")
+                        print(readout_line, flush=True)
+                    except Exception as exc:
+                        readout_failure = {
+                            "decision_number": readout_pending["decision_number"],
+                            "time_s": readout_pending["time_s"],
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                        decisions[readout_pending["decision_index"]]["readout_error"] = readout_failure["error"]
+                        readout_stream.write(json.dumps(readout_failure, ensure_ascii=False,
+                                                        allow_nan=False) + "\n")
+                        print(f"[decision readout] {readout_failure['error']}", flush=True)
                 stats = reply.get("step_stats", {})
                 if closed:
                     finger_contacts_max = max(finger_contacts_max, int(
@@ -2046,6 +2196,8 @@ class GrayClient:
             stop_status, failure = "error", f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            if readout_stream is not None:
+                readout_stream.close()
             if self.active:
                 try:
                     self.request("end")
@@ -2065,6 +2217,81 @@ class GrayClient:
                 failure = "no_grasp"
             elif events["transport"] is None:
                 failure = "no_transport"
+        readout_summary = None
+        if readout_records:
+            def maximum_record(path: tuple[str, ...]) -> dict | None:
+                selected = []
+                for record in readout_records:
+                    value: Any = record
+                    for key in path:
+                        if not isinstance(value, dict):
+                            value = None
+                            break
+                        value = value.get(key)
+                    if value is not None and np.isfinite(float(value)):
+                        selected.append((float(value), record))
+                if not selected:
+                    return None
+                value, record = max(selected, key=lambda item: item[0])
+                return {"value": value, "time_s": record["t_s"],
+                        "console_line": record["console_line"]}
+
+            closest = min(readout_records, key=lambda item: item["d_parcel"]["distance_mm"])
+            theta = float(self.decision_readout.data["theta"])
+            first_planned_close = next((item for item in readout_records if item["close_k"] >= 0), None)
+            first_chunk0_close = next((item for item in readout_records
+                                       if item["wp_grip"][0] < theta), None)
+            delayed = sum(1 for item in readout_records if 1 <= item["close_k"] <= 4)
+            deterministic_open_with_noise_close = sum(
+                1 for item in readout_records
+                if item["noise_close"] is not None
+                and item["noise_close"]["closed_count"] > 0
+                and item["wp_grip"][0] >= theta
+            )
+            geo_ready_but_open = sum(
+                1 for item in readout_records
+                if item["geo_close"] is not None
+                and item["geo_close"]["close_wp0_ratio"] >= 0.5
+                and item["wp_grip"][0] >= theta
+            )
+            geo_far = sum(
+                1 for item in readout_records
+                if item["geo_close"] is not None
+                and item["geo_close"]["close_wp0_ratio"] < 0.2
+            )
+            interpretations = []
+            if geo_ready_but_open:
+                interpretations.append("잡기 위치인데 정책이 닫지 않음(입력 인식)")
+            if geo_far:
+                interpretations.append("아직 시연이 닫던 위치까지 오지 않음")
+            if delayed and first_chunk0_close is None:
+                interpretations.append("닫기를 계획만 하고 미룸")
+            if deterministic_open_with_noise_close:
+                interpretations.append("섞인 분포에서 결정적 샘플이 중간값을 냄")
+            readout_summary = {
+                "count": len(readout_records),
+                "jsonl": str(readout_file),
+                "minimum_d_parcel": {
+                    "distance_mm": closest["d_parcel"]["distance_mm"],
+                    "time_s": closest["t_s"], "console_line": closest["console_line"],
+                },
+                "demo_close_max": {
+                    name: maximum_record(("demo_close", name)) for name in
+                    ("now_wp0_ratio", "now_wp1_ratio")
+                } | {"target_wp0_ratio": maximum_record(("target_graph", "close_wp0_ratio"))},
+                "geo_close_max": {
+                    name: maximum_record(("geo_close", name)) for name in
+                    ("close_wp0_ratio", "close_wp1_ratio")
+                },
+                "noise_close_max": maximum_record(("noise_close", "closed_count")),
+                "first_close_k_time_s": None if first_planned_close is None else first_planned_close["t_s"],
+                "first_chunk0_close_time_s": None if first_chunk0_close is None else first_chunk0_close["t_s"],
+                "close_at_waypoint_1_to_4_count": delayed,
+                "geo_ready_but_chunk0_open_count": geo_ready_but_open,
+                "geo_below_20_percent_count": geo_far,
+                "noise_closed_but_deterministic_chunk0_open_count": deterministic_open_with_noise_close,
+                "fixed_readings": interpretations,
+            }
         result = {
             "stage": "gray_policy_walk", "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "scene": "gray", "policy": self.policy_name,
@@ -2124,6 +2351,7 @@ class GrayClient:
             if self.policy_name in ("gc_abs", "gc_v3") else None,
             "gc_decision_count": len(decisions),
             "decision_count": len(decisions),
+            "decision_readout": readout_summary,
             "begin_pelvis_xyz_m": begin_pelvis_xyz.tolist(),
             "begin_contacts": _contact_names(before, arrays),
             "wall_time_s": float(time.perf_counter() - wall_started),
@@ -2385,6 +2613,9 @@ def main(args) -> int:
         calib=args.calib, v3_bundle_path=getattr(args, "v3_bundle", None) or V3_BUNDLE_ROOT,
         head_cam_calib=getattr(args, "head_cam_calib", "auto"),
         record_shadow=record_shadow,
+        readout_every=(args.readout_every if args.policy in ("bc_v3", "gc_v3") else 0),
+        readout_noise=(args.readout_noise == "on"),
+        flow_noise=args.flow_noise, flow_seed=args.flow_seed,
     )
     try:
         commands = "check | run [--yes] [--max-cycles N] | release | quit"

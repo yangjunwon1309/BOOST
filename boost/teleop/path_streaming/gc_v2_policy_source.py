@@ -16,6 +16,7 @@ import time
 import cv2
 import lcm
 import numpy as np
+import torch
 from scipy.spatial.transform import Rotation
 import zmq
 
@@ -23,12 +24,15 @@ from boost.io.path_transport.g1_direct_protocol import (
     ROBOT_STATE_CHANNEL, unpack_robot_state, validate_arm_smoothing_tau,
 )
 from boost.io.teleimager_config import load_teleimager_config
-from boost.perception.image_graph_theia_t.embedding import _prepare_image
+from boost.perception.image_graph_theia_t.embedding import _forward_batch, _prepare_image, _read_image_index, _safe_image_path
 from boost.perception.policy_learning.gc_v2_inference import PolicyInference
+from boost.perception.policy_learning.decision_readout import DecisionReadout
 from boost.perception.policy_learning.gray_real_bundle import verify_bundle
 from boost.perception.policy_learning.gray_real_bundle_v3 import verify_bundle as verify_bundle_v3
 from boost.perception.policy_learning.ik import G1Dex1Model
-from boost.perception.policy_learning.v2_absolute import transform_from_absolute
+from boost.perception.policy_learning.v2_absolute import (
+    absolute_pose_errors, rotation6_to_matrix, transform_from_absolute,
+)
 from boost.perception.policy_learning.v3_head import head_view_bgr
 from .gc_v2_control import (
     CONFIG, LEFT, MOTION_PROFILES, PLAN_SCHEMA, RAW_TIMEOUT_NS, RIGHT, ROOT, URDF, config_id, load_config,
@@ -408,6 +412,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         last_path_status = None
         last_session = None
         session_began_ns = 0
+        readout_clock_start_ns = time.monotonic_ns()
         seq = attempts = 0
         next_decision_ns = 0
         latest_error = None
@@ -420,6 +425,10 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         ready_until_ns = 0
         last_sensor_fault_ns = 0
         dex1_summary = ""
+        readout_engine = getattr(args, "decision_readout", None)
+        readout_every = int(args.readout_every) if readout_engine is not None else 0
+        readout_slow_count = 0
+        next_readout_ns = 0
         while True:
             next_tick += TICK_NS
             if feedback_socket is not None:
@@ -552,8 +561,9 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     grip = float(action[0, 9] if inference.is_v3 else action[-1])
                     grip_fields = ({"grip_rad": grip, "right_grip": grip < args.grip_threshold}
                                    if raw else {"grip_rad": float(np.clip(grip, 0, 5.4))})
-                    log({
-                        "type": "decision", "obs_ns": obs, "session": session, "policy": inference.policy,
+                    decision_record = {
+                        "type": "decision", "decision_index": attempts,
+                        "obs_ns": obs, "session": session, "policy": inference.policy,
                         "sequences": sequences, "camera_age_ms": ages, "camera_skew_ms": skew,
                         "input_age_ms": input_ages,
                         "g1_q": robot.q.tolist(), "grip_q_dq": hand, "applied_grip_rad": applied_grip,
@@ -564,11 +574,13 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         "plan_q": points.tolist(), "path_grip": feedback["grip"] if feedback else None,
                         "eligible": bool(eligible),
                         **grip_fields,
-                    })
+                    }
                     attempts += 1
                     if raw and not eligible:
+                        log(decision_record)
                         raise ValueError(f"decision deadline exceeded ({elapsed_ms:.1f} ms)")
                     if session and not eligible:
+                        log(decision_record)
                         raise ValueError("IK, joint margin or inference deadline rejected the plan")
                     if eligible:
                         ready_until_ns = obs + int(cfg["decision_deadline_ms"] * 1e6)
@@ -578,8 +590,10 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         _, sensor_error, last_invalid_ns = observations.latest()
                         if not raw and last_invalid_ns >= session_began_ns and last_invalid_ns > last_sensor_fault_ns:
                             last_sensor_fault_ns = last_invalid_ns
+                            log(decision_record)
                             raise ValueError(str(sensor_error or "observation lost during inference"))
                         if sensor_error:
+                            log(decision_record)
                             raise sensor_error
                         seq += 1
                         send(publisher, {
@@ -591,6 +605,67 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                             **({"arm_smoothing_tau": args.arm_smoothing_tau} if args.arm_smoothing_tau is not None else {}),
                             **ik_fields,
                         })
+                    # Record the command after it is offered to PATH.  The
+                    # readout is deliberately computed afterward and emitted
+                    # as a linked decision_readout event by decision_index.
+                    log(decision_record)
+                    if (readout_engine is not None and readout_every > 0
+                            and inference.is_v3 and obs >= next_readout_ns):
+                        readout_started = time.perf_counter()
+                        try:
+                            head_bgr = frames[0].bgr
+                            if args.head_rotation == 180:
+                                head_bgr = cv2.rotate(head_bgr, cv2.ROTATE_180)
+                            head_tiny = _prepare_image(head_bgr, "head")
+                            wrist_tiny = _prepare_image(frames[1].bgr, "right_wrist")
+                            if head_tiny is None or wrist_tiny is None:
+                                raise ValueError("invalid head/right-wrist image dimensions for readout")
+                            pooled_pair = _forward_batch(inference.encoder, [head_tiny, wrist_tiny])
+                            noise_sampler = None
+                            if args.readout_noise == "on":
+                                def noise_sampler(seed: int, count: int) -> np.ndarray:
+                                    generator = torch.Generator(device=inference.device)
+                                    generator.manual_seed(int(seed))
+                                    initial = torch.randn((count, 50), generator=generator,
+                                                          device=inference.device, dtype=torch.float32)
+                                    states = np.repeat(state[None, :], count, axis=0)
+                                    previous_batch = np.repeat(previous[None, :], count, axis=0)
+                                    valid_batch = np.full(count, float(bool(valid)), dtype=np.float32)
+                                    return inference.sample_v3(
+                                        states, previous_batch, valid_batch, initial=initial,
+                                    )
+
+                            value, _line = readout_engine.step(
+                                t_s=float((obs - readout_clock_start_ns) / 1e9),
+                                action_chunk=action, current_hand_pose=ee,
+                                h=state[:128], pooled_pair=pooled_pair,
+                                noise_sampler=noise_sampler,
+                            )
+                            value["readout_ms"] = (time.perf_counter() - readout_started) * 1000.0
+                            line = readout_engine.format_line(value)
+                            log({"type": "decision_readout", "decision_index": decision_record["decision_index"],
+                                 "obs_ns": obs, "readout": value})
+                            print(line, flush=True)
+                            if value["readout_ms"] > 80.0:
+                                readout_slow_count += 1
+                            else:
+                                readout_slow_count = 0
+                            if readout_slow_count >= 5:
+                                readout_every *= 2
+                                readout_slow_count = 0
+                                print(f"[decision readout] readout_ms exceeded 80 ms five times; "
+                                      f"readout-every increased to {readout_every}", flush=True)
+                                log({"type": "readout_rate_limited", "obs_ns": obs,
+                                     "readout_every": readout_every,
+                                     "threshold_ms": 80.0, "consecutive_count": 5})
+                            next_readout_ns = obs + 200_000_000 * readout_every
+                        except Exception as exc:
+                            readout_error = f"{type(exc).__name__}: {exc}"
+                            log({"type": "decision_readout_error",
+                                 "decision_index": decision_record["decision_index"],
+                                 "obs_ns": obs, "error": readout_error})
+                            print(f"[decision readout] {readout_error}", flush=True)
+                            next_readout_ns = obs + 200_000_000 * readout_every
                     latest_error = None
                 if publisher is not None and session is None and time.monotonic_ns() <= ready_until_ns:
                     send(publisher, {
@@ -783,6 +858,120 @@ def verify_recorded_v3(args, inference, log_dir):
         raise SystemExit("Gray v3 recorded input equivalence failed")
 
 
+def run_readout_selftest(args, inference, readout: DecisionReadout) -> dict:
+    """Run the shared readout on the four bundled identity observations only."""
+    identity = json.loads((args.input / "identity.json").read_text(encoding="utf-8"))
+    if len(identity.get("rows", [])) != 4:
+        raise ValueError("Gray v3 readout selftest needs exactly four identity rows")
+    data_root_candidates = []
+    if os.environ.get("BOOST_GRAY_DATA_ROOT"):
+        data_root_candidates.append(Path(os.environ["BOOST_GRAY_DATA_ROOT"]))
+    data_root_candidates.extend((
+        DATA_ROOT / "box_parcel_gray",
+        Path("/media/yjw/Extreme SSD/box_parcel_gray"),
+        Path("/home/yjw/data/boost/box_parcel_gray"),
+    ))
+    data_root = next((path for path in data_root_candidates if path.is_dir()), None)
+    if data_root is None:
+        raise FileNotFoundError("gray dataset is missing for readout selftest; set BOOST_GRAY_DATA_ROOT")
+    with np.load(readout.root / "common.npz", allow_pickle=False) as saved:
+        common = {key: saved[key].copy() for key in saved.files}
+    trial_names = common["trial_names"].astype(str)
+    row_lookup = {
+        (str(trial_names[int(trial)]), int(row_id)): index
+        for index, (trial, row_id) in enumerate(zip(common["trial"], common["row_id"], strict=True))
+    }
+    elapsed_values = []
+    rows_result = []
+    jpegtran = shutil.which("jpegtran") or str(
+        args.input / "preflight_tools/local/usr/bin/jpegtran"
+    )
+    for identity_row in identity["rows"]:
+        trial_name = str(identity_row["trial"])
+        row_id = int(identity_row["source_row"])
+        index = row_lookup.get((trial_name, row_id))
+        if index is None:
+            # Older identity manifests store the policy row index in global_row.
+            index = int(identity_row["global_row"])
+        trial_dir = data_root / trial_name
+        image_entries = _read_image_index(trial_dir / "images_index.csv")
+        prepared = {}
+        for camera in ("head", "right_wrist"):
+            sequence = int(identity_row["exact_training_sequences"][camera])
+            entry = next(item for item in image_entries[camera]
+                         if int(item["frame_sequence"]) == sequence)
+            image_path = _safe_image_path(trial_dir, entry["image_file"])
+            payload = image_path.read_bytes()
+            expected = identity_row["training_image_sha256"][camera]
+            if hashlib.sha256(payload).hexdigest() != expected and camera == "head":
+                rotated = subprocess.check_output([
+                    jpegtran, "-rotate", "180", "-perfect", "-copy", "all", str(image_path),
+                ])
+                if hashlib.sha256(rotated).hexdigest() == expected:
+                    payload = rotated
+            if hashlib.sha256(payload).hexdigest() != expected:
+                raise ValueError(f"readout selftest image hash mismatch: {trial_name}/{camera}/{sequence}")
+            decoded = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if decoded is None:
+                raise ValueError(f"readout selftest image decode failed: {trial_name}/{camera}/{sequence}")
+            prepared[camera] = decoded
+
+        head_view_rgb = head_view_bgr(prepared["head"])
+        wrist_rgb = _prepare_image(prepared["right_wrist"], "right_wrist")
+        head_tiny = _prepare_image(prepared["head"], "head")
+        if wrist_rgb is None or head_tiny is None:
+            raise ValueError(f"readout selftest image dimensions differ: {trial_name}/{row_id}")
+        state_features = inference.encode_v3(head_view_rgb, wrist_rgb)
+        proprio = np.asarray(identity_row["reference"]["proprio"], dtype=np.float32)
+        state = inference.state(state_features, proprio)
+        previous = np.asarray(identity_row["reference"]["previous"], dtype=np.float32)
+        valid = bool(identity_row["reference"]["valid"])
+        action = inference.predict_v3(state, previous, valid)
+        pooled = _forward_batch(inference.encoder, [head_tiny, wrist_rgb]).astype(np.float32)
+        pose = np.eye(4, dtype=np.float64)
+        pose[:3, :3] = rotation6_to_matrix(proprio[22:28])
+        pose[:3, 3] = proprio[19:22]
+
+        noise_sampler = None
+        if args.readout_noise == "on":
+            def noise_sampler(seed: int, count: int) -> np.ndarray:
+                generator = torch.Generator(device=inference.device)
+                generator.manual_seed(int(seed))
+                initial = torch.randn((count, 50), generator=generator,
+                                      device=inference.device, dtype=torch.float32)
+                return inference.sample_v3(
+                    np.repeat(state[None, :], count, axis=0),
+                    np.repeat(previous[None, :], count, axis=0),
+                    np.full(count, float(valid), dtype=np.float32), initial=initial,
+                )
+
+        trial_id = int(common["trial"][index])
+        trial_rows = np.flatnonzero(common["trial"] == trial_id)
+        start_ns = int(np.min(common["time_ns"][trial_rows]))
+        t_s = float((int(common["time_ns"][index]) - start_ns) / 1e9)
+        started = time.perf_counter()
+        result, _ = readout.step(
+            t_s=t_s, action_chunk=action, current_hand_pose=pose,
+            h=state[:128], pooled_pair=pooled, noise_sampler=noise_sampler,
+            exclude_trial=trial_name,
+        )
+        result["readout_ms"] = (time.perf_counter() - started) * 1000.0
+        print(readout.format_line(result), flush=True)
+        elapsed_values.append(float(result["readout_ms"]))
+        rows_result.append({"trial": trial_name, "row_id": row_id,
+                            "readout_ms": result["readout_ms"],
+                            "now_graph_u_p50": result["now_graph"]["u_p50"],
+                            "demo_close": result["demo_close"],
+                            "target_close_wp0_ratio": result["target_graph"]["close_wp0_ratio"]})
+    summary = {
+        "passed": True, "rows": rows_result,
+        "readout_ms_p50": float(np.percentile(elapsed_values, 50)),
+        "readout_ms_p90": float(np.percentile(elapsed_values, 90)),
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", choices=("gc", "bc", "gc_abs", "bc_v3", "gc_v3"), default="gc")
@@ -803,6 +992,14 @@ def main():
     parser.add_argument("--dds-interface", default=os.environ.get("DEX1_DDS_INTERFACE", "eth0"))
     parser.add_argument("--head-rotation", type=int, choices=(0, 180),
                         help="Additional whole-frame rotation before the training crop")
+    parser.add_argument("--readout-dir", type=Path,
+                        help="shared decision-readout pack directory (defaults beside --input)")
+    parser.add_argument("--readout-every", type=int, default=1,
+                        help="emit decision readout every N 0.2 s intervals; 0 disables it")
+    parser.add_argument("--readout-noise", choices=("on", "off"), default="on",
+                        help="include eight Gaussian-initialized flow samples in decision readout")
+    parser.add_argument("--readout-selftest", action="store_true",
+                        help="run the shared readout on the four bundled identity rows and exit")
     parser.add_argument("--log-dir", type=Path)
     parser.add_argument("--publish", action="store_true", help="Offer plans to a separately armed PATH terminal")
     parser.add_argument("--max-decisions", type=int)
@@ -810,7 +1007,13 @@ def main():
     offline.add_argument("--check-artifacts", action="store_true", help="Load and run the checkpoint without live subscriptions")
     offline.add_argument("--verify-recorded", type=Path, help="Recompute archived observations listed in identity.json")
     args = parser.parse_args()
-    offline_mode = args.check_artifacts or args.verify_recorded is not None
+    if args.readout_every < 0:
+        parser.error("--readout-every must be non-negative")
+    offline_mode = args.check_artifacts or args.verify_recorded is not None or args.readout_selftest
+    if args.readout_selftest and (args.dataset != "gray" or args.policy not in ("bc_v3", "gc_v3")):
+        parser.error("--readout-selftest requires --dataset gray and a v3 policy")
+    if args.readout_selftest and (args.check_artifacts or args.verify_recorded is not None):
+        parser.error("--readout-selftest cannot be combined with another offline check")
     if args.arm_smoothing_tau is not None and (args.motion_profile != "raw" or offline_mode):
         parser.error("--arm-smoothing-tau requires live or shadow --motion-profile raw")
     if not offline_mode and args.head_rotation is None:
@@ -828,6 +1031,25 @@ def main():
         head_encoder = args.input / "models/theia-base"
     inference = PolicyInference(args.input, args.encoder, args.ckpt, args.policy,
                                 head_encoder_dir=head_encoder)
+    readout_dir_was_explicit = args.readout_dir is not None
+    if args.readout_dir is None:
+        args.readout_dir = args.input.expanduser().resolve().parent / "boost_gray_v3_extra/readout"
+    args.readout_dir = args.readout_dir.expanduser().resolve()
+    args.decision_readout = None
+    needs_readout = args.readout_selftest or (inference.is_v3 and args.readout_every > 0
+                                              and not offline_mode)
+    if needs_readout:
+        if not (args.readout_dir / "manifest.json").is_file():
+            if args.readout_selftest or readout_dir_was_explicit:
+                raise FileNotFoundError(f"decision readout pack is missing: {args.readout_dir}")
+            print(f"[decision readout] disabled; pack is missing: {args.readout_dir}", flush=True)
+        else:
+            args.decision_readout = DecisionReadout(
+                args.readout_dir, inference.checkpoint, args.policy, inference.device,
+            )
+    if args.readout_selftest:
+        run_readout_selftest(args, inference, args.decision_readout)
+        return
     kin = G1Dex1Model()
     workspace = make_workspace(kin, cfg, args.publish)
     log_dir = args.log_dir or DATA_ROOT / "gc_v2_real" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -840,6 +1062,11 @@ def main():
         "grip_close_threshold_rad": args.grip_threshold,
         "checkpoint": str(inference.checkpoint), "hashes": inference.hashes, "config": cfg,
         "head_rotation": args.head_rotation, "publish": args.publish, "calib_mode": "raw",
+        "decision_readout": {
+            "enabled": args.decision_readout is not None,
+            "directory": str(args.readout_dir) if args.decision_readout is not None else None,
+            "every": args.readout_every, "noise": args.readout_noise,
+        },
     }, indent=2) + "\n")
     print(f"[GC] log={log_dir}", flush=True)
     if args.verify_recorded:

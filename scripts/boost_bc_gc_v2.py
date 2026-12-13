@@ -19,7 +19,8 @@ def main() -> int:
                                            "head_tokens", "bc_v3", "gc_v3", "check_v3", "bundle_v3",
                                            "sim_views", "sim_tokens", "gc_align", "check_gc_align",
                                            "sim_views_v2", "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2",
-                                           "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj"))
+                                           "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj",
+                                           "readout_pack"))
     args = parser.parse_args()
     from boost.perception.dataset_config import BOOST_DATASET
     if BOOST_DATASET == "gray" and args.stage in ("labels", "gc", "sim_eval"):
@@ -30,7 +31,8 @@ def main() -> int:
                                                   "head_tokens", "bc_v3", "gc_v3", "check_v3", "bundle_v3",
                                                   "sim_views", "sim_tokens", "gc_align", "check_gc_align",
                                                   "sim_views_v2", "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2",
-                                                  "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj"):
+                                                  "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj",
+                                                  "readout_pack"):
         parser.error(f"stage {args.stage!r} is only available for BOOST_DATASET=gray")
     if args.stage == "state":
         from boost.perception.policy_learning.v2_dataset import run_v2_state
@@ -76,6 +78,9 @@ def main() -> int:
         else:
             from boost.perception.policy_learning.v2_sim_eval import run_sim_proxy_evaluation
             result = run_sim_proxy_evaluation()
+    elif args.stage == "readout_pack":
+        from boost.perception.policy_learning.readout_pack import run_readout_pack
+        result = run_readout_pack()
     elif args.stage in ("cmd_targets", "head_cache", "theia_base", "labels_cmd",
                         "head_tokens", "bc_v3", "gc_v3", "check_v3", "bundle_v3",
                         "sim_views", "sim_tokens", "gc_align", "check_gc_align",

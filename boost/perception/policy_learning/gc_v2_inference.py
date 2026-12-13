@@ -188,9 +188,12 @@ class PolicyInference:
         self.norm["cmd_mean"] = self.norm_cmd["cmd_mean"]
         self.norm["cmd_std"] = self.norm_cmd["cmd_std"]
 
-        # Use the bundle's copied dynamic-module/HF caches when present.
-        hub_cache = input_dir / "hf_cache_extra"
-        modules_cache = input_dir / "hf_modules_extra"
+        # A caller-provided cache takes precedence so inference never writes
+        # generated HF metadata or bytecode into a read-only input bundle.
+        hub_override = os.environ.get("HF_HUB_CACHE")
+        modules_override = os.environ.get("HF_MODULES_CACHE")
+        hub_cache = Path(hub_override) if hub_override else input_dir / "hf_cache_extra"
+        modules_cache = Path(modules_override) if modules_override else input_dir / "hf_modules_extra"
         thor_hf = Path("/home/url/data/boost/theia_sim_real_check")
         if not hub_cache.is_dir():
             hub_cache = HF_HUB_CACHE if HF_HUB_CACHE.is_dir() else thor_hf / "hf_cache"
@@ -295,27 +298,42 @@ class PolicyInference:
             condition = gc_condition(condition, previous[None], [valid], self.norm)
         return sample_flow(self.model, condition, self.norm, self.device, self.prefix)[0]
 
-    def predict_v3(self, state, previous, valid):
+    def sample_v3(self, state, previous, valid, initial=None):
         if not self.is_v3:
-            raise RuntimeError("predict_v3 is available only for v3 policies")
+            raise RuntimeError("sample_v3 is available only for v3 policies")
         base = np.asarray(state, dtype=np.float32)
-        if base.shape != (220,) or not np.isfinite(base).all():
-            raise ValueError("v3 base condition must be a finite 220-vector")
+        single = base.ndim == 1
+        if single:
+            base = base[None, :]
+        if base.ndim != 2 or base.shape[1] != 220 or not np.isfinite(base).all():
+            raise ValueError("v3 base condition must be a finite (N,220) array")
         if self.policy == "gc_v3":
             prev = np.asarray(previous, dtype=np.float32)
-            if prev.shape != (7,) or not np.isfinite(prev).all():
-                raise ValueError("GC v3 previous state must be a finite 7-vector")
-            bit = float(bool(valid))
-            z = ((prev - self.norm["z_mean"]) / self.norm["z_std"] if bit else np.zeros(7, np.float32))
-            condition = np.concatenate((base, bit * z, [bit])).astype(np.float32)[None]
+            if prev.shape == (7,):
+                prev = np.broadcast_to(prev[None, :], (len(base), 7))
+            if prev.shape != (len(base), 7) or not np.isfinite(prev).all():
+                raise ValueError("GC v3 previous state must be a finite (N,7) array")
+            valid_values = np.asarray(valid, dtype=np.float32)
+            if valid_values.ndim == 0:
+                valid_values = np.full(len(base), float(bool(valid_values)), dtype=np.float32)
+            valid_values = valid_values.reshape(-1)
+            if valid_values.shape != (len(base),) or not np.isfinite(valid_values).all():
+                raise ValueError("GC v3 valid flags must be a finite scalar or N-vector")
+            bits = (valid_values != 0).astype(np.float32)
+            z = (prev - self.norm["z_mean"]) / self.norm["z_std"]
+            z = np.where(bits[:, None] > 0, z, 0.0)
+            condition = np.concatenate((base, z, bits[:, None]), axis=1).astype(np.float32)
         else:
-            condition = base[None]
+            condition = base
         tensor = torch.as_tensor(condition, dtype=torch.float32, device=self.device)
         with torch.no_grad():
-            normalized = flow_sample(self.flow, tensor, steps=10)[0].cpu().numpy()
+            normalized = flow_sample(self.flow, tensor, steps=10, initial=initial).cpu().numpy()
         means = np.tile(self.norm_cmd["cmd_mean"], 5)
         stds = np.tile(self.norm_cmd["cmd_std"], 5)
-        action = (normalized * stds + means).reshape(5, 10).astype(np.float32)
+        action = (normalized * stds[None, :] + means[None, :]).reshape(-1, 5, 10).astype(np.float32)
         if not np.isfinite(action).all():
             raise ValueError("v3 policy returned a non-finite action chunk")
-        return action
+        return action[0] if single else action
+
+    def predict_v3(self, state, previous, valid):
+        return self.sample_v3(state, previous, valid, initial=None)

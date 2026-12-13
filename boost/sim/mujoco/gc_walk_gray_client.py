@@ -1384,6 +1384,7 @@ class GrayClient:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         self.run_dir = output_root.expanduser().resolve() / timestamp
         self.run_dir.mkdir(parents=True, exist_ok=False)
+        self.run_index = 0
         self.monitor = GpuHealthMonitor(self.run_dir / "health.csv", memory_max,
                                         self.gpu["baseline_kernel_lines"], interval_s=30.0)
         self.monitor.start()
@@ -1565,7 +1566,7 @@ class GrayClient:
         return np.asarray(hand_p, dtype=np.float64).copy(), np.asarray(hand_R, dtype=np.float64).copy()
 
     def _save_shadow_samples(self, records: list[dict[str, Any]], *, status: str,
-                             failure: str | None) -> None:
+                             failure: str | None, run_number: int) -> None:
         arrays = {
             "cycle": np.asarray([item["cycle"] for item in records], dtype=np.int64),
             "sim_time": np.asarray([item["sim_time"] for item in records], dtype=np.float64),
@@ -1589,14 +1590,16 @@ class GrayClient:
             "bc_grip": np.asarray([item["bc_grip"] for item in records], dtype=np.float32),
             "assist_attached": np.asarray([item["assist_attached"] for item in records], dtype=bool),
         }
-        destination = self.run_dir / "shadow_inputs.npz"
+        shadow_name = "shadow_inputs.npz" if run_number == 1 else f"shadow_inputs_r{run_number:02d}.npz"
+        destination = self.run_dir / shadow_name
         _atomic_npz(destination, **arrays)
         print(f"[shadow] saved {len(records)} samples to {destination} ({status}; failure={failure})",
               flush=True)
         try:
             from boost.sim.mujoco.gc_shadow_report import run_shadow_report
 
-            run_shadow_report(destination.parent, shared_head_encoder=self.v3_policy.head_encoder)
+            run_shadow_report(destination.parent, input_path=destination,
+                              shared_head_encoder=self.v3_policy.head_encoder)
         except Exception as exc:
             # Preserve the BC run result even if offline report dependencies or
             # input files are unavailable; shadow_inputs.npz remains reusable.
@@ -1711,6 +1714,8 @@ class GrayClient:
         if not begun.get("ok"):
             print(f"begin rejected: {begun.get('reason')}", flush=True)
             return
+        self.run_index += 1
+        run_number = self.run_index
         self.active = True
         started = float(begun["sim_time"])
         telemetry = GrayEpisodeTelemetry.from_reply(begun)
@@ -2033,7 +2038,7 @@ class GrayClient:
             if self.record_shadow:
                 try:
                     self._save_shadow_samples(
-                        shadow_records, status=stop_status, failure=failure,
+                        shadow_records, status=stop_status, failure=failure, run_number=run_number,
                     )
                 except Exception as exc:
                     print(f"[shadow] could not save/report shadow inputs: {type(exc).__name__}: {exc}",
@@ -2106,7 +2111,7 @@ class GrayClient:
             "begin_contacts": _contact_names(before, arrays),
             "wall_time_s": float(time.perf_counter() - wall_started),
         }
-        stem = f"episode_{self.seed}_r01"
+        stem = f"episode_{self.seed}_r{run_number:02d}"
         write_json_atomic(self.run_dir / f"{stem}_decisions.json", {
             "scene": "gray", "policy": self.policy_name, "checkpoint": str(self.checkpoint),
             "calib": self.calib, "seed": self.seed,

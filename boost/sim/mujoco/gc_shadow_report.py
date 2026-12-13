@@ -305,9 +305,11 @@ def _metric_summary(items: list[dict[str, Any]], field: str) -> dict[str, Any]:
 
 def run_shadow_report(run_dir: Path, *, policies: dict[str, Any] | None = None,
                       shared_head_encoder=None,
-                      encoded_tokens: torch.Tensor | None = None) -> dict[str, Any]:
+                      encoded_tokens: torch.Tensor | None = None,
+                      input_path: Path | None = None) -> dict[str, Any]:
     run_dir = Path(run_dir).expanduser().resolve()
-    source = run_dir / "shadow_inputs.npz"
+    source = (Path(input_path).expanduser().resolve() if input_path is not None
+              else run_dir / "shadow_inputs.npz")
     if not source.is_file():
         raise FileNotFoundError(f"shadow input file is missing: {source}")
     with np.load(source, allow_pickle=False) as saved:

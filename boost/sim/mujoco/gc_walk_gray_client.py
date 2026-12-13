@@ -933,6 +933,17 @@ def _is_finetuned_gc_alignment_checkpoint(policy_name: str, checkpoint: Path) ->
             and (parent == "gc_align" or parent.startswith("gc_align_")))
 
 
+def _is_v3_identity_checkpoint(policy_name: str, checkpoint: Path, bundle: Path) -> bool:
+    """Only the exact v3 checkpoint used to make identity.json gets a hard action comparison."""
+    policy_dir = {"bc_v3": "bc", "gc_v3": "gc"}.get(policy_name)
+    if policy_dir is None:
+        return False
+    identity_checkpoint = Path(bundle) / "policy_v3" / policy_dir / "ema_100000.pt"
+    checkpoint = Path(checkpoint)
+    return (identity_checkpoint.is_file() and checkpoint.is_file()
+            and _sha256(identity_checkpoint) == _sha256(checkpoint))
+
+
 def _v3_startup_checks(policy: PolicyInference, bundle: Path, norm: dict[str, np.ndarray],
                        samples: list[dict[str, Any]]) -> dict[str, Any]:
     identity_path = bundle / "identity.json"
@@ -1011,10 +1022,10 @@ def _v3_startup_checks(policy: PolicyInference, bundle: Path, norm: dict[str, np
     position_max = max(row["waypoint1_position_mm"] for row in real_path_rows)
     rotation_max = max(row["waypoint1_rotation_deg"] for row in real_path_rows)
     grip_max = max(row["waypoint1_grip_abs_error_rad"] for row in real_path_rows)
-    gc_align_checkpoint = _is_finetuned_gc_alignment_checkpoint(
-        policy.policy, policy.checkpoint,
+    identity_checkpoint = _is_v3_identity_checkpoint(
+        policy.policy, policy.checkpoint, bundle,
     )
-    v2_pass = (gc_align_checkpoint
+    v2_pass = (not identity_checkpoint
                or (position_max <= 1.0 and rotation_max <= 0.5 and grip_max <= 0.01))
 
     rest_errors = []
@@ -1055,8 +1066,14 @@ def _v3_startup_checks(policy: PolicyInference, bundle: Path, norm: dict[str, np
             "max_position_mm": position_max, "max_rotation_deg": rotation_max,
             "max_grip_error_rad": grip_max,
             "tolerance": {"position_mm": 1.0, "rotation_deg": 0.5, "grip_rad": 0.01},
-            "mode": ("record_only_finetuned_gc_align_checkpoint" if gc_align_checkpoint
-                     else "hard_identity_checkpoint_comparison"),
+            "mode": ("hard_identity_checkpoint_comparison" if identity_checkpoint
+                     else "record_only_nonidentity_checkpoint"),
+            "identity_checkpoint_match": bool(identity_checkpoint),
+            "identity_checkpoint": str(
+                Path(bundle) / "policy_v3" /
+                {"bc_v3": "bc", "gc_v3": "gc"}.get(policy.policy, "unknown") /
+                "ema_100000.pt"
+            ),
             "rows": real_path_rows,
         },
         "V3_sim_rest": {

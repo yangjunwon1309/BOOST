@@ -734,23 +734,27 @@ def _load_base_model(*, device: torch.device = DEVICE):
     return model
 
 
-def _train_v3(policy: str) -> dict:
+def _train_v3(policy: str, *, label_dir: Path | None = None,
+              output_dir: Path | None = None, stage_name: str | None = None,
+              label_done_marker: Path | None = None) -> dict:
     if policy not in ("bc", "gc"):
         raise PolicyLearningError(f"unknown v3 policy {policy}")
-    stage = f"{policy}_v3"
+    stage = stage_name or f"{policy}_v3"
+    label_dir = LABEL_DIR if label_dir is None else Path(label_dir)
+    output_dir = V3_ROOT / policy if output_dir is None else Path(output_dir)
     token_path = _head_tokens_path()
-    label_files = [LABEL_DIR / name for name in ("row_index.npy", "zhat.npy", "mprev.npy", "goals.npy", "weights.npy", "summary.json")]
+    label_files = [label_dir / name for name in ("row_index.npy", "zhat.npy", "mprev.npy", "goals.npy", "weights.npy", "summary.json")]
     inputs = [ROWS, V2_NORM, CMD_FILE, CMD_MEAN_STD, HEAD_ROW_FRAME, HEAD_SUMMARY,
               token_path, HEAD_TOKENS_SUMMARY, V3_ROOT / "head_tokens.done.json",
               V3_ROOT / "head_cache.done.json", V3_ROOT / "cmd_targets.done.json", *label_files]
     if policy == "gc":
-        inputs.append(V3_ROOT / "labels_cmd.done.json")
+        inputs.append(label_done_marker if label_done_marker is not None
+                      else V3_ROOT / "labels_cmd.done.json")
     config = {"policy": policy, "head_pool": "v3_head.HeadTokenPool", "flow_condition": 220 if policy == "bc" else 228,
               "action_dim": 50, "batch": 256, "steps": 100000, "seed": 0, "checkpoints": list(FLOW_CHECKPOINTS),
               "head_input": "cached Theia-base tokens (full view)",
               "augmentation": "token-grid affine crop s~U(0.85,1), uniform offset, bilinear, border",
               "flow": "same as v2; EMA applies to pool and flow"}
-    output_dir = V3_ROOT / policy
     outputs = [output_dir / f"ema_{step}.pt" for step in FLOW_CHECKPOINTS] + [output_dir / "summary.json"]
     started, input_sha, config_sha, done = stage_start(stage, inputs, config, outputs)
     if done is not None:
@@ -792,11 +796,11 @@ def _train_v3(policy: str) -> dict:
         label_row_gpu = None
         weights_gpu = goals_gpu = zhat_gpu = mprev_gpu = None
     else:
-        label_index = np.asarray(np.load(LABEL_DIR / "row_index.npy", mmap_mode="r", allow_pickle=False), dtype=np.int64)
-        goals = np.load(LABEL_DIR / "goals.npy", mmap_mode="r", allow_pickle=False)
-        weights = np.load(LABEL_DIR / "weights.npy", mmap_mode="r", allow_pickle=False)
-        zhat = np.load(LABEL_DIR / "zhat.npy", mmap_mode="r", allow_pickle=False)
-        mprev = np.load(LABEL_DIR / "mprev.npy", mmap_mode="r", allow_pickle=False)
+        label_index = np.asarray(np.load(label_dir / "row_index.npy", mmap_mode="r", allow_pickle=False), dtype=np.int64)
+        goals = np.load(label_dir / "goals.npy", mmap_mode="r", allow_pickle=False)
+        weights = np.load(label_dir / "weights.npy", mmap_mode="r", allow_pickle=False)
+        zhat = np.load(label_dir / "zhat.npy", mmap_mode="r", allow_pickle=False)
+        mprev = np.load(label_dir / "mprev.npy", mmap_mode="r", allow_pickle=False)
         if len(label_index) == 0 or np.any(label_index < 0) or np.any(label_index >= len(rows["states"])):
             raise PolicyLearningError("GC label row_index contains an invalid global data row")
         valid_rows_gpu = torch.arange(len(label_index), dtype=torch.long, device=device)

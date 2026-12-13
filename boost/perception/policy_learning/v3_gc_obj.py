@@ -922,7 +922,8 @@ def _render_report(summary: dict) -> str:
               f"- 놓기: `{summary['figures']['release']}`",
               "", "## 부록: 수정 내역", "",
               "- `_train_v3`에 label/output/stage 경로 인자를 추가했습니다. 기본 호출의 stage 이름, config, 입력 목록, 출력 경로는 유지됩니다.",
-              "- gc_obj는 기존 GC v3 training 설정과 token loading 경로를 사용하고 label directory만 전환했습니다.", ""]
+              "- gc_obj는 기존 GC v3 training 설정과 token loading 경로를 사용하고 label directory만 전환했습니다.",
+              "- 해당 phase event row가 없는 trial의 측정 사건 위치를 `null`로 두도록 수정하고 결과를 재생성했습니다. 수정 전 label stage 결과는 `.r1`로 보존했습니다.", ""]
     return "\n".join(lines)
 
 

@@ -926,6 +926,13 @@ def _decode_head_views(payload: bytes, trial: str, sequence: int) -> tuple[np.nd
     return from_jpeg, from_rgb
 
 
+def _is_finetuned_gc_alignment_checkpoint(policy_name: str, checkpoint: Path) -> bool:
+    """Aligned GC checkpoints are expected to differ from the original real-path identity."""
+    parent = Path(checkpoint).parent.name
+    return (policy_name == "gc_v3"
+            and (parent == "gc_align" or parent.startswith("gc_align_")))
+
+
 def _v3_startup_checks(policy: PolicyInference, bundle: Path, norm: dict[str, np.ndarray],
                        samples: list[dict[str, Any]]) -> dict[str, Any]:
     identity_path = bundle / "identity.json"
@@ -1004,8 +1011,8 @@ def _v3_startup_checks(policy: PolicyInference, bundle: Path, norm: dict[str, np
     position_max = max(row["waypoint1_position_mm"] for row in real_path_rows)
     rotation_max = max(row["waypoint1_rotation_deg"] for row in real_path_rows)
     grip_max = max(row["waypoint1_grip_abs_error_rad"] for row in real_path_rows)
-    gc_align_checkpoint = (
-        policy.policy == "gc_v3" and policy.checkpoint.parent.name == "gc_align"
+    gc_align_checkpoint = _is_finetuned_gc_alignment_checkpoint(
+        policy.policy, policy.checkpoint,
     )
     v2_pass = (gc_align_checkpoint
                or (position_max <= 1.0 and rotation_max <= 0.5 and grip_max <= 0.01))

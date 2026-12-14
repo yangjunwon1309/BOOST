@@ -26,10 +26,37 @@ class RecoveryConfig:
     reach_rad: float = .045
     back_settle_s: float = 1.
     retries: int | None = 2
+    hold_q_pct: float = 5.
     drop_s: float = .20
     hand_age_ms: float = 100.
-    view_wait_s: float = .40
     min_back_s: float = .20
+
+
+@dataclass(frozen=True)
+class HoldBand:
+    hold_q_pct: float
+    q_hold_lo_pct: float
+    q_lo: float
+    q_hi: float
+
+    @classmethod
+    def from_demo(cls, q, config, summary_p5):
+        q = np.asarray(q, dtype=np.float64)
+        if not q.size or not np.isfinite(q).all():
+            raise ValueError("Grasp support pack has no valid hold q range")
+        if not np.isclose(np.percentile(q, 5), summary_p5, rtol=0., atol=1e-6):
+            raise ValueError("Grasp support hold q p5 does not match summary.json")
+        if not 0 <= config.hold_q_pct <= 50:
+            raise ValueError("hold_q_pct must be in [0, 50]")
+        lower = float(np.percentile(q, config.hold_q_pct))
+        return cls(config.hold_q_pct, lower, lower - config.grip_eps, float(q.max()) + config.grip_eps)
+
+    def classify(self, q):
+        if q < self.q_lo:
+            return "below_hold_band"
+        if q > self.q_hi:
+            return "above_hold_band"
+        return "held"
 
 
 @dataclass(frozen=True)
@@ -116,9 +143,10 @@ def seconds(now, then):
 
 
 class EmptyGraspRecovery:
-    def __init__(self, config, support):
+    def __init__(self, config, support, hold_band):
         self.config = config
         self.support = support
+        self.hold_band = hold_band
         self.q_open_ok = support.config["q_open_ok"]
         self.reset()
 
@@ -138,6 +166,7 @@ class EmptyGraspRecovery:
         self.back_choice = None
         self.back_duration = None
         self.close_pad_error_mm = None
+        self.close_decision_index = None
 
     def _transition(self, state, t, reason):
         self.events.append({"type": "grasp_guard_transition", "obs_ns": t, "from": self.state,
@@ -174,6 +203,7 @@ class EmptyGraspRecovery:
             return
         self.close_ns, self.q_close = t, decision_info["q"]
         self.close_pad_error_mm = decision_info.get("pad_error_mm")
+        self.close_decision_index = decision_info.get("decision_index")
         self.response_ns = self.settle_ns = self.still_ns = self.drop_ns = None
         self.still_q.clear()
         self.back_choice = self._pick_back(t)
@@ -194,37 +224,17 @@ class EmptyGraspRecovery:
         self.last_grip = False
         self._transition("RUN", t, reason)
 
-    def wants_view(self, sample):
-        return (self.state == "CLOSE" and self.settle_ns is not None and sample.camera_ns is not None
-                and sample.camera_ns >= self.view_floor_ns)
-
-    def classify_ready(self, sample, *, a=None, neighbors=None, pad_error_mm=None):
-        if self.state != "CLOSE" or self.settle_ns is None:
-            return None
-        has_view = a is not None or neighbors is not None
-        if has_view and not self.wants_view(sample):
-            return None
-        if not has_view and seconds(sample.t, self.settle_ns) < self.config.view_wait_s:
-            return None
-        hold = self.support.evaluate(a, self.q_s, "hold", neighbors=neighbors)
-        approach = self.support.evaluate(a, self.q_s, "approach", neighbors=neighbors)
-        held = hold["rows"] >= 1 if has_view else hold["q_rows"] >= 1
-        if not has_view:
-            reason = "view_unavailable"
-        elif held:
-            reason = "held"
-        else:
-            reason = "no_grip_support" if hold["q_rows"] == 0 else "no_view_support"
+    def _classify_settled(self, sample):
+        reason = self.hold_band.classify(self.q_s)
+        held = reason == "held"
         event = {
             "type": "grasp_guard_classify", "obs_ns": sample.t, "t_close": self.close_ns,
+            "decision_index": self.close_decision_index, "view_floor_ns": self.view_floor_ns,
             "q_close": self.q_close, "q_s": self.q_s, "response_ns": self.response_ns,
             "settle_ns": self.settle_ns, "settle_timeout": self.settle_timeout, "classification": reason,
-            "held": held, "hold": hold, "approach": approach, "tau": self.support.config["tau"],
-            "tau_hold": self.support.config["tau_hold"], "camera_ns": sample.camera_ns if has_view else None,
-            "view_source": "align" if a is not None else "neighbors" if has_view else None,
-            "a": np.round(a, 4).tolist() if a is not None else None,
-            "close_pad_error_mm": self.close_pad_error_mm, "settle_pad_error_mm": self.settle_pad_error_mm
-            if self.settle_pad_error_mm is not None else pad_error_mm,
+            "q_lo": self.hold_band.q_lo, "q_hi": self.hold_band.q_hi, "hold_q_pct": self.hold_band.hold_q_pct,
+            "held": held, "view": None,
+            "close_pad_error_mm": self.close_pad_error_mm, "settle_pad_error_mm": self.settle_pad_error_mm,
         }
         self.events.append(event)
         if held:
@@ -232,7 +242,7 @@ class EmptyGraspRecovery:
             self._transition("RUN", sample.t, reason)
         else:
             self._failure(sample.t, reason, stop_reason="grasp not supported")
-        return event
+        event.update(state=self.state, retries_used=self.retries_used, retry_limit=self.config.retries)
 
     def _enter_back(self, sample):
         row = self.back_choice
@@ -295,7 +305,8 @@ class EmptyGraspRecovery:
                     self.view_floor_ns = self.still_ns if still else t
                     self.q_s = float(np.mean(self.still_q)) if still else sample.q
                     self.settle_pad_error_mm = pad_error_mm
-        if self.state == "OPEN":
+                    self._classify_settled(sample)
+        elif self.state == "OPEN":
             if usable and sample.q >= self.q_open_ok:
                 self._enter_back(sample)
             elif seconds(t, self.since) >= cfg.open_max_s:

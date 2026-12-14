@@ -45,6 +45,35 @@ def _seconds(event_t, t0):
     return (event_t - t0) / 1e9 if event_t is not None else None
 
 
+class ReplayV2Recovery(EmptyGraspRecovery):
+    """Retain the archived v2 classification rules for the v2 replay tool."""
+
+    def _classify_settled(self, sample):
+        pass
+
+    def classify_ready(self, sample, neighbors):
+        has_view = neighbors is not None
+        if has_view and sample.camera_ns < self.view_floor_ns:
+            return None
+        if not has_view and sample.t - self.settle_ns < 400_000_000:
+            return None
+        hold = self.support.evaluate(None, self.q_s, "hold", neighbors=neighbors)
+        held = hold["rows"] >= 1 if has_view else hold["q_rows"] >= 1
+        if not has_view:
+            reason = "view_unavailable"
+        elif held:
+            reason = "held"
+        else:
+            reason = "no_grip_support" if hold["q_rows"] == 0 else "no_view_support"
+        if held:
+            self.holding = True
+            self._transition("RUN", sample.t, reason)
+        else:
+            self._failure(sample.t, reason, stop_reason="grasp not supported")
+        return {"obs_ns": sample.t, "classification": reason, "held": held, "hold": hold,
+                "view_source": "neighbors" if has_view else None}
+
+
 def replay_run(directory, support, offset, kin, output):
     rows = list(_read_jsonl(directory / "decisions.jsonl"))
     rows.sort(key=lambda r: r.get("obs_ns", r.get("time_ns", 0)))
@@ -68,7 +97,7 @@ def replay_run(directory, support, offset, kin, output):
             if i == 0 and close_sample.q < support.config["q_open_ok"]:
                 continue
             t0 = close_sample.t
-            guard = EmptyGraspRecovery(RecoveryConfig(), support)
+            guard = ReplayV2Recovery(RecoveryConfig(), support, hold_band=None)
             for old in policy[:i]:
                 if old["type"] != "decision" or old["obs_ns"] < t0 - 4e9 or old["right_grip"]:
                     continue

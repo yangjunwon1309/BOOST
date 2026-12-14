@@ -41,7 +41,8 @@ from .gc_v2_control import (
     make_points, max_direct_move, max_move, receive, right_limits, send, socket_latest,
 )
 from .gc_v2_workspace import Workspace
-from .empty_grasp_recovery import EmptyGraspRecovery, GraspSupport, RecoveryConfig, Sample
+from .empty_grasp_recovery import EmptyGraspRecovery, GraspSupport, HoldBand, RecoveryConfig, Sample
+from .grasp_guard_capture import GraspGuardCapture
 
 CAMERAS = ("head_camera", "right_wrist_camera")
 TICK_NS = 40_000_000
@@ -323,6 +324,17 @@ def image_pair(frames, rotation):
     return prepared
 
 
+def readout_pooled_pair(frames, rotation, encoder):
+    head_bgr = frames[0].bgr
+    if rotation == 180:
+        head_bgr = cv2.rotate(head_bgr, cv2.ROTATE_180)
+    head_tiny = _prepare_image(head_bgr, "head")
+    wrist_tiny = _prepare_image(frames[1].bgr, "right_wrist")
+    if head_tiny is None or wrist_tiny is None:
+        raise ValueError("invalid head/right-wrist image dimensions for readout")
+    return _forward_batch(encoder, [head_tiny, wrist_tiny])
+
+
 def current_hand_grips(measurements, now_ns, max_age_ns=TICK_NS):
     grips = []
     for side in ("left", "right"):
@@ -388,7 +400,7 @@ def guard_tick_record(recovery, sample, session, seq, published, pad_error):
 def run_live(args, cfg, inference, kin, workspace, log, log_dir):
     from teleop.utils.recording_image_client import RecordingImageClient
 
-    recovery = (EmptyGraspRecovery(args.recovery_config, args.grasp_support)
+    recovery = (EmptyGraspRecovery(args.recovery_config, args.grasp_support, args.hold_band)
                 if args.grasp_support is not None and args.publish else None)
     context = zmq.Context.instance()
     gc = inference.policy in ("gc", "gc_abs", "gc_v3")
@@ -450,6 +462,16 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         last_sensor_fault_ns = 0
         dex1_summary = ""
         readout_engine = getattr(args, "decision_readout", None)
+        if recovery is not None:
+            def guard_view(frames, q_s, camera_ns):
+                pooled = readout_pooled_pair(frames, args.head_rotation, inference.encoder)
+                align = readout_engine._align_feature(pooled)
+                return {"view_source": "align", "camera_ns": camera_ns, "a": np.round(align, 4).tolist(),
+                        "tau": recovery.support.config["tau"], "tau_hold": recovery.support.config["tau_hold"],
+                        **{kind: recovery.support.evaluate(align, q_s, kind) for kind in ("hold", "approach")}}
+
+            guard_capture = GraspGuardCapture(log_dir / "guard_frames", guard_view, log)
+            stack.callback(guard_capture.update, (), 0, flush=True)
         readout_every = int(args.readout_every) if readout_engine is not None else 0
         readout_slow_count = 0
         next_readout_ns = 0
@@ -487,6 +509,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 elif session is None and recovery.state != "RUN":
                     recovery.stop(now, "PATH feedback lost during grasp recovery")
             input_ages = None
+            history = ()
             try:
                 if session and feedback.get("policy", "gc") != inference.policy:
                     raise ValueError("PATH policy differs from the running inference server")
@@ -552,7 +575,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         log(record)
                 guard_stop = recovery_enabled and recovery.state == "STOP"
                 policy_allowed = not recovery_enabled or recovery.state == "RUN"
-                due = not guard_stop and not proprio_only and obs >= next_decision_ns and (not session or obs >= session_began_ns)
+                due = (policy_allowed and not proprio_only and obs >= next_decision_ns
+                       and (not session or obs >= session_began_ns))
                 selected = None
                 if not recovery_enabled and (due or (executor is not None and args.executor == "track")):
                     ee = kin.forward(robot.q)
@@ -726,6 +750,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                             if feedback.get("grip_override") is None:
                                 recovery.on_published(obs, grip_fields["right_grip"], end, {
                                     "q": hand[0], "pad_error_mm": float(np.linalg.norm(target_pad - guard_sample.pad) * 1000.),
+                                    "decision_index": decision_record["decision_index"],
                                 })
                             decision_record["published"] = True
                         if recovery_enabled and recovery_command is not None:
@@ -742,19 +767,11 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     # Do all optional Theia-tiny work after publishing the command.
                     readout_due = (due and readout_engine is not None and readout_every > 0
                                    and inference.is_v3 and obs >= next_readout_ns)
-                    guard_view_due = recovery_enabled and recovery.wants_view(guard_sample)
                     pooled_pair = align_feature = None
                     readout_started = time.perf_counter()
-                    if readout_due or guard_view_due or (recovery_enabled and due):
+                    if readout_due or (recovery_enabled and due):
                         try:
-                            head_bgr = frames[0].bgr
-                            if args.head_rotation == 180:
-                                head_bgr = cv2.rotate(head_bgr, cv2.ROTATE_180)
-                            head_tiny = _prepare_image(head_bgr, "head")
-                            wrist_tiny = _prepare_image(frames[1].bgr, "right_wrist")
-                            if head_tiny is None or wrist_tiny is None:
-                                raise ValueError("invalid head/right-wrist image dimensions for readout")
-                            pooled_pair = _forward_batch(inference.encoder, [head_tiny, wrist_tiny])
+                            pooled_pair = readout_pooled_pair(frames, args.head_rotation, inference.encoder)
                             if recovery_enabled:
                                 align_feature = readout_engine._align_feature(pooled_pair)
                         except Exception as exc:
@@ -774,7 +791,6 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                                     "decision_index": decision_record["decision_index"],
                                     "approach_support": approach["rows"] > 0 if align_feature is not None else None,
                                 })
-                        recovery.classify_ready(guard_sample, a=align_feature if guard_view_due else None)
                     if due or selected is not None:
                         log(decision_record)
                     if readout_due and pooled_pair is not None:
@@ -875,18 +891,19 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
             finally:
                 if recovery is not None:
                     for event in recovery.drain_events():
+                        if event["type"] == "grasp_guard_classify":
+                            guard_capture.add(session, event)
+                            continue
                         log({"session": session, **event})
                         if event["type"] == "grasp_guard_transition":
                             limit = recovery.config.retries
                             print(f"[GUARD] {event['from']}→{event['state']} {event['reason']} "
                                   f"(retry {event['retries_used']}/{limit if limit is not None else 'unlimited'})",
                                   flush=True)
-                        elif event["type"] == "grasp_guard_classify":
-                            print(f"[GUARD] {event['classification']} q_s={event['q_s']:.3f} "
-                                  f"hold={event['hold']['rows']}/{event['hold']['trials']}tr", flush=True)
                         elif event["type"] == "grasp_guard_back":
                             print(f"[GUARD] BACK {event.get('decision_index', 'none')} "
                                   f"approach={event.get('approach_support')} T={event.get('duration_s')}", flush=True)
+                    guard_capture.update(history, time.monotonic_ns())
             if now - last_status >= 1_000_000_000:
                 print(f"[{inference.policy.upper()}] decisions={attempts} session={session or '-'} "
                       f"status={latest_error or 'observing'}{dex1_summary if feedback and not latest_error else ''}",
@@ -1218,10 +1235,13 @@ def main():
     parser.add_argument("--executor", choices=EXECUTOR_MODES, default=None)
     parser.add_argument("--reach-mm", type=float, default=None)
     parser.add_argument("--empty-grasp-recovery", action="store_true",
-                        help="Enable graph-supported grasp verification and recovery")
+                        help="Enable grasp verification against the demo hold q band and recovery")
     parser.add_argument("--grasp-retries", type=int, metavar="N",
                         help=f"Retry limit per PATH session (default: {RecoveryConfig.retries}, "
                              "0: no retries, -1: unlimited); requires --empty-grasp-recovery")
+    parser.add_argument("--grasp-hold-q-pct", type=float, metavar="PCT",
+                        help=f"Demo hold q percentile for the lower bound (0–50; default: {RecoveryConfig.hold_q_pct:g}); "
+                             "requires --empty-grasp-recovery")
     parser.add_argument("--grasp-support-dir", type=Path, help="defaults to grasp_support beside the readout pack")
     parser.add_argument("--head-rotation", type=int, choices=(0, 180),
                         help="Additional whole-frame rotation before the training crop")
@@ -1252,13 +1272,17 @@ def main():
     if args.empty_grasp_recovery and (args.dataset != "gray" or args.policy not in ("bc_v3", "gc_v3")
                                       or (not offline_mode and args.motion_profile != "raw")):
         parser.error("--empty-grasp-recovery requires gray v3 and, for live operation, --motion-profile raw")
-    args.recovery_config = RecoveryConfig()
-    if args.grasp_retries is not None:
-        if not args.empty_grasp_recovery:
-            parser.error("--grasp-retries requires --empty-grasp-recovery")
-        if args.grasp_retries < -1:
-            parser.error("--grasp-retries must be -1 or a non-negative integer")
-        args.recovery_config = RecoveryConfig(retries=None if args.grasp_retries == -1 else args.grasp_retries)
+    if not args.empty_grasp_recovery and (args.grasp_retries is not None or args.grasp_hold_q_pct is not None):
+        parser.error("--grasp-retries and --grasp-hold-q-pct require --empty-grasp-recovery")
+    if args.grasp_retries is not None and args.grasp_retries < -1:
+        parser.error("--grasp-retries must be -1 or a non-negative integer")
+    if args.grasp_hold_q_pct is not None and not 0 <= args.grasp_hold_q_pct <= 50:
+        parser.error("--grasp-hold-q-pct must be in [0, 50]")
+    args.recovery_config = RecoveryConfig(
+        retries=RecoveryConfig.retries if args.grasp_retries is None else
+        (None if args.grasp_retries == -1 else args.grasp_retries),
+        hold_q_pct=RecoveryConfig.hold_q_pct if args.grasp_hold_q_pct is None else args.grasp_hold_q_pct,
+    )
     if args.readout_selftest and (args.dataset != "gray" or args.policy not in ("bc_v3", "gc_v3")):
         parser.error("--readout-selftest requires --dataset gray and a v3 policy")
     if args.readout_selftest and (args.check_artifacts or args.verify_recorded is not None):
@@ -1303,11 +1327,18 @@ def main():
         with np.load(args.readout_dir / "common.npz", allow_pickle=False) as pack:
             args.pad_offset = pack["o_f_tip"]
     args.grasp_support = None
+    args.hold_band = None
     if args.empty_grasp_recovery:
         support_dir = args.grasp_support_dir or args.readout_dir.parent / "grasp_support"
         args.grasp_support = GraspSupport(support_dir, args.decision_readout.data,
                                           common_path=args.readout_dir / "common.npz")
+        summary = json.loads((support_dir / "summary.json").read_text(encoding="utf-8"))
+        args.hold_band = HoldBand.from_demo(args.grasp_support.q[args.grasp_support.masks["hold"]],
+                                           args.recovery_config, summary["hold_q_percentiles"]["5"])
         print(f"[GUARD] verified support pack {support_dir}", flush=True)
+        print(f"[GUARD] band q∈[{args.hold_band.q_lo:.6f},{args.hold_band.q_hi:.6f}] "
+              f"(hold p{args.hold_band.hold_q_pct:g}={args.hold_band.q_hold_lo_pct:.6f}"
+              f"−{args.recovery_config.grip_eps:g}, max+{args.recovery_config.grip_eps:g})", flush=True)
     if args.readout_selftest:
         run_readout_selftest(args, inference, args.decision_readout)
         return
@@ -1321,7 +1352,8 @@ def main():
         "policy": args.policy, "dataset": args.dataset, "motion_profile": args.motion_profile,
         "arm_smoothing_tau": args.arm_smoothing_tau,
         "empty_grasp_recovery": args.empty_grasp_recovery,
-        "grasp_support": ({"runtime_config": asdict(args.recovery_config), "config": args.grasp_support.config,
+        "grasp_support": ({"runtime_config": asdict(args.recovery_config), "hold_band": asdict(args.hold_band),
+                           "config": args.grasp_support.config,
                            "manifest": args.grasp_support.manifest} if args.grasp_support is not None else None),
         "grip_close_threshold_rad": args.grip_threshold,
         "executor": args.executor, "reach_mm": args.reach_mm,

@@ -1,14 +1,21 @@
+from types import SimpleNamespace
+
+import cv2
 import numpy as np
 import pytest
 
-from boost.teleop.path_streaming.empty_grasp_recovery import EmptyGraspRecovery, RecoveryConfig, Sample
+from boost.teleop.path_streaming.empty_grasp_recovery import EmptyGraspRecovery, HoldBand, RecoveryConfig, Sample
+from boost.teleop.path_streaming.grasp_guard_capture import GraspGuardCapture
+
+
+BAND = HoldBand(5., 3.37, 3.13, 4.47)
 
 
 class FakeSupport:
     config = {"q_open_ok": 5., "tau": .21, "tau_hold": .30}
 
     def evaluate(self, a, q, kind, neighbors=None):
-        matched = kind == "approach" or 3.2 <= q <= 4.
+        matched = kind == "approach" or q < .24
         return {"q_rows": int(matched), "q_trials": int(matched), "rows": int(matched),
                 "trials": int(matched), "d_min": .1 if matched else None}
 
@@ -20,16 +27,14 @@ def sample(ms, q=3.6, dq=0., applied=None, close=True, arm=0., age=0.):
 
 def start(rec, ms=4000, arm=.3):
     rec.on_published(ms * 1_000_000, False, np.full(7, arm), {"q": 5.3})
-    rec.on_published(ms * 1_000_000, True, np.full(7, arm), {"q": 5.3})
+    rec.on_published(ms * 1_000_000, True, np.full(7, arm), {"q": 5.3, "decision_index": 123})
     assert rec.state == "CLOSE"
 
 
 def finish_close(rec, q, ms=4000):
     for delta in range(40, 281, 40):
         rec.step(sample(ms + delta, q=q), pad_error_mm=17.)
-    event = rec.classify_ready(sample(ms + 280, q=q), a=np.zeros(128))
-    assert event is not None
-    return event
+    return next(event for event in rec.events[::-1] if event["type"] == "grasp_guard_classify")
 
 
 def approach(rec, ms, index, backed, arm=0.):
@@ -40,12 +45,13 @@ def approach(rec, ms, index, backed, arm=0.):
 
 @pytest.fixture
 def recovery():
-    return EmptyGraspRecovery(RecoveryConfig(), FakeSupport())
+    return EmptyGraspRecovery(RecoveryConfig(), FakeSupport(), BAND)
 
 
 def test_held_at_mid_stroke(recovery):
     start(recovery)
-    event = finish_close(recovery, 3.6)
+    event = finish_close(recovery, 3.61)
+    assert not recovery.support.evaluate(np.zeros(128), 3.61, "hold")["rows"]
     assert event["response_ns"] == 4_040_000_000
     assert event["classification"] == "held"
     assert recovery.state == "RUN" and recovery.holding
@@ -54,7 +60,8 @@ def test_held_at_mid_stroke(recovery):
 def test_empty_open_back_and_replan(recovery):
     approach(recovery, 2300, 1, True)
     start(recovery)
-    assert finish_close(recovery, .02)["classification"] == "no_grip_support"
+    assert recovery.support.evaluate(np.zeros(128), .02, "hold")["rows"]
+    assert finish_close(recovery, .02)["classification"] == "below_hold_band"
     assert recovery.state == "OPEN"
     assert recovery.step(sample(4320, q=2., close=False, arm=.3)).close is False
     assert recovery.step(sample(4400, q=5.3, close=False, arm=.3)).state == "BACK"
@@ -104,7 +111,7 @@ def test_two_retries_and_fault_is_sticky(recovery):
 
 @pytest.mark.parametrize("limit", [0, 4, None])
 def test_retry_limit(limit):
-    recovery = EmptyGraspRecovery(RecoveryConfig(retries=limit), FakeSupport())
+    recovery = EmptyGraspRecovery(RecoveryConfig(retries=limit), FakeSupport(), BAND)
     for attempt in range(5):
         t = 4000 + attempt * 5000
         start(recovery, t)
@@ -146,14 +153,64 @@ def test_choose_latest_supported_approach(recovery):
     assert recovery.back_choice["decision_index"] == 2
 
 
-def test_stale_hand_interrupts_dwell_and_view_fallback_is_delayed(recovery):
+def test_stale_hand_interrupts_dwell_but_no_view_does_not_delay_classification(recovery):
     start(recovery)
     for ms in range(4040, 4241, 40):
         recovery.step(sample(ms, age=101 if ms == 4200 else 0))
     assert recovery.settle_ns is None
     for ms in range(4280, 4441, 40):
-        recovery.step(sample(ms))
+        reading = sample(ms)
+        recovery.step(Sample(reading.t, reading.q, reading.dq, reading.hand_age_ms, reading.applied,
+                             reading.path_close, reading.arm_q7, reading.pad))
     assert recovery.settle_ns == 4_440_000_000
-    assert recovery.classify_ready(sample(4800)) is None
-    result = recovery.classify_ready(sample(4840))
-    assert result["classification"] == "view_unavailable" and result["held"]
+    result = next(event for event in recovery.events if event["type"] == "grasp_guard_classify")
+    assert result["classification"] == "held" and result["obs_ns"] == recovery.settle_ns
+    assert result["view"] is None and recovery.state == "RUN"
+
+
+@pytest.mark.parametrize(("q", "classification"), [(1.245, "below_hold_band"), (4.60, "above_hold_band")])
+def test_outside_hold_band(recovery, q, classification):
+    start(recovery)
+    assert finish_close(recovery, q)["classification"] == classification
+    assert recovery.state == "OPEN"
+
+
+def test_hold_percentile_and_summary_gate():
+    q = np.arange(4, dtype=float)
+    p5 = np.percentile(q, 5)
+    default = HoldBand.from_demo(q, RecoveryConfig(), p5)
+    p10 = HoldBand.from_demo(q, RecoveryConfig(hold_q_pct=10.), p5)
+    assert p10.q_lo > default.q_lo and p10.q_hi == default.q_hi
+    assert p10.classify(p10.q_lo) == p10.classify(p10.q_hi) == "held"
+    with pytest.raises(ValueError, match="does not match summary"):
+        HoldBand.from_demo(q, RecoveryConfig(), p5 + 2e-6)
+
+
+def test_capture_fills_delayed_view_and_saves_closest_held_pair(recovery, tmp_path):
+    records = []
+    capture = GraspGuardCapture(tmp_path, lambda frames, q, stamp: {"hold": {"d_min": .5}}, records.append)
+    start(recovery)
+    event = finish_close(recovery, 3.61)
+    capture.add("0123456789", event)
+    capture.update((), event["obs_ns"])
+    assert not records and recovery.state == "RUN"
+
+    def observation(ns):
+        frames = [SimpleNamespace(bgr=np.zeros((32, 64, 3), dtype=np.uint8)),
+                  SimpleNamespace(bgr=np.zeros((48, 24, 3), dtype=np.uint8))]
+        return (ns, None, None, None, frames, [0., 0.], None, None)
+
+    stamp = event["obs_ns"] + 20_000_000
+    capture.update([observation(stamp)], stamp)
+    close_to_target = event["obs_ns"] + 980_000_000
+    capture.update([observation(close_to_target)], close_to_target)
+    past_target = event["obs_ns"] + 1_030_000_000
+    capture.update([observation(past_target)], past_target)
+    assert len(records) == 1
+    assert records[0]["view"]["hold"]["d_min"] == .5
+    assert records[0]["guard_frame_ns"] == {"classify": stamp, "held1s": close_to_target}
+    for kind in ("classify", "held1s"):
+        head = tmp_path / f"s01234567_d123_{kind}_head.jpg"
+        wrist = tmp_path / f"s01234567_d123_{kind}_wrist.jpg"
+        assert cv2.imread(str(head)).shape == (32, 64, 3)
+        assert cv2.imread(str(wrist)).shape == (48, 24, 3)

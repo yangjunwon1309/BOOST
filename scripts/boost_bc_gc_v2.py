@@ -89,34 +89,45 @@ def main() -> int:
         import os
         os.environ.setdefault("HF_HUB_CACHE", "/home/yjw/data/boost/models/theia-base_hf_cache")
         os.environ.setdefault("HF_MODULES_CACHE", "/home/yjw/data/boost/models/theia-base_hf_modules")
-        from boost.perception.policy_learning import v3_stages
-        from boost.perception.policy_learning import v3_gc_align
-        from boost.perception.policy_learning import v3_gc_obj
-        from boost.perception.policy_learning import parcel_follow
-        result = {
-            "cmd_targets": v3_stages.run_cmd_targets,
-            "head_cache": v3_stages.run_head_cache,
-            "theia_base": v3_stages.run_theia_base,
-            "labels_cmd": v3_stages.run_labels_cmd,
-            "head_tokens": v3_stages.run_head_tokens,
-            "bc_v3": v3_stages.run_bc_v3,
-            "gc_v3": v3_stages.run_gc_v3,
-            "check_v3": v3_stages.run_check_v3,
-            "bundle_v3": v3_stages.run_bundle_v3,
-            "sim_views": v3_gc_align.run_sim_views,
-            "sim_tokens": v3_gc_align.run_sim_tokens,
-            "gc_align": v3_gc_align.run_gc_align,
-            "check_gc_align": v3_gc_align.run_check_gc_align,
-            "sim_views_v2": v3_gc_align.run_sim_views_v2,
-            "sim_tokens_v2": v3_gc_align.run_sim_tokens_v2,
-            "gc_align_v2": v3_gc_align.run_gc_align_v2,
-            "check_gc_align_v2": v3_gc_align.run_check_gc_align_v2,
-            "parcel_follow": parcel_follow.run_parcel_follow,
-            "labels_cmd_obj": v3_gc_obj.run_labels_cmd_obj,
-            "gc_obj": v3_gc_obj.run_gc_obj,
-            "check_gc_obj": v3_gc_obj.run_check_gc_obj,
-            "bundle_gc_obj": v3_gc_obj.run_bundle_gc_obj,
-        }[args.stage]()
+        if args.stage in ("cmd_targets", "head_cache", "theia_base", "labels_cmd",
+                          "head_tokens", "bc_v3", "gc_v3", "check_v3", "bundle_v3"):
+            from boost.perception.policy_learning import v3_stages
+            stage_functions = {
+                "cmd_targets": v3_stages.run_cmd_targets,
+                "head_cache": v3_stages.run_head_cache,
+                "theia_base": v3_stages.run_theia_base,
+                "labels_cmd": v3_stages.run_labels_cmd,
+                "head_tokens": v3_stages.run_head_tokens,
+                "bc_v3": v3_stages.run_bc_v3,
+                "gc_v3": v3_stages.run_gc_v3,
+                "check_v3": v3_stages.run_check_v3,
+                "bundle_v3": v3_stages.run_bundle_v3,
+            }
+        elif args.stage in ("sim_views", "sim_tokens", "gc_align", "check_gc_align",
+                            "sim_views_v2", "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2"):
+            from boost.perception.policy_learning import v3_gc_align
+            stage_functions = {
+                "sim_views": v3_gc_align.run_sim_views,
+                "sim_tokens": v3_gc_align.run_sim_tokens,
+                "gc_align": v3_gc_align.run_gc_align,
+                "check_gc_align": v3_gc_align.run_check_gc_align,
+                "sim_views_v2": v3_gc_align.run_sim_views_v2,
+                "sim_tokens_v2": v3_gc_align.run_sim_tokens_v2,
+                "gc_align_v2": v3_gc_align.run_gc_align_v2,
+                "check_gc_align_v2": v3_gc_align.run_check_gc_align_v2,
+            }
+        elif args.stage == "parcel_follow":
+            from boost.perception.policy_learning import parcel_follow
+            stage_functions = {"parcel_follow": parcel_follow.run_parcel_follow}
+        else:
+            from boost.perception.policy_learning import v3_gc_obj
+            stage_functions = {
+                "labels_cmd_obj": v3_gc_obj.run_labels_cmd_obj,
+                "gc_obj": v3_gc_obj.run_gc_obj,
+                "check_gc_obj": v3_gc_obj.run_check_gc_obj,
+                "bundle_gc_obj": v3_gc_obj.run_bundle_gc_obj,
+            }
+        result = stage_functions[args.stage]()
     else:
         if BOOST_DATASET == "gray":
             from boost.perception.policy_learning.v2_report_abs import run_gray_report

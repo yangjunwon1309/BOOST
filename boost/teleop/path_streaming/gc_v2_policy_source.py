@@ -492,8 +492,12 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                             if wrist_rgb is None:
                                 raise ValueError("invalid right-wrist camera dimensions")
                             if encoded_key is None:
-                                preview = np.hstack((cv2.cvtColor(head_rgb, cv2.COLOR_RGB2BGR),
-                                                     cv2.cvtColor(wrist_rgb, cv2.COLOR_RGB2BGR)))
+                                padding = wrist_rgb.shape[0] - head_rgb.shape[0]
+                                head_preview = cv2.copyMakeBorder(
+                                    head_rgb, padding // 2, padding - padding // 2, 0, 0,
+                                    cv2.BORDER_CONSTANT,
+                                )
+                                preview = cv2.cvtColor(np.hstack((head_preview, wrist_rgb)), cv2.COLOR_RGB2BGR)
                                 cv2.imwrite(str(log_dir / "policy_input_head_right_wrist.png"), preview)
                             encoded = inference.encode_v3(head_rgb, wrist_rgb)
                         else:

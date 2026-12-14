@@ -210,7 +210,7 @@ assert len(outputs) == 4 + len(CHECKPOINTS)
 from pathlib import Path
 from boost.perception.dataset_config import GC_OBJ_ONLY
 from boost.perception.policy_learning.v3_gc_obj import (
-    CHECK_DIR, CMD_FILE, CMD_NORM, GC_OBJ_DIR, LABEL_DIR, LABEL_OBJ_DIR,
+    CHECK_DIR, CMD_FILE, CMD_NORM, GC_OBJ_DIR, IMAGE_ROOT, LABEL_DIR, LABEL_OBJ_DIR,
     NODES, OUTPUT_ROOT, ROWS, SPLIT, THETA_SUMMARY, V1_ROOT, V2_ROOT, V3_ROOT,
     _LABEL_NAMES, _check_config, _check_inputs,
 )
@@ -221,6 +221,7 @@ from boost.perception.policy_learning.readout_pack import (
 )
 assert GC_OBJ_ONLY
 assert GC_OBJ_DIR == V3_ROOT / "gc_obj"
+assert IMAGE_ROOT == stages.IMAGE_ROOT
 token = Path("/fixed/head/tokens.npy")
 inputs, outputs = _check_inputs(token, gc_obj_only=True)
 assert THETA_SUMMARY in inputs

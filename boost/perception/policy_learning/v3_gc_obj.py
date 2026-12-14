@@ -27,6 +27,7 @@ CMD_FILE = stages.CMD_FILE
 CMD_NORM = stages.CMD_MEAN_STD
 NODES = stages.NODES
 SPLIT = stages.SPLIT
+IMAGE_ROOT = stages.IMAGE_ROOT
 ALIGN_REF = V3_ROOT / "align_ref_v2.json"
 LABEL_DIR = V3_ROOT / "labels_cmd"
 THETA_SUMMARY = ANALYSIS_ROOT / "grasp_rule/summary.json"

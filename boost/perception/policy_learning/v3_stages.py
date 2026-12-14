@@ -553,6 +553,24 @@ def _mem_available_bytes() -> int:
     raise PolicyLearningError("MemAvailable is missing from /proc/meminfo")
 
 
+def _cgroup_memory_stats() -> tuple[int | None, int | None]:
+    """Return the current cgroup-v2 memory limit and usage, when available."""
+    try:
+        relative = next(
+            line.split(":", 2)[2].strip()
+            for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
+            if line.startswith("0::")
+        )
+        cgroup = Path("/sys/fs/cgroup") / relative.lstrip("/")
+        limit_text = (cgroup / "memory.max").read_text(encoding="ascii").strip()
+        current_text = (cgroup / "memory.current").read_text(encoding="ascii").strip()
+        limit = None if limit_text == "max" else int(limit_text)
+        current = int(current_text)
+        return limit, current
+    except (OSError, StopIteration, ValueError):
+        return None, None
+
+
 def _preload_head_tokens(path: Path, device: torch.device) -> tuple[torch.Tensor | np.ndarray, str, dict]:
     cache = np.load(path, mmap_mode="r", allow_pickle=False)
     if cache.ndim != 3 or tuple(cache.shape[1:]) != (196, 768) or cache.dtype != np.float16:
@@ -560,8 +578,11 @@ def _preload_head_tokens(path: Path, device: torch.device) -> tuple[torch.Tensor
     token_bytes = int(cache.nbytes)
     cuda_free, cuda_total = torch.cuda.mem_get_info(device)
     host_available = _mem_available_bytes()
+    cgroup_limit, cgroup_current = _cgroup_memory_stats()
+    cgroup_headroom = (None if cgroup_limit is None else max(0, cgroup_limit - int(cgroup_current or 0)))
     gpu_threshold = token_bytes + 3 * 1024**3
     host_threshold = token_bytes + 2 * 1024**3
+    pinned_peak_threshold = 2 * token_bytes + 2 * 1024**3
     load_started = time.perf_counter()
     mode = "memmap_fp16"
     reason = None
@@ -574,7 +595,8 @@ def _preload_head_tokens(path: Path, device: torch.device) -> tuple[torch.Tensor
             chunk = torch.from_numpy(np.array(cache[start:end], copy=True))
             storage[start:end].copy_(chunk.to(device=device, dtype=torch.float16))
         del cache
-    elif host_available >= host_threshold:
+    elif (host_available >= host_threshold
+          and (cgroup_headroom is None or cgroup_headroom >= pinned_peak_threshold)):
         try:
             storage = torch.empty(cache.shape, dtype=torch.float16, device="cpu", pin_memory=True)
         except RuntimeError as exc:
@@ -589,13 +611,20 @@ def _preload_head_tokens(path: Path, device: torch.device) -> tuple[torch.Tensor
                 storage[start:end].copy_(chunk)
             del cache
     else:
-        reason = "MemAvailable below token bytes + 2 GiB"
+        if host_available < host_threshold:
+            reason = "MemAvailable below token bytes + 2 GiB"
+        else:
+            reason = "cgroup headroom below 2 * token bytes + 2 GiB"
     info = {
         "mode": mode, "token_bytes": token_bytes,
         "cuda_free_bytes_before": int(cuda_free), "cuda_total_bytes": int(cuda_total),
         "cuda_threshold_bytes": int(gpu_threshold),
         "mem_available_bytes_before": int(host_available),
         "mem_available_threshold_bytes": int(host_threshold),
+        "pinned_peak_threshold_bytes": int(pinned_peak_threshold),
+        "cgroup_memory_max_bytes": cgroup_limit,
+        "cgroup_memory_current_bytes": cgroup_current,
+        "cgroup_memory_headroom_bytes": cgroup_headroom,
         "load_seconds": time.perf_counter() - load_started,
     }
     if reason:

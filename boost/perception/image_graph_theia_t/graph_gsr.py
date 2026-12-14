@@ -172,7 +172,7 @@ def _build_features_and_knn() -> dict:
         "inputs_manifest_sha256": manifest_sha,
         "source_sha256": {
             "I3.done.json": sha256_file(OUTPUT_ROOT / "I3.done.json"),
-            "graph_right/nodes.npz": sha256_file(OUTPUT_ROOT / "graph_right/nodes.npz"),
+            "graph/nodes.npz": sha256_file(OUTPUT_ROOT / "graph/nodes.npz"),
             "graph/time_align.json": sha256_file(OUTPUT_ROOT / "graph/time_align.json"),
             **{f"graph/pca_{camera}.npz": sha256_file(OUTPUT_ROOT / "graph" / f"pca_{camera}.npz") for camera in CAMERAS},
         },

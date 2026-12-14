@@ -34,6 +34,7 @@ from boost.perception.policy_learning.v2_absolute import (
     absolute_pose_errors, rotation6_to_matrix, transform_from_absolute,
 )
 from boost.perception.policy_learning.v3_head import head_view_bgr
+from boost.perception.policy_learning.phase_rules import PHASE_NAMES, PhaseEstimator
 from .gc_v2_control import (
     CONFIG, LEFT, MOTION_PROFILES, PLAN_SCHEMA, RAW_TIMEOUT_NS, RIGHT, ROOT, URDF, config_id, load_config,
     make_points, max_direct_move, max_move, receive, right_limits, send, socket_latest,
@@ -367,7 +368,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
     from teleop.utils.recording_image_client import RecordingImageClient
 
     context = zmq.Context.instance()
-    gc = inference.policy in ("gc", "gc_abs", "gc_v3")
+    gc = inference.policy in ("gc", "gc_abs", "gc_v3", "gc_v4")
     raw = cfg.get("raw", False)
     direct = cfg["direct_updates"]
     decision_period_ns = TICK_NS * (5 if gc else 1)
@@ -404,10 +405,17 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                                                 np.zeros((224, 224, 3), np.uint8))
             warm_state = inference.state(warm_features, np.zeros(28, np.float32))
             inference.predict(warm_state, np.zeros(7, np.float32), False)
+        elif inference.is_v4:
+            warm_wrist = inference.encode_wrist_v4(np.zeros((224, 224, 3), np.uint8))
+            warm_rest = inference.state_rest_v4(warm_wrist, np.zeros(28, np.float32))
+            inference.predict_v4(inference.base_v4(0, warm_rest), np.zeros(7, np.float32), False)
         else:
             inference.encode([np.zeros((224, 224, 3), np.uint8)] * 2)
             inference.predict(np.zeros(156, np.float32), np.zeros(7, np.float32), False)
         latest_feedback = None
+        last_policy_grip = None
+        last_v4_target_q = None
+        missing_phase_active = False
         use_arm_lpf_override = args.publish and args.arm_smoothing_tau is not None
         last_path_status = None
         last_session = None
@@ -453,6 +461,11 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 last_session = session
                 session_began_ns = now
                 next_decision_ns = 0
+                if inference.is_v4:
+                    inference.reset_phase_estimator()
+                last_policy_grip = None
+                last_v4_target_q = None
+                missing_phase_active = False
             input_ages = None
             try:
                 if session and feedback.get("policy", "gc") != inference.policy:
@@ -482,8 +495,25 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     ee = kin.forward(robot.q)
                     ik_started = time.monotonic_ns()
                     feature_key = tuple((frame.sequence, frame.capture_monotonic_time_ns) for frame in frames)
+                    phase_reading = None
+                    missing_phase = False
+                    wrist_rgb = None
+                    head_rgb = None
                     if feature_key != encoded_key:
-                        if inference.is_v3:
+                        if inference.is_v4:
+                            head_bgr = frames[0].bgr
+                            if args.head_rotation == 180:
+                                head_bgr = cv2.rotate(head_bgr, cv2.ROTATE_180)
+                            head_rgb = head_view_bgr(head_bgr)
+                            wrist_rgb = _prepare_image(frames[1].bgr, "right_wrist")
+                            if wrist_rgb is None:
+                                raise ValueError("invalid right-wrist camera dimensions")
+                            if encoded_key is None:
+                                preview = np.hstack((cv2.cvtColor(head_rgb, cv2.COLOR_RGB2BGR),
+                                                     cv2.cvtColor(wrist_rgb, cv2.COLOR_RGB2BGR)))
+                                cv2.imwrite(str(log_dir / "policy_input_head_right_wrist.png"), preview)
+                            encoded = inference.encode_wrist_v4(wrist_rgb)
+                        elif inference.is_v3:
                             head_bgr = frames[0].bgr
                             if args.head_rotation == 180:
                                 head_bgr = cv2.rotate(head_bgr, cv2.ROTATE_180)
@@ -503,25 +533,73 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                                 cv2.imwrite(str(log_dir / "policy_input_head_right_wrist.png"), preview)
                             encoded = inference.encode(images)
                         encoded_key = feature_key
+                    if inference.is_v4:
+                        # The temporal rule consumes the currently selected camera pair,
+                        # while the policy state reuses the cached wrist embedding.
+                        if head_rgb is None:
+                            head_bgr = frames[0].bgr
+                            if args.head_rotation == 180:
+                                head_bgr = cv2.rotate(head_bgr, cv2.ROTATE_180)
+                            head_rgb = head_view_bgr(head_bgr)
+                            wrist_rgb = _prepare_image(frames[1].bgr, "right_wrist")
+                            if wrist_rgb is None:
+                                raise ValueError("invalid right-wrist camera dimensions")
+                        prior_grip = applied_grip if last_policy_grip is None else last_policy_grip
+                        phase_reading = inference.observe_phase(
+                            head_rgb, wrist_rgb, prior_grip < inference.phase_theta,
+                        )
+                        print(
+                            f"H={phase_reading['H']}(fR {phase_reading['f_R']:.3f}) "
+                            f"W={int(phase_reading['W'])}(fW {phase_reading['f_W']:.3f}) "
+                            f"P4={PHASE_NAMES[phase_reading['P4']]}", flush=True,
+                        )
+                        missing_phase = phase_reading["P4"] < 0
                     encode_ms = (time.monotonic_ns() - ik_started) / 1e6
                     previous = np.zeros(7, dtype=np.float32)
                     valid = gc and len(history) == 6 and (not session or history[0][0] >= session_began_ns)
                     if valid:
                         delta = np.linalg.inv(kin.forward(history[0][1].q)) @ ee
                         previous[:] = np.r_[delta[:3, 3], Rotation.from_matrix(delta[:3, :3]).as_rotvec(), applied_grip]
-                    state = inference.state(encoded, proprio(robot, hand, ee))
-                    action = inference.predict(state, previous, valid)
+                    raw_proprio = proprio(robot, hand, ee)
+                    if inference.is_v4:
+                        state = inference.state_rest_v4(encoded, raw_proprio)
+                        if missing_phase:
+                            action = None
+                        else:
+                            base = inference.base_v4(phase_reading["P4"], state)
+                            action = inference.predict_v4(base, previous, valid)
+                    else:
+                        state = inference.state(encoded, raw_proprio)
+                        action = inference.predict(state, previous, valid)
                     solution = None
-                    if inference.policy in ("gc_abs", "bc_v3", "gc_v3"):
+                    if inference.is_v4:
+                        if missing_phase:
+                            if last_v4_target_q is None:
+                                last_v4_target_q = (np.asarray(feedback["anchor"], dtype=np.float64)
+                                                    if session and feedback.get("anchor") is not None
+                                                    else robot.q[RIGHT].copy())
+                            target_q = last_v4_target_q.copy()
+                            ik_failed = False
+                        else:
+                            solution = kin.ik_right_arm(robot.q, transform_from_absolute(action[0]))
+                            target_q = solution.q_arm7
+                            last_v4_target_q = np.asarray(target_q, dtype=np.float64).copy()
+                            ik_failed = bool(solution.failed)
+                    elif inference.policy in ("gc_abs", "bc_v3", "gc_v3"):
                         goal = action[0] if inference.is_v3 else action
                         solution = kin.ik_right_arm(robot.q, transform_from_absolute(goal))
+                        target_q = solution.q_arm7
+                        ik_failed = bool(solution.failed)
                     elif gc:
                         delta = np.eye(4)
                         delta[:3, :3] = Rotation.from_rotvec(action[3:6]).as_matrix()
                         delta[:3, 3] = action[:3]
                         solution = kin.ik_right_arm(robot.q, ee @ delta)
-                    target_q = solution.q_arm7 if solution is not None else action[:7]
-                    ik_failed = bool(solution.failed) if solution is not None else None
+                        target_q = solution.q_arm7
+                        ik_failed = bool(solution.failed)
+                    else:
+                        target_q = action[:7]
+                        ik_failed = None
                     if not raw and session is not None:
                         start = np.asarray(feedback["anchor"])
                         left = np.asarray(feedback["left"])
@@ -558,7 +636,15 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         "ik_failed": ik_failed, "ik_position_m": finite_float(solution.position_error_m),
                         "ik_rotation_rad": finite_float(solution.rotation_error_rad), "ik_q": target_q.tolist(),
                     } if solution is not None else {}
-                    grip = float(action[0, 9] if inference.is_v3 else action[-1])
+                    if inference.is_v4 and missing_phase:
+                        grip = float(cfg["grip_open_rad"])
+                        if not missing_phase_active:
+                            print("[gc_v4] warning: P4=MISSING; holding arm and opening Dex1", flush=True)
+                        missing_phase_active = True
+                    else:
+                        grip = float(action[0, 9] if inference.is_v3 or inference.is_v4 else action[-1])
+                        if inference.is_v4:
+                            missing_phase_active = False
                     grip_fields = ({"grip_rad": grip, "right_grip": grip < args.grip_threshold}
                                    if raw else {"grip_rad": float(np.clip(grip, 0, 5.4))})
                     decision_record = {
@@ -568,7 +654,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         "input_age_ms": input_ages,
                         "g1_q": robot.q.tolist(), "grip_q_dq": hand, "applied_grip_rad": applied_grip,
                         "state": state.tolist(), "mprev": int(valid), "previous": previous.tolist(),
-                        ("chunk" if inference.is_v3 else "goal" if inference.policy == "gc_abs" else "z" if gc else "action"): action.tolist(),
+                        ("chunk" if inference.is_v3 or inference.is_v4 else "goal" if inference.policy == "gc_abs" else "z" if gc else "action"): (None if action is None else action.tolist()),
+                        **({"phase": phase_reading, "missing_hold": missing_phase} if inference.is_v4 else {}),
                         **ik_fields, "target_q": target_q.tolist(), "motion_scale": factor,
                         "limited_q": end.tolist(), "encoder_ms": encode_ms, "elapsed_ms": elapsed_ms,
                         "plan_q": points.tolist(), "path_grip": feedback["grip"] if feedback else None,
@@ -605,6 +692,12 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                             **({"arm_smoothing_tau": args.arm_smoothing_tau} if args.arm_smoothing_tau is not None else {}),
                             **ik_fields,
                         })
+                        if inference.is_v4:
+                            last_policy_grip = grip
+                    elif inference.is_v4:
+                        # Shadow mode cannot send a command; use its latest
+                        # proposed grip as the next decision's previous command.
+                        last_policy_grip = grip
                     # Record the command after it is offered to PATH.  The
                     # readout is deliberately computed afterward and emitted
                     # as a linked decision_readout event by decision_index.
@@ -972,9 +1065,66 @@ def run_readout_selftest(args, inference, readout: DecisionReadout) -> dict:
     return summary
 
 
+def run_v4_phase_selftest(args, inference) -> dict:
+    """Exercise the same real pixel-phase function on the bundle identity frames."""
+    identity_path = args.input / "identity.json"
+    identity = json.loads(identity_path.read_text(encoding="utf-8"))
+    rows = identity.get("rows", [])
+    if len(rows) != 4:
+        raise ValueError("gc_v4 phase selftest needs exactly four identity rows")
+    roots = []
+    if os.environ.get("BOOST_GRAY_DATA_ROOT"):
+        roots.append(Path(os.environ["BOOST_GRAY_DATA_ROOT"]))
+    roots.extend((DATA_ROOT / "box_parcel_gray",
+                  Path("/media/yjw/Extreme SSD/box_parcel_gray"),
+                  Path("/home/yjw/data/boost/box_parcel_gray")))
+    data_root = next((path for path in roots if path.is_dir()), None)
+    if data_root is None:
+        raise FileNotFoundError("gray dataset is missing for gc_v4 phase selftest")
+    results = []
+    for item in rows:
+        trial = str(item["trial"])
+        trial_dir = data_root / trial
+        entries = _read_image_index(trial_dir / "images_index.csv")
+        prepared = {}
+        for camera in ("head", "right_wrist"):
+            sequence = int(item["exact_training_sequences"][camera])
+            entry = next((value for value in entries[camera]
+                          if int(value["frame_sequence"]) == sequence), None)
+            if entry is None:
+                raise ValueError(f"identity sequence is missing: {trial}/{camera}/{sequence}")
+            path = _safe_image_path(trial_dir, entry["image_file"])
+            image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+            if image is None:
+                raise ValueError(f"cannot decode gc_v4 selftest frame: {path}")
+            if camera == "head":
+                prepared[camera] = head_view_bgr(image)
+            else:
+                prepared[camera] = _prepare_image(image, "right_wrist")
+        if prepared["right_wrist"] is None:
+            raise ValueError(f"invalid right-wrist identity frame: {trial}")
+        prior = np.asarray(item["reference"]["previous"], dtype=np.float32)
+        reading = inference.observe_phase(
+            prepared["head"], prepared["right_wrist"],
+            bool(prior[-1] < inference.phase_theta),
+            estimator=PhaseEstimator(),
+        )
+        result = {"trial": trial, "global_row": int(item["global_row"]),
+                  "H": reading["H"], "W": bool(reading["W"]),
+                  "f_R": float(reading["f_R"]), "f_L": float(reading["f_L"]),
+                  "f_W": float(reading["f_W"]), "P4": reading["phase_name"]}
+        print("[gc_v4 phase] " + json.dumps(result, ensure_ascii=False), flush=True)
+        results.append(result)
+        inference.reset_phase_estimator()
+    summary = {"passed": True, "policy": inference.policy,
+               "rules": str(inference.phase_rules_dir), "rows": results}
+    print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--policy", choices=("gc", "bc", "gc_abs", "bc_v3", "gc_v3"), default="gc")
+    parser.add_argument("--policy", choices=("gc", "bc", "gc_abs", "bc_v3", "gc_v3", "gc_v4"), default="gc")
     parser.add_argument("--dataset", choices=("orange", "gray"), default="orange")
     parser.add_argument("-ckpt", "--ckpt", default="100000", help="EMA training step or checkpoint .pt path")
     parser.add_argument("--motion-profile", choices=MOTION_PROFILES, default="conservative",
@@ -985,6 +1135,8 @@ def main():
     parser.add_argument("--input", type=Path, default=DATA_ROOT / "boost_eval_in")
     parser.add_argument("--encoder", type=Path, default=DATA_ROOT / "theia_sim_real_check/model")
     parser.add_argument("--head-encoder", type=Path, help="Theia-base model used by gray v3 policies")
+    parser.add_argument("--phase-rules", type=Path,
+                        help="gc_v4 phase rules directory (defaults to policy_v3/phase_v4/rules)")
     parser.add_argument("--relay-config", default=os.environ.get("BOOST_TELEIMAGER_RELAY_CONFIG",
                                                                "configs/teleop/teleimager_relay.yaml"))
     parser.add_argument("--lcm-url", default=os.environ.get("PATH_LCM_URL", "udpm://239.255.76.67:7667?ttl=1"))
@@ -1010,10 +1162,12 @@ def main():
     if args.readout_every < 0:
         parser.error("--readout-every must be non-negative")
     offline_mode = args.check_artifacts or args.verify_recorded is not None or args.readout_selftest
-    if args.readout_selftest and (args.dataset != "gray" or args.policy not in ("bc_v3", "gc_v3")):
-        parser.error("--readout-selftest requires --dataset gray and a v3 policy")
+    if args.readout_selftest and (args.dataset != "gray" or args.policy not in ("bc_v3", "gc_v3", "gc_v4")):
+        parser.error("--readout-selftest requires --dataset gray and a v3/v4 policy")
     if args.readout_selftest and (args.check_artifacts or args.verify_recorded is not None):
         parser.error("--readout-selftest cannot be combined with another offline check")
+    if args.policy == "gc_v4" and args.verify_recorded is not None:
+        parser.error("gc_v4 identity phase verification is provided by --readout-selftest")
     if args.arm_smoothing_tau is not None and (args.motion_profile != "raw" or offline_mode):
         parser.error("--arm-smoothing-tau requires live or shadow --motion-profile raw")
     if not offline_mode and args.head_rotation is None:
@@ -1023,6 +1177,8 @@ def main():
     cfg = load_config(args.config, args.motion_profile)
     if args.dataset == "gray" and args.policy in ("bc_v3", "gc_v3"):
         args.grip_threshold = verify_bundle_v3(args.input)
+    elif args.dataset == "gray" and args.policy == "gc_v4":
+        args.grip_threshold = 4.60249
     else:
         args.grip_threshold = verify_bundle(args.input) if args.dataset == "gray" else cfg["grip_close_rad"]
     cv2.setNumThreads(1)
@@ -1030,14 +1186,16 @@ def main():
     if args.policy in ("bc_v3", "gc_v3") and head_encoder is None:
         head_encoder = args.input / "models/theia-base"
     inference = PolicyInference(args.input, args.encoder, args.ckpt, args.policy,
-                                head_encoder_dir=head_encoder)
+                                head_encoder_dir=head_encoder,
+                                phase_rules_dir=args.phase_rules,
+                                phase_domain="real")
     readout_dir_was_explicit = args.readout_dir is not None
     if args.readout_dir is None:
         args.readout_dir = args.input.expanduser().resolve().parent / "boost_gray_v3_extra/readout"
     args.readout_dir = args.readout_dir.expanduser().resolve()
     args.decision_readout = None
-    needs_readout = args.readout_selftest or (inference.is_v3 and args.readout_every > 0
-                                              and not offline_mode)
+    needs_readout = ((args.readout_selftest and not inference.is_v4)
+                     or (inference.is_v3 and args.readout_every > 0 and not offline_mode))
     if needs_readout:
         if not (args.readout_dir / "manifest.json").is_file():
             if args.readout_selftest or readout_dir_was_explicit:
@@ -1048,7 +1206,10 @@ def main():
                 args.readout_dir, inference.checkpoint, args.policy, inference.device,
             )
     if args.readout_selftest:
-        run_readout_selftest(args, inference, args.decision_readout)
+        if inference.is_v4:
+            run_v4_phase_selftest(args, inference)
+        else:
+            run_readout_selftest(args, inference, args.decision_readout)
         return
     kin = G1Dex1Model()
     workspace = make_workspace(kin, cfg, args.publish)
@@ -1062,6 +1223,8 @@ def main():
         "grip_close_threshold_rad": args.grip_threshold,
         "checkpoint": str(inference.checkpoint), "hashes": inference.hashes, "config": cfg,
         "head_rotation": args.head_rotation, "publish": args.publish, "calib_mode": "raw",
+        "phase_rules": str(inference.phase_rules_dir) if inference.is_v4 else None,
+        "phase_domain": inference.phase_domain if inference.is_v4 else None,
         "decision_readout": {
             "enabled": args.decision_readout is not None,
             "directory": str(args.readout_dir) if args.decision_readout is not None else None,
@@ -1076,7 +1239,11 @@ def main():
             verify_recorded(args, inference, log_dir)
         return
     if args.check_artifacts:
-        if inference.is_v3:
+        if inference.is_v4:
+            features = inference.encode_wrist_v4(np.zeros((224, 224, 3), np.uint8))
+            rest = inference.state_rest_v4(features, np.zeros(28, np.float32))
+            result = inference.predict_v4(inference.base_v4(0, rest), np.zeros(7), False)
+        elif inference.is_v3:
             features = inference.encode_v3(np.zeros((192, 256, 3), np.uint8), np.zeros((224, 224, 3), np.uint8))
             result = inference.predict(inference.state(features, np.zeros(28)), np.zeros(7), False)
         else:

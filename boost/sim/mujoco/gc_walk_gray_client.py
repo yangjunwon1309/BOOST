@@ -43,6 +43,7 @@ from boost.perception.policy_learning.decision_readout import DecisionReadout
 from boost.perception.policy_learning.v3_common import BUNDLE_ROOT as V3_BUNDLE_ROOT, V3_ROOT as V3_POLICY_ROOT
 from boost.perception.policy_learning.v3_head import head_view, head_view_from_rgb
 from boost.perception.policy_learning.gray_real_bundle_v3 import verify_bundle
+from boost.perception.policy_learning.phase_rules import PHASE_NAMES
 from boost.perception.policy_learning.v2_absolute import absolute_pose_errors, transform_from_absolute
 from boost.perception.policy_learning.v2_runtime import (
     _load_norm, _state_from_pooled, gc_abs_act,
@@ -1369,8 +1370,8 @@ class GrayClient:
                  output_root: Path = OUTPUT_ROOT, head_cam_calib: str = "auto",
                  record_shadow: bool = False, readout_every: int = 1,
                  readout_noise: bool = True, flow_noise: str = "zero", flow_seed: int = 0):
-        if policy not in ("bc", "gc_abs", "bc_v3", "gc_v3"):
-            raise ValueError("gray policy must be bc, gc_abs, bc_v3, or gc_v3")
+        if policy not in ("bc", "gc_abs", "bc_v3", "gc_v3", "gc_v4"):
+            raise ValueError("gray policy must be bc, gc_abs, bc_v3, gc_v3, or gc_v4")
         if record_shadow and policy != "bc_v3":
             raise ValueError("--record-shadow is allowed only with --policy bc_v3")
         if calib not in ("mean_shift", "raw", "hybrid"):
@@ -1391,8 +1392,9 @@ class GrayClient:
         self.flow_seed = int(flow_seed)
         self.head_cam_calib_request = head_cam_calib
         self.is_v3 = policy in ("bc_v3", "gc_v3")
+        self.is_v4 = policy == "gc_v4"
         self.calib = calib
-        self.decision_interval = DECISION_CYCLES if policy in ("gc_abs", "gc_v3") else 1
+        self.decision_interval = DECISION_CYCLES if policy in ("gc_abs", "gc_v3", "gc_v4") else 1
         self.checkpoint = checkpoint_path.expanduser().resolve()
         self.gc_reference_path = None
         if policy == "gc_v3":
@@ -1451,6 +1453,7 @@ class GrayClient:
         self.grasp_threshold = _right_threshold()
         self.input_equality, self.input_samples = _gray_input_equality_check()
         self.v3_policy = None
+        self.v4_policy = None
         self.v3_startup_checks = None
         if self.is_v3:
             self.v3_policy = PolicyInference(
@@ -1467,6 +1470,16 @@ class GrayClient:
             self.decision_readout = (DecisionReadout(
                 V3_POLICY_ROOT / "readout", self.checkpoint, policy, self.device,
             ) if self.readout_every else None)
+        elif self.is_v4:
+            self.v4_policy = PolicyInference(
+                input_dir=self.v3_bundle, encoder_dir=None, checkpoint=self.checkpoint,
+                policy=policy, device=self.device,
+                phase_rules_dir=V3_POLICY_ROOT / "phase_v4/rules", phase_domain="sim",
+            )
+            self.theia = self.v4_policy.encoder
+            self.policy_model = None
+            self.gc_abs_check = None
+            self.decision_readout = None
         else:
             self.theia = load_theia_model()
             self.policy_model = _strict_load(self.checkpoint, policy, self.device)
@@ -1503,6 +1516,8 @@ class GrayClient:
                 "path": str(self.v3_bundle), "verified": True,
                 "grip_close_threshold_rad": self.v3_bundle_grip_threshold,
             } if self.is_v3 else None),
+            "phase_rules": (str(V3_POLICY_ROOT / "phase_v4/rules") if self.is_v4 else None),
+            "phase_domain": ("sim" if self.is_v4 else None),
             "head_calib": "none" if self.is_v3 else None,
             "head_cam_calib": self.head_camera_renderer.metadata,
             "v3_startup_checks": self.v3_startup_checks,
@@ -1574,6 +1589,24 @@ class GrayClient:
             transform_pooled(pooled["right_wrist_pooled"], "right_wrist", self.calib),
         )).astype(np.float32)
         return base, head_view_rgb, pooled_pair
+
+    def _v4_condition(self, closed: bool) -> tuple[np.ndarray | None, dict, np.ndarray]:
+        if self.v4_policy is None:
+            raise RuntimeError("v4 observation requested for a non-v4 policy")
+        head = self.head_camera_renderer.render(self.data)
+        head_view_rgb = head_view_from_rgb(head)
+        wrist_full = _render_rgb(self.renderer, self.data, "right_wrist_camera")
+        wrist_rgb = _prepare_image(cv2.cvtColor(wrist_full, cv2.COLOR_RGB2BGR), "right_wrist")
+        if wrist_rgb is None:
+            raise RuntimeError("gray v4 right-wrist image did not satisfy client preprocessing")
+        reading = self.v4_policy.observe_phase(head_view_rgb, wrist_rgb, closed)
+        pooled = _encode_theia_pair(self.theia, head, wrist_full)
+        proprio = _proprio_from_sim(self.model, self.data, self.hand, self.sim)
+        observation = {**pooled, "proprio": proprio}
+        normalized_state = _state_from_pooled(observation, self.norm, self.calib)
+        base = (None if reading["P4"] < 0
+                else self.v4_policy.base_v4(reading["P4"], normalized_state[64:156]))
+        return base, reading, normalized_state
 
     def _record_shadow_sample(self, records: list[dict[str, Any]], previous,
                               *, cycle: int, started: float, head_view_rgb: np.ndarray,
@@ -1759,6 +1792,8 @@ class GrayClient:
         self.run_index += 1
         run_number = self.run_index
         self.active = True
+        if self.v4_policy is not None:
+            self.v4_policy.reset_phase_estimator()
         started = float(begun["sim_time"])
         telemetry = GrayEpisodeTelemetry.from_reply(begun)
         assist_attached_current = bool(begun.get("assist_attached", False))
@@ -1817,6 +1852,7 @@ class GrayClient:
         shadow_records: list[dict[str, Any]] = []
         shadow_previous = None
         active_arm_command = None
+        v4_missing_active = False
         cycle = 0
         stop_status = "complete"
         failure = None
@@ -1944,10 +1980,100 @@ class GrayClient:
                             )
                         if self.policy_name == "gc_v3":
                             prior_hand_pose = self._hand_pose_pelvis()
+                    elif self.is_v4:
+                        decision_started = time.perf_counter()
+                        q29 = _q29_from_sim(self.model, self.data).astype(np.float64)
+                        base, phase_reading, _normalized_state = self._v4_condition(
+                            grip_command < self.v4_policy.phase_theta,
+                        )
+                        if prior_hand_pose is not None:
+                            p_prev, R_prev = prior_hand_pose
+                            p_now, R_now = self._hand_pose_pelvis()
+                            zhat = np.r_[
+                                R_prev.T @ (p_now - p_prev),
+                                Rotation.from_matrix(R_prev.T @ R_now).as_rotvec(),
+                                grip_command,
+                            ].astype(np.float32)
+                            mprev = 1
+                        else:
+                            zhat = np.zeros(7, dtype=np.float32)
+                            mprev = 0
+                        print(
+                            f"H={phase_reading['H']}(fR {phase_reading['f_R']:.3f}) "
+                            f"W={int(phase_reading['W'])}(fW {phase_reading['f_W']:.3f}) "
+                            f"P4={phase_reading['phase_name']}", flush=True,
+                        )
+                        decision_index = len(decisions)
+                        if phase_reading["P4"] < 0:
+                            if not v4_missing_active:
+                                print("[gc_v4] warning: P4=MISSING; holding arm and opening Dex1", flush=True)
+                            v4_missing_active = True
+                            if active_arm_command is None:
+                                active_arm_command = q29[self.kinematics.arm_positions].copy()
+                            grip_command = float(self.stroke.open_rad)
+                            chunk = np.zeros((5, 10), dtype=np.float32)
+                            decisions.append({
+                                "time_s": float(self.data.time - started), "chunk_50": None,
+                                "waypoint1": None, "phase": phase_reading,
+                                "missing_hold": True, "ik_failed": None,
+                                "grip_command_sent_rad": grip_command,
+                                "zhat": zhat.astype(float).tolist(), "mprev": mprev,
+                            })
+                            prior_hand_pose = self._hand_pose_pelvis()
+                        else:
+                            v4_missing_active = False
+                            chunk = self.v4_policy.predict_v4(base, zhat, mprev)
+                            if chunk.shape != (5, 10) or not np.isfinite(chunk).all():
+                                raise RuntimeError(f"gray gc_v4 action chunk is invalid: {chunk.shape}")
+                            wp1 = chunk[0]
+                            target = transform_from_absolute(wp1)
+                            solution = self.kinematics.ik_right_arm(q29, target)
+                            active_arm_command = np.clip(
+                                solution.q_arm7, self.kinematics.arm_lower, self.kinematics.arm_upper,
+                            ).astype(np.float64)
+                            grip_raw = float(wp1[9])
+                            grip_command = float(np.clip(
+                                grip_raw, min(self.stroke.closed_rad, self.stroke.open_rad),
+                                max(self.stroke.closed_rad, self.stroke.open_rad),
+                            ))
+                            current_transform = self.kinematics.forward(q29)
+                            movement_mm = float(np.linalg.norm(
+                                target[:3, 3] - current_transform[:3, 3],
+                            ) * 1000.0)
+                            movement_deg = float(np.degrees(Rotation.from_matrix(
+                                current_transform[:3, :3].T @ target[:3, :3],
+                            ).magnitude()))
+                            latency = float((time.perf_counter() - decision_started) * 1000.0)
+                            decision_latency_ms.append(latency)
+                            target_movement_mm.append(movement_mm)
+                            target_movement_deg.append(movement_deg)
+                            ik_errors_mm.append(float(solution.position_error_m * 1000.0))
+                            ik_errors_deg.append(float(np.degrees(solution.rotation_error_rad)))
+                            ik_failed_count += int(bool(solution.failed))
+                            grip_raw_values.append(grip_raw)
+                            grip_sent_values.append(grip_command)
+                            grip_values.append(grip_raw)
+                            decisions.append({
+                                "time_s": float(self.data.time - started),
+                                "chunk_50": chunk.astype(float).tolist(),
+                                "waypoint1": wp1.astype(float).tolist(),
+                                "T_goal": target.astype(float).tolist(),
+                                "phase": phase_reading, "missing_hold": False,
+                                "ik_failed": bool(solution.failed),
+                                "ik_iterations": int(solution.iterations),
+                                "ik_position_error_mm": float(solution.position_error_m * 1000.0),
+                                "ik_rotation_error_deg": float(np.degrees(solution.rotation_error_rad)),
+                                "target_movement_mm": movement_mm, "target_movement_deg": movement_deg,
+                                "grip_raw_rad": grip_raw, "grip_command_sent_rad": grip_command,
+                                "diagnostic_closed": grip_raw < self.v4_policy.phase_theta,
+                                "zhat": zhat.astype(float).tolist(), "mprev": mprev,
+                                "decision_latency_ms": latency,
+                            })
+                            prior_hand_pose = self._hand_pose_pelvis()
                     else:
                         observation = self._observation()
                         q29 = _q29_from_sim(self.model, self.data).astype(np.float64)
-                    if not self.is_v3 and self.policy_name == "bc":
+                    if not self.is_v3 and not self.is_v4 and self.policy_name == "bc":
                         action, _state = self._bc_action(observation)
                         active_arm_command = action[:7].copy()
                         grip_command = float(action[7])
@@ -1958,7 +2084,7 @@ class GrayClient:
                             "grip_command_sent_rad": grip_command,
                             "diagnostic_closed": grip_command <= self.grasp_threshold["theta_median_rad"],
                         })
-                    elif not self.is_v3:
+                    elif not self.is_v3 and not self.is_v4:
                         if prior_hand_pose is None:
                             zhat = np.zeros(7, dtype=np.float32)
                             mprev = 0
@@ -2319,36 +2445,36 @@ class GrayClient:
             "policy_grip_output_min_rad": min(grip_values) if grip_values else None,
             "closed_decision_fraction": closed_cycles / max(1, len(cycle_values["sim_time"])),
             "gripper_open_close_transition_count": transitions,
-            "ik_failure_count": ik_failed_count if self.is_v3 or self.policy_name == "gc_abs" else None,
+            "ik_failure_count": ik_failed_count if self.is_v3 or self.is_v4 or self.policy_name == "gc_abs" else None,
             "ik_failure_rate": (ik_failed_count / len(decisions)
-                                if (self.is_v3 or self.policy_name == "gc_abs") and decisions else None),
-            "ik_position_error_mm_p50": _finite_percentiles(ik_errors_mm)["p50"] if self.is_v3 else None,
-            "ik_position_error_mm_p90": _finite_percentiles(ik_errors_mm)["p90"] if self.is_v3 else None,
-            "ik_rotation_error_deg_p50": _finite_percentiles(ik_errors_deg)["p50"] if self.is_v3 else None,
-            "ik_rotation_error_deg_p90": _finite_percentiles(ik_errors_deg)["p90"] if self.is_v3 else None,
-            "target_movement_mm_p50": _finite_percentiles(target_movement_mm)["p50"] if self.is_v3 else None,
-            "target_movement_mm_p90": _finite_percentiles(target_movement_mm)["p90"] if self.is_v3 else None,
-            "target_movement_deg_p50": _finite_percentiles(target_movement_deg)["p50"] if self.is_v3 else None,
-            "target_movement_deg_p90": _finite_percentiles(target_movement_deg)["p90"] if self.is_v3 else None,
-            "decision_latency_ms_p50": _finite_percentiles(decision_latency_ms)["p50"] if self.is_v3 else None,
-            "decision_latency_ms_p90": _finite_percentiles(decision_latency_ms)["p90"] if self.is_v3 else None,
+                                if (self.is_v3 or self.is_v4 or self.policy_name == "gc_abs") and decisions else None),
+            "ik_position_error_mm_p50": _finite_percentiles(ik_errors_mm)["p50"] if self.is_v3 or self.is_v4 else None,
+            "ik_position_error_mm_p90": _finite_percentiles(ik_errors_mm)["p90"] if self.is_v3 or self.is_v4 else None,
+            "ik_rotation_error_deg_p50": _finite_percentiles(ik_errors_deg)["p50"] if self.is_v3 or self.is_v4 else None,
+            "ik_rotation_error_deg_p90": _finite_percentiles(ik_errors_deg)["p90"] if self.is_v3 or self.is_v4 else None,
+            "target_movement_mm_p50": _finite_percentiles(target_movement_mm)["p50"] if self.is_v3 or self.is_v4 else None,
+            "target_movement_mm_p90": _finite_percentiles(target_movement_mm)["p90"] if self.is_v3 or self.is_v4 else None,
+            "target_movement_deg_p50": _finite_percentiles(target_movement_deg)["p50"] if self.is_v3 or self.is_v4 else None,
+            "target_movement_deg_p90": _finite_percentiles(target_movement_deg)["p90"] if self.is_v3 or self.is_v4 else None,
+            "decision_latency_ms_p50": _finite_percentiles(decision_latency_ms)["p50"] if self.is_v3 or self.is_v4 else None,
+            "decision_latency_ms_p90": _finite_percentiles(decision_latency_ms)["p90"] if self.is_v3 or self.is_v4 else None,
             "grip_raw_min_rad": min(grip_raw_values) if grip_raw_values else None,
             "grip_raw_max_rad": max(grip_raw_values) if grip_raw_values else None,
             "grip_sent_min_rad": min(grip_sent_values) if grip_sent_values else None,
             "grip_sent_max_rad": max(grip_sent_values) if grip_sent_values else None,
-            "gc_ik_failure_count": ik_failed_count if self.policy_name in ("gc_abs", "gc_v3") else None,
+            "gc_ik_failure_count": ik_failed_count if self.policy_name in ("gc_abs", "gc_v3", "gc_v4") else None,
             "gc_ik_failure_rate": (ik_failed_count / len(decisions)
-                                   if self.policy_name in ("gc_abs", "gc_v3") and decisions else None),
+                                   if self.policy_name in ("gc_abs", "gc_v3", "gc_v4") and decisions else None),
             "gc_ik_position_error_mm_p50": _finite_percentiles(ik_errors_mm)["p50"]
-            if self.policy_name in ("gc_abs", "gc_v3") else None,
+            if self.policy_name in ("gc_abs", "gc_v3", "gc_v4") else None,
             "gc_ik_position_error_mm_p90": _finite_percentiles(ik_errors_mm)["p90"]
-            if self.policy_name in ("gc_abs", "gc_v3") else None,
+            if self.policy_name in ("gc_abs", "gc_v3", "gc_v4") else None,
             "gc_ik_rotation_error_deg_p50": _finite_percentiles(ik_errors_deg)["p50"]
-            if self.policy_name in ("gc_abs", "gc_v3") else None,
+            if self.policy_name in ("gc_abs", "gc_v3", "gc_v4") else None,
             "gc_ik_rotation_error_deg_p90": _finite_percentiles(ik_errors_deg)["p90"]
-            if self.policy_name in ("gc_abs", "gc_v3") else None,
+            if self.policy_name in ("gc_abs", "gc_v3", "gc_v4") else None,
             "gc_target_movement_mm_p50": _finite_percentiles(target_movement_mm)["p50"]
-            if self.policy_name in ("gc_abs", "gc_v3") else None,
+            if self.policy_name in ("gc_abs", "gc_v3", "gc_v4") else None,
             "gc_decision_count": len(decisions),
             "decision_count": len(decisions),
             "decision_readout": readout_summary,
@@ -2363,6 +2489,7 @@ class GrayClient:
             "head_calib": "none" if self.is_v3 else None,
             "head_cam_calib": self.head_camera_renderer.metadata,
             "v3_bundle": str(self.v3_bundle) if self.is_v3 else None,
+            "phase_rules": str(V3_POLICY_ROOT / "phase_v4/rules") if self.is_v4 else None,
             "decisions": decisions,
         })
         _atomic_npz(self.run_dir / f"{stem}_cycles.npz", **{
@@ -2598,6 +2725,8 @@ def main(args) -> int:
             checkpoint = V3_POLICY_ROOT / "bc/ema_100000.pt"
         elif args.policy == "gc_v3":
             checkpoint = V3_POLICY_ROOT / "gc/ema_100000.pt"
+        elif args.policy == "gc_v4":
+            checkpoint = V3_POLICY_ROOT / "phase_v4/gc/ema_100000.pt"
         elif args.policy == "bc":
             checkpoint = NORM_PATH.parent / "bc/ema_100000.pt"
         else:

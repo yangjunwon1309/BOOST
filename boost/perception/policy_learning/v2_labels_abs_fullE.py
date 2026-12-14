@@ -120,12 +120,22 @@ def _fullE_targets(query_a: np.ndarray, query_trial: np.ndarray, query_rows: np.
                    a_nodes: np.ndarray, nodes: dict, node_cost: np.ndarray,
                    node_z: np.ndarray, node_z_valid: np.ndarray, node_targets_norm: np.ndarray,
                    z_mean: np.ndarray, z_std: np.ndarray, tau: float,
-                   kappa: float, kappa_z: float, device: torch.device) -> dict:
+                   kappa: float, kappa_z: float, device: torch.device,
+                   query_phase: np.ndarray | None = None,
+                   node_phase: np.ndarray | None = None) -> dict:
     n_rows, n_nodes = len(query_a), len(a_nodes)
     if query_a.ndim != 2 or query_a.shape[1] != 128 or a_nodes.shape != (n_nodes, 128):
         raise PolicyLearningError(f"fullE align feature shape mismatch: rows={query_a.shape}, nodes={a_nodes.shape}")
     node_trial = np.asarray(nodes["trial"], dtype=np.int32)
     node_row = np.asarray(nodes["row"], dtype=np.int64)
+    phase_gate_enabled = query_phase is not None or node_phase is not None
+    if phase_gate_enabled:
+        if query_phase is None or node_phase is None:
+            raise PolicyLearningError("fullE phase gate requires both query_phase and node_phase")
+        query_phase = np.asarray(query_phase, dtype=np.int8)
+        node_phase = np.asarray(node_phase, dtype=np.int8)
+        if query_phase.shape != (n_rows,) or node_phase.shape != (n_nodes,):
+            raise PolicyLearningError("fullE phase gates must match query and node counts")
     if len(node_trial) != n_nodes or node_cost.shape != (n_nodes,) or node_targets_norm.shape != (n_nodes, 10):
         raise PolicyLearningError("fullE graph node arrays have inconsistent lengths")
     valid_node, successor_cost = _successors(nodes, node_cost, node_z_valid)
@@ -156,13 +166,23 @@ def _fullE_targets(query_a: np.ndarray, query_trial: np.ndarray, query_rows: np.
                               & (node_row[valid_ids] <= query_rows[row_index]))
             eligible = ((distances[local] <= tau) & (grip_delta[local] < GRIP_EPSILON)
                         & ~same_nonfuture)
+            if phase_gate_enabled:
+                if query_phase[row_index] < 0:
+                    raise PolicyLearningError("fullE phase-gated queries cannot be MISSING")
+                eligible &= node_phase[valid_ids] == query_phase[row_index]
             selected_positions = np.flatnonzero(eligible)
             primary_count[row_index] = len(selected_positions)
             if not len(selected_positions):
                 # FullE fallback excludes later same-trial rows, then prefers a grip-compatible node.
                 fallback_pool = ~((node_trial[valid_ids] == query_trial[row_index])
                                   & (node_row[valid_ids] > query_rows[row_index]))
+                if phase_gate_enabled:
+                    fallback_pool &= node_phase[valid_ids] == query_phase[row_index]
                 pool_positions = np.flatnonzero(fallback_pool)
+                if phase_gate_enabled and not len(pool_positions):
+                    raise PolicyLearningError(
+                        f"no phase-matched fallback candidate for query {row_index} phase={query_phase[row_index]}"
+                    )
                 grip_positions = pool_positions[grip_delta[local, pool_positions] < GRIP_EPSILON]
                 if len(grip_positions):
                     chosen_position = int(grip_positions[np.argmin(distances[local, grip_positions])])

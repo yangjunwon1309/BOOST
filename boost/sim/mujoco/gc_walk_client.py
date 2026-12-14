@@ -908,7 +908,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
     parser.add_argument("--scene", choices=("orange", "gray"), default="orange")
-    parser.add_argument("--policy", choices=("gc", "bc", "gc_abs", "bc_v3", "gc_v3"), default=None,
+    parser.add_argument("--policy", choices=("gc", "bc", "gc_abs", "bc_v3", "gc_v3", "gc_v4"), default=None,
                         help="policy family (default: gc)")
     parser.add_argument("--calib", choices=("mean_shift", "raw", "hybrid"), default="mean_shift")
     parser.add_argument(
@@ -957,8 +957,8 @@ def main() -> int:
         parser.error("--diag-only requires --scene gray and a v3 policy")
     if args.policy == "gc_abs":
         parser.error("--policy gc_abs is only available with --scene gray")
-    if args.policy in ("bc_v3", "gc_v3"):
-        parser.error("v3 policies are only available with --scene gray")
+    if args.policy in ("bc_v3", "gc_v3", "gc_v4"):
+        parser.error("v3/v4 policies are only available with --scene gray")
     if args.calib != "mean_shift":
         parser.error("--calib is only configurable with --scene gray")
     policy = args.policy or "gc"

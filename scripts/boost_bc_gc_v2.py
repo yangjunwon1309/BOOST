@@ -20,7 +20,8 @@ def main() -> int:
                                            "sim_views", "sim_tokens", "gc_align", "check_gc_align",
                                            "sim_views_v2", "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2",
                                            "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj",
-                                           "readout_pack"))
+                                           "readout_pack", "v4_sim_wrist", "v4_rules", "v4_phase",
+                                           "v4_align", "v4_graph", "v4_labels", "v4_gc", "v4_check"))
     args = parser.parse_args()
     from boost.perception.dataset_config import BOOST_DATASET
     if BOOST_DATASET == "gray" and args.stage in ("labels", "gc", "sim_eval"):
@@ -32,7 +33,8 @@ def main() -> int:
                                                   "sim_views", "sim_tokens", "gc_align", "check_gc_align",
                                                   "sim_views_v2", "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2",
                                                   "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj",
-                                                  "readout_pack"):
+                                                  "readout_pack", "v4_sim_wrist", "v4_rules", "v4_phase",
+                                                  "v4_align", "v4_graph", "v4_labels", "v4_gc", "v4_check"):
         parser.error(f"stage {args.stage!r} is only available for BOOST_DATASET=gray")
     if args.stage == "state":
         from boost.perception.policy_learning.v2_dataset import run_v2_state
@@ -81,6 +83,22 @@ def main() -> int:
     elif args.stage == "readout_pack":
         from boost.perception.policy_learning.readout_pack import run_readout_pack
         result = run_readout_pack()
+    elif args.stage in ("v4_sim_wrist", "v4_rules", "v4_phase", "v4_align", "v4_graph",
+                        "v4_labels", "v4_gc", "v4_check"):
+        import os
+        os.environ.setdefault("HF_HUB_CACHE", "/home/yjw/data/boost/models/theia-base_hf_cache")
+        os.environ.setdefault("HF_MODULES_CACHE", "/home/yjw/data/boost/models/theia-base_hf_modules")
+        from boost.perception.policy_learning import gray_v4_phase
+        result = {
+            "v4_sim_wrist": gray_v4_phase.run_v4_sim_wrist,
+            "v4_rules": gray_v4_phase.run_v4_rules,
+            "v4_phase": gray_v4_phase.run_v4_phase,
+            "v4_align": gray_v4_phase.run_v4_align,
+            "v4_graph": gray_v4_phase.run_v4_graph,
+            "v4_labels": gray_v4_phase.run_v4_labels,
+            "v4_gc": gray_v4_phase.run_v4_gc,
+            "v4_check": gray_v4_phase.run_v4_check,
+        }[args.stage]()
     elif args.stage in ("cmd_targets", "head_cache", "theia_base", "labels_cmd",
                         "head_tokens", "bc_v3", "gc_v3", "check_v3", "bundle_v3",
                         "sim_views", "sim_tokens", "gc_align", "check_gc_align",

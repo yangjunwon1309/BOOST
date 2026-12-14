@@ -1,195 +1,313 @@
-"""Optional pre-lift recovery for a Dex1 that closes to its empty endpoint."""
+"""Graph-supported post-processing of a Dex1 grasp. No transport or model I/O."""
 
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
+import json
 
 import numpy as np
 
-EMPTY_TOLERANCE = .015
-STILL_DQ = .12
-CONFIRM_NS = 200_000_000
-CHECK_NS = 800_000_000
-MAX_SAMPLE_GAP_NS = 120_000_000
-RETREAT_TIMEOUT_NS = 2_500_000_000
-REOPEN_TIMEOUT_NS = 1_500_000_000
-CLOSE_CMD_MAX = .05
-OPEN_CMD_MIN = 5.35
-OPEN_Q_MIN = 5.20
-REACHED_RAD = .045
-MAX_APPROACH_RAD = .35
-MAX_APPROACH_M = .08
-MAX_RETREAT_VELOCITY = .35
+from boost.perception.policy_learning.grasp_support_pack import GRIP_EPS, sha256
 
 
 @dataclass(frozen=True)
-class RecoveryCommand:
-    arm: np.ndarray
+class RecoveryConfig:
+    grip_eps: float = GRIP_EPS
+    resp_s: float = .5
+    resp_drop: float = .15
+    resp_lead: float = .10
+    dq_still: float = .12
+    still_s: float = .20
+    settle_max_s: float = 2.
+    open_max_s: float = 1.5
+    back_s: float = 1.
+    back_window_s: float = 4.
+    back_speed: float = .5
+    reach_rad: float = .045
+    back_settle_s: float = 1.
+    retries: int = 2
+    drop_s: float = .20
+    hand_age_ms: float = 100.
+    view_wait_s: float = .40
+    min_back_s: float = .20
+
+
+@dataclass(frozen=True)
+class Sample:
+    t: int
+    q: float
+    dq: float
+    hand_age_ms: float
+    applied: float
+    path_close: bool
+    arm_q7: np.ndarray
+    pad: np.ndarray
+    camera_ns: int | None = None
+
+
+@dataclass(frozen=True)
+class Override:
+    state: str
+    arm: np.ndarray | None
     close: bool
-    phase: str
+    fault: str | None = None
+
+
+class GraspSupport:
+    def __init__(self, support_dir, readout_data, *, common_path):
+        root = Path(support_dir)
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        if set(manifest) != {"config.json", "rows_grip.npz"}:
+            raise ValueError("Grasp support pack manifest has unexpected entries")
+        for name, digest in manifest.items():
+            if sha256(root / name) != digest:
+                raise ValueError(f"Grasp support pack digest mismatch: {name}")
+        self.config = json.loads((root / "config.json").read_text(encoding="utf-8"))
+        self.manifest = manifest
+        if sha256(common_path) != self.config["input_sha256"]["common.npz"]:
+            raise ValueError("Grasp support pack references a different readout common.npz")
+        with np.load(root / "rows_grip.npz", allow_pickle=False) as source:
+            index = {name: source[name] for name in source.files}
+        for key in ("trial", "row_id", "trial_names"):
+            if not np.array_equal(index[key], readout_data[key]):
+                raise ValueError(f"Grasp support pack row order differs: {key}")
+        self.trial = index["trial"]
+        self.names = index["trial_names"][self.trial]
+        self.q = index["q"]
+        self.align = readout_data["align"]
+        self.masks = {"hold": index["hold_mask"], "approach": index["approach_mask"]}
+        if self.q.shape != self.trial.shape or any(m.shape != self.q.shape for m in self.masks.values()):
+            raise ValueError("Grasp support pack shape mismatch")
+        if (self.config["grip_eps"] != GRIP_EPS or not np.isfinite(self.q).all()
+                or not 0 < self.config["tau"] <= self.config["tau_hold"]
+                or not 0 < self.config["q_open_ok"] <= 5.6
+                or self.config["theta"] != float(readout_data["theta"])):
+            raise ValueError("Grasp support pack calibration mismatch")
+
+    def evaluate(self, a, q, kind, *, exclude_trial=None, neighbors=None):
+        mask = self.masks[kind] & (np.abs(self.q - q) < self.config["grip_eps"])
+        if exclude_trial is not None:
+            mask &= self.names != exclude_trial
+        indices = np.flatnonzero(mask)
+        radius = self.config["tau_hold" if kind == "hold" else "tau"]
+        if a is not None:
+            aligned = np.asarray(a, dtype=np.float32)
+            if aligned.shape != (128,) or not np.isfinite(aligned).all():
+                raise ValueError("Invalid grasp-support align feature")
+            distances = np.linalg.norm(self.align[indices] - aligned, axis=1)
+        elif neighbors is not None:
+            filtered = [(item["row_index"], item["distance"]) for item in neighbors
+                        if 0 <= item["row_index"] < len(mask) and mask[item["row_index"]]
+                        and np.isfinite(item["distance"])]
+            indices = np.asarray([i for i, _ in filtered], dtype=int)
+            distances = np.asarray([d for _, d in filtered], dtype=float)
+        else:
+            distances = np.empty(0)
+        matched = indices[distances <= radius] if len(distances) else np.empty(0, dtype=int)
+        return {
+            "q_rows": int(mask.sum()), "q_trials": int(len(np.unique(self.trial[mask]))),
+            "rows": len(matched), "trials": len(np.unique(self.trial[matched])),
+            "d_min": float(distances.min()) if len(distances) else None,
+        }
+
+
+def seconds(now, then):
+    return (now - then) / 1e9
 
 
 class EmptyGraspRecovery:
-    def __init__(self, empty_q):
-        self.empty_q = empty_q
+    def __init__(self, config, support):
+        self.config = config
+        self.support = support
+        self.q_open_ok = support.config["q_open_ok"]
         self.reset()
 
     def reset(self):
-        self.phase = "policy"
-        self.events = []
-        self.approach = deque(maxlen=16)
-        self.retry_used = False
-        self.last_obs_ns = None
-        self.since_ns = 0
-        self.evidence_since_ns = None
-        self.contact_since_ns = None
-        self.close_ack = False
-        self.route = deque()
-        self.arm = None
-        self.closing_position = None
-        self.resume_ns = None
-        self.open_seen_ns = None
-        self.was_closed = False
+        self.state = "RUN"
         self.fault = None
+        self.resume_ns = None
+        self.retries_used = 0
+        self.last_grip = None
+        self.last_t = None
+        self.target = None
+        self.close_ns = self.response_ns = self.settle_ns = self.still_ns = self.drop_ns = None
+        self.holding = False
+        self.decisions = deque(maxlen=256)
+        self.events = []
+        self.still_q = []
+        self.back_choice = None
+        self.back_duration = None
+        self.close_pad_error_mm = None
 
-    @property
-    def active(self):
-        return self.phase != "policy"
+    def _transition(self, state, t, reason):
+        self.events.append({"type": "grasp_guard_transition", "obs_ns": t, "from": self.state,
+                            "state": state, "reason": reason, "retries_used": self.retries_used})
+        self.state, self.since = state, t
 
-    def _transition(self, phase, now_ns, reason):
-        self.phase, self.since_ns = phase, now_ns
-        self.events.append({"phase": phase, "reason": reason, "obs_ns": now_ns})
+    def stop(self, t, reason):
+        if self.state != "STOP":
+            self.fault = f"grasp_guard: {reason}"
+            self._transition("STOP", t, reason)
 
     def drain_events(self):
         events, self.events = self.events, []
         return events
 
-    def abort(self, now_ns, reason):
-        if self.active and self.phase != "blocked":
-            self.fault = reason
-            self._transition("blocked", now_ns, reason)
+    def record_decision(self, info):
+        self.decisions.append(info)
 
-    def begin_close(self, now_ns, arm, position, target, target_position, close):
-        """Called only for a policy plan that has passed its normal checks."""
-        rising = close and not self.was_closed
-        self.was_closed = close
-        if not rising or self.active:
+    def _pick_back(self, t):
+        eligible = [row for row in self.decisions if not row["right_grip"] and row["q"] >= self.q_open_ok
+                    and self.config.back_s <= seconds(t, row["t"]) <= self.config.back_window_s]
+        supported = [row for row in eligible if row.get("approach_support") is True]
+        return (supported or eligible)[-1] if eligible else None
+
+    def on_published(self, t, right_grip, target_q7, decision_info):
+        self.target = np.asarray(target_q7).copy()
+        was_closed = self.last_grip
+        self.last_grip = right_grip
+        if not right_grip:
+            self.holding = False
+            self.drop_ns = None
             return
-        candidates = []
-        for waypoint in reversed(self.approach):
-            stamp, old_arm, old_position = waypoint
-            if (not 0 <= now_ns - stamp <= 450_000_000
-                    or max(np.max(np.abs(arm - old_arm)), np.max(np.abs(target - old_arm))) > MAX_APPROACH_RAD
-                    or max(np.linalg.norm(position - old_position), np.linalg.norm(target_position - old_position)) > MAX_APPROACH_M):
-                break
-            candidates.append(waypoint)
-        # Require a measured waypoint that is actually behind the hand, not the closure pose.
-        anchor = next((wp for wp in candidates if now_ns - wp[0] >= 120_000_000
-                       and np.linalg.norm(position - wp[2]) >= .008), None)
-        if anchor is None and not self.retry_used:
-            self.approach.clear()
-            self.events.append({"phase": "policy", "reason": "no nearby open approach for recovery", "obs_ns": now_ns})
+        if self.state != "RUN" or was_closed or (was_closed is None and decision_info["q"] < self.q_open_ok):
             return
-        if anchor is not None:
-            self.route = deque(wp for wp in candidates if wp[0] >= anchor[0])
+        self.close_ns, self.q_close = t, decision_info["q"]
+        self.close_pad_error_mm = decision_info.get("pad_error_mm")
+        self.response_ns = self.settle_ns = self.still_ns = self.drop_ns = None
+        self.still_q.clear()
+        self.back_choice = self._pick_back(t)
+        self._transition("CLOSE", t, "close published")
+
+    def _failure(self, t, reason):
+        self.holding = False
+        self.drop_ns = None
+        if self.retries_used >= self.config.retries:
+            self.stop(t, f"{reason} after {self.retries_used} retries")
         else:
-            # The second close still needs verification, even when the new
-            # approach is too short to provide another retreat path.
-            self.route.clear()
-        self.arm = target.copy()
-        self.closing_position = target_position.copy()
-        self.close_ack = False
-        self.evidence_since_ns = None
-        self.contact_since_ns = None
-        self.approach.clear()
-        self._transition("verify", now_ns, "first close after measured open approach")
+            self._transition("OPEN", t, reason)
 
-    def observe(self, now_ns, arm, position, hand, applied, path_closed, *, fresh, camera_ns, override=False):
-        if self.last_obs_ns is not None and now_ns <= self.last_obs_ns:
-            return None
-        dt_ns = None if self.last_obs_ns is None else now_ns - self.last_obs_ns
-        self.last_obs_ns = now_ns
-        if self.phase == "blocked":
-            return None
-        if override or not fresh or (self.active and dt_ns is not None and dt_ns > MAX_SAMPLE_GAP_NS):
-            self.approach.clear()
-            self.abort(now_ns, "manual grip override or stale recovery input")
-            return None
+    def _resume(self, t, reason):
+        self.retries_used += 1
+        self.resume_ns = t
+        self.last_grip = False
+        self._transition("RUN", t, reason)
 
-        jaw, dq = hand
-        opened = not path_closed and applied >= OPEN_CMD_MIN and jaw >= OPEN_Q_MIN
-        if self.phase == "policy":
-            if not self.was_closed and opened:
-                self.approach.append((now_ns, arm.copy(), position.copy()))
-            return None
+    def wants_view(self, sample):
+        return (self.state == "CLOSE" and self.settle_ns is not None and sample.camera_ns is not None
+                and sample.camera_ns >= self.view_floor_ns)
 
-        if self.phase == "verify":
-            reached = np.max(np.abs(self.arm - arm)) <= REACHED_RAD
-            applied_closed = path_closed and abs(applied) <= CLOSE_CMD_MAX
-            if self.close_ack and not applied_closed:
-                self.abort(now_ns, "close command was lost during empty-grasp verification")
+    def classify_ready(self, sample, *, a=None, neighbors=None, pad_error_mm=None):
+        if self.state != "CLOSE" or self.settle_ns is None:
+            return None
+        has_view = a is not None or neighbors is not None
+        if has_view and not self.wants_view(sample):
+            return None
+        if not has_view and seconds(sample.t, self.settle_ns) < self.config.view_wait_s:
+            return None
+        hold = self.support.evaluate(a, self.q_s, "hold", neighbors=neighbors)
+        approach = self.support.evaluate(a, self.q_s, "approach", neighbors=neighbors)
+        held = hold["rows"] >= 1 if has_view else hold["q_rows"] >= 1
+        if not has_view:
+            reason = "view_unavailable"
+        elif held:
+            reason = "held"
+        else:
+            reason = "no_grip_support" if hold["q_rows"] == 0 else "no_view_support"
+        event = {
+            "type": "grasp_guard_classify", "obs_ns": sample.t, "t_close": self.close_ns,
+            "q_close": self.q_close, "q_s": self.q_s, "response_ns": self.response_ns,
+            "settle_ns": self.settle_ns, "settle_timeout": self.settle_timeout, "classification": reason,
+            "held": held, "hold": hold, "approach": approach, "tau": self.support.config["tau"],
+            "tau_hold": self.support.config["tau_hold"], "camera_ns": sample.camera_ns if has_view else None,
+            "view_source": "align" if a is not None else "neighbors" if has_view else None,
+            "a": np.round(a, 4).tolist() if a is not None else None,
+            "close_pad_error_mm": self.close_pad_error_mm, "settle_pad_error_mm": self.settle_pad_error_mm
+            if self.settle_pad_error_mm is not None else pad_error_mm,
+        }
+        self.events.append(event)
+        if held:
+            self.holding = True
+            self._transition("RUN", sample.t, reason)
+        else:
+            self._failure(sample.t, "grasp not supported" if self.retries_used >= self.config.retries else reason)
+        return event
+
+    def _enter_back(self, sample):
+        row = self.back_choice
+        if row is None:
+            self.events.append({"type": "grasp_guard_back", "obs_ns": sample.t, "back": "none"})
+            self._resume(sample.t, "back: none")
+            return
+        self.back_start = sample.arm_q7.copy()
+        self.back_target = np.asarray(row["arm_q7"]).copy()
+        self.back_duration = max(float(np.max(np.abs(self.back_target - self.back_start))) /
+                                 self.config.back_speed, self.config.min_back_s)
+        self.events.append({
+            "type": "grasp_guard_back", "obs_ns": sample.t, "decision_index": row["decision_index"],
+            "source_ns": row["t"], "q_back": self.back_target.tolist(),
+            "approach_support": row.get("approach_support") is True,
+            "pad_distance_mm": float(np.linalg.norm(sample.pad - row["pad"]) * 1000),
+            "duration_s": self.back_duration,
+        })
+        self._transition("BACK", sample.t, "returning to recorded open approach")
+
+    def still_duration(self, t):
+        return seconds(min(t, self.settle_ns) if self.settle_ns is not None else t, self.still_ns) if self.still_ns is not None else 0.
+
+    def step(self, sample, *, pad_error_mm=None):
+        cfg = self.config
+        t = sample.t
+        new_sample = self.last_t is None or t > self.last_t
+        usable = new_sample and sample.hand_age_ms <= cfg.hand_age_ms
+        if new_sample:
+            self.last_t = t
+
+        if self.state == "RUN":
+            if not (self.holding and self.last_grip):
                 return None
-            self.close_ack |= applied_closed
-            stable = reached and applied_closed and abs(dq) <= STILL_DQ
-            near_empty = abs(jaw - self.empty_q) <= EMPTY_TOLERANCE
-            contact = jaw > self.empty_q + 2 * EMPTY_TOLERANCE and jaw < 4.0
-            self.evidence_since_ns = self._dwell(now_ns, self.evidence_since_ns, stable and near_empty)
-            self.contact_since_ns = self._dwell(now_ns, self.contact_since_ns, stable and contact)
-            if self.evidence_since_ns is not None and now_ns - self.evidence_since_ns >= CONFIRM_NS:
-                if self.retry_used:
-                    self.abort(now_ns, "empty grasp after the one retry")
-                    return None
-                self.retry_used = True
-                self._transition("retreat", now_ns, "measured empty closure confirmed")
-            elif self.contact_since_ns is not None and now_ns - self.contact_since_ns >= CONFIRM_NS:
-                self.retry_used = False
-                self._transition("policy", now_ns, "measured closure away from empty endpoint")
-                return None
-            elif now_ns - self.since_ns >= CHECK_NS:
-                if not (reached and self.close_ack):
-                    self.abort(now_ns, "closing target or applied closing command not confirmed")
+            if usable and sample.q < self.q_s - cfg.grip_eps:
+                self.drop_ns = t if self.drop_ns is None else self.drop_ns
+                if seconds(t, self.drop_ns) >= cfg.drop_s:
+                    self._failure(t, "drop")
+            elif new_sample:
+                self.drop_ns = None
+        if self.state == "CLOSE":
+            elapsed = seconds(t, self.close_ns)
+            if self.response_ns is None:
+                if usable and sample.path_close and (self.q_close - sample.q >= cfg.resp_drop
+                                                       or sample.q - sample.applied >= cfg.resp_lead):
+                    self.response_ns = t
+                elif elapsed >= cfg.resp_s:
+                    self.stop(t, "close not delivered")
+            if self.state == "CLOSE" and self.settle_ns is None and self.response_ns is not None and new_sample:
+                if usable and abs(sample.dq) <= cfg.dq_still:
+                    self.still_ns = t if self.still_ns is None else self.still_ns
+                    self.still_q.append(sample.q)
                 else:
-                    self._transition("policy", now_ns, "grasp quality inconclusive; continue policy")
-                return None
-            else:
-                return RecoveryCommand(self.arm, True, "verify")
-
-        if self.phase == "retreat":
-            if now_ns - self.since_ns >= RETREAT_TIMEOUT_NS:
-                self.abort(now_ns, "retreat timed out")
-                return None
-            if (not path_closed or abs(applied) > CLOSE_CMD_MAX
-                    or np.linalg.norm(position - self.closing_position) > MAX_APPROACH_M):
-                self.abort(now_ns, "retreat left the verified grasp region or lost closed command")
-                return None
-            while self.route:
-                _, waypoint, waypoint_position = self.route[0]
-                if (np.max(np.abs(waypoint - arm)) <= REACHED_RAD
-                        and np.linalg.norm(waypoint_position - position) <= .010):
-                    self.route.popleft()
-                else:
-                    step = MAX_RETREAT_VELOCITY * min(dt_ns or 0, MAX_SAMPLE_GAP_NS) / 1e9
-                    self.arm = self.arm + np.clip(waypoint - self.arm, -step, step)
-                    if np.max(np.abs(self.arm - arm)) > MAX_APPROACH_RAD:
-                        self.abort(now_ns, "retreat tracking exceeded the local approach range")
-                        return None
-                    return RecoveryCommand(self.arm, True, "retreat")
-            self._transition("reopen", now_ns, "returned to measured pre-grasp position")
-
-        self.open_seen_ns = self._dwell(now_ns, self.open_seen_ns, opened)
-        if self.open_seen_ns is not None and camera_ns >= self.open_seen_ns:
-            self.was_closed = False
-            self.resume_ns = now_ns
-            self.open_seen_ns = None
-            self.approach.append((now_ns, arm.copy(), position.copy()))
-            self._transition("policy", now_ns, "gripper open with new images; infer a new approach")
+                    self.still_ns = None
+                    self.still_q.clear()
+                still = self.still_duration(t) >= cfg.still_s
+                if usable and (still or elapsed >= cfg.settle_max_s):
+                    self.settle_ns = t
+                    self.settle_timeout = not still
+                    self.view_floor_ns = self.still_ns if still else t
+                    self.q_s = float(np.mean(self.still_q)) if still else sample.q
+                    self.settle_pad_error_mm = pad_error_mm
+        if self.state == "OPEN":
+            if usable and sample.q >= self.q_open_ok:
+                self._enter_back(sample)
+            elif seconds(t, self.since) >= cfg.open_max_s:
+                self.stop(t, "reopen failed")
+        if self.state == "BACK":
+            elapsed = seconds(t, self.since)
+            fraction = min(1., elapsed / self.back_duration)
+            self.target = self.back_start + fraction * (self.back_target - self.back_start)
+            if fraction >= 1. and (np.max(np.abs(sample.arm_q7 - self.back_target)) <= cfg.reach_rad
+                                   or elapsed >= self.back_duration + cfg.back_settle_s):
+                self._resume(t, "back complete; infer a fresh chunk")
+        if self.state == "STOP":
+            return Override("STOP", None, False, self.fault)
+        if self.state == "RUN":
             return None
-        if now_ns - self.since_ns >= REOPEN_TIMEOUT_NS:
-            self.abort(now_ns, "measured reopening or new images timed out")
-            return None
-        return RecoveryCommand(self.arm, False, "reopen")
-
-    @staticmethod
-    def _dwell(now_ns, previous, condition):
-        if condition:
-            return previous if previous is not None else now_ns
-        return None
+        return Override(self.state, self.target, self.state == "CLOSE")

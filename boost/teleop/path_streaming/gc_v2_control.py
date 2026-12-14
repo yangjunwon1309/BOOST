@@ -464,7 +464,8 @@ class PolicyGate:
                 if self.grip_override is None:
                     self.right_grip = grip
                 self.paused, self.fault = False, None
-            elif now_ns - (self.last_publish_ns or self.armed_ns) > RAW_TIMEOUT_NS:
+            elif (now_ns - (self.last_publish_ns or self.armed_ns) > RAW_TIMEOUT_NS
+                  and not (self.paused and (self.fault or "").startswith("grasp_guard:"))):
                 self._pause("waiting for a fresh policy target", q)
         if self.last_publish_ns or self.paused or self.grip_override is not None:
             command = self.last_measured_q.copy()

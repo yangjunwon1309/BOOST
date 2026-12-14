@@ -1,116 +1,142 @@
 import numpy as np
 import pytest
 
-from boost.teleop.path_streaming.empty_grasp_recovery import (
-    EmptyGraspRecovery, MAX_RETREAT_VELOCITY,
-)
+from boost.teleop.path_streaming.empty_grasp_recovery import EmptyGraspRecovery, RecoveryConfig, Sample
 
 
-def observe(recovery, ms, x, jaw, *, dq=0., closed=True, fresh=True, override=False, camera_ms=None):
-    arm = np.array([x, 0., 0., 0., 0., 0., 0.])
-    position = np.array([x * .4, 0., 0.])
-    return recovery.observe(
-        ms * 1_000_000, arm, position, (jaw, dq), 0. if closed else 5.4, closed,
-        fresh=fresh, override=override, camera_ns=(ms if camera_ms is None else camera_ms) * 1_000_000,
-    )
+class FakeSupport:
+    config = {"q_open_ok": 5., "tau": .21, "tau_hold": .30}
+
+    def evaluate(self, a, q, kind, neighbors=None):
+        matched = kind == "approach" or 3.2 <= q <= 4.
+        return {"q_rows": int(matched), "q_trials": int(matched), "rows": int(matched),
+                "trials": int(matched), "d_min": .1 if matched else None}
 
 
-def begin(recovery, ms):
-    arm = np.zeros(7)
-    position = np.zeros(3)
-    recovery.begin_close(ms * 1_000_000, arm, position, arm, position, False)
-    for i in range(6):
-        observe(recovery, ms + i * 40, .02 * i, 5.35, closed=False)
-    arm, goal = np.zeros(7), np.zeros(7)
-    arm[0], goal[0] = .10, .12
-    recovery.begin_close((ms + 200) * 1_000_000, arm, np.array([.04, 0., 0.]),
-                         goal, np.array([.048, 0., 0.]), True)
-    assert recovery.phase == "verify"
+def sample(ms, q=3.6, dq=0., applied=None, close=True, arm=0., age=0.):
+    return Sample(ms * 1_000_000, q, dq, age, q - .18 if applied is None else applied, close,
+                  np.full(7, arm), np.array([arm, 0., 0.]), ms * 1_000_000)
 
 
-def test_empty_closure_reverses_open_approach_once():
-    recovery = EmptyGraspRecovery(.015)
-    begin(recovery, 0)
-    for ms in range(240, 440, 40):
-        command = observe(recovery, ms, .12, .015)
-        assert command.phase == "verify" and command.close
-    command = observe(recovery, 440, .12, .015)
-    assert command.phase == "retreat" and command.close
-    arm = .12
-    previous_target = command.arm[0]
-    for ms in range(480, 2_000, 40):
-        command = observe(recovery, ms, arm, .015)
-        assert abs(command.arm[0] - previous_target) <= .04 * MAX_RETREAT_VELOCITY + 1e-12
-        if command.phase == "reopen":
-            assert not command.close
-            assert arm <= .065
+def start(rec, ms=4000, arm=.3):
+    rec.on_published(ms * 1_000_000, False, np.full(7, arm), {"q": 5.3})
+    rec.on_published(ms * 1_000_000, True, np.full(7, arm), {"q": 5.3})
+    assert rec.state == "CLOSE"
+
+
+def finish_close(rec, q, ms=4000):
+    for delta in range(40, 281, 40):
+        rec.step(sample(ms + delta, q=q), pad_error_mm=17.)
+    event = rec.classify_ready(sample(ms + 280, q=q), a=np.zeros(128))
+    assert event is not None
+    return event
+
+
+def approach(rec, ms, index, backed, arm=0.):
+    rec.record_decision({"t": ms * 1_000_000, "right_grip": False, "q": 5.3,
+                         "arm_q7": np.full(7, arm), "pad": np.array([arm, 0., 0.]),
+                         "decision_index": index, "approach_support": backed})
+
+
+@pytest.fixture
+def recovery():
+    return EmptyGraspRecovery(RecoveryConfig(), FakeSupport())
+
+
+def test_held_at_mid_stroke(recovery):
+    start(recovery)
+    event = finish_close(recovery, 3.6)
+    assert event["response_ns"] == 4_040_000_000
+    assert event["classification"] == "held"
+    assert recovery.state == "RUN" and recovery.holding
+
+
+def test_empty_open_back_and_replan(recovery):
+    approach(recovery, 2300, 1, True)
+    start(recovery)
+    assert finish_close(recovery, .02)["classification"] == "no_grip_support"
+    assert recovery.state == "OPEN"
+    assert recovery.step(sample(4320, q=2., close=False, arm=.3)).close is False
+    assert recovery.step(sample(4400, q=5.3, close=False, arm=.3)).state == "BACK"
+    middle = recovery.step(sample(4700, q=5.3, close=False, arm=.15))
+    np.testing.assert_allclose(middle.arm, .15)
+    assert recovery.step(sample(5000, q=5.3, close=False, arm=0.)) is None
+    assert recovery.state == "RUN" and recovery.retries_used == 1 and recovery.resume_ns == 5_000_000_000
+
+
+def test_still_closing_after_point_eight_seconds(recovery):
+    start(recovery)
+    for delta in range(40, 841, 40):
+        q = 5.3 - delta * .0056
+        command = recovery.step(sample(4000 + delta, q=q, dq=-5.6))
+        assert command.state == "CLOSE"
+    assert recovery.settle_ns is None and recovery.fault is None
+
+
+def test_no_response_stops(recovery):
+    start(recovery)
+    held = recovery.step(sample(4520, q=5.3, applied=5.3))
+    assert held.state == "STOP" and held.fault == "grasp_guard: close not delivered"
+
+
+def test_held_then_drop_recovers(recovery):
+    start(recovery)
+    finish_close(recovery, 3.6)
+    for ms in range(4320, 4521, 40):
+        command = recovery.step(sample(ms, q=1.))
+    assert command.state == "OPEN" and not command.close
+
+
+def test_two_retries_and_fault_is_sticky(recovery):
+    for i, t in enumerate((4000, 9000, 14000)):
+        approach(recovery, t - 1250, i, True)
+        start(recovery, t)
+        finish_close(recovery, .02, t)
+        if i == 2:
             break
-        assert command.phase == "retreat" and command.close
-        arm = previous_target = command.arm[0]
-    else:
-        pytest.fail("Did not reach the pre-grasp position")
-    command = observe(recovery, ms + 40, arm, 5.35, closed=False, camera_ms=ms)
-    assert command.phase == "reopen" and not command.close
-    assert observe(recovery, ms + 80, arm, 5.35, closed=False, camera_ms=ms + 55) is None
-    assert recovery.resume_ns == (ms + 80) * 1_000_000
-    assert recovery.phase == "policy" and recovery.retry_used
+        recovery.step(sample(t + 400, q=5.3, close=False, arm=.3))
+        recovery.step(sample(t + 1040, q=5.3, close=False, arm=0.))
+        assert recovery.retries_used == i + 1
+    assert recovery.fault == "grasp_guard: grasp not supported after 2 retries"
+    recovery.stop(16_000_000_000, "second reason")
+    assert recovery.fault == "grasp_guard: grasp not supported after 2 retries"
 
-    begin(recovery, ms + 80)
-    for t in range(ms + 320, ms + 521, 40):
-        observe(recovery, t, .12, .015)
-    assert recovery.phase == "blocked"
-    assert recovery.fault == "empty grasp after the one retry"
-    assert observe(recovery, ms + 560, .12, .015) is None
+
+def test_reset_clears_session_state(recovery):
+    approach(recovery, 2300, 1, True)
+    start(recovery)
+    recovery.retries_used = 2
+    recovery.stop(4_100_000_000, "test")
     recovery.reset()
-    assert not recovery.fault and not recovery.retry_used
+    assert recovery.state == "RUN" and recovery.retries_used == 0
+    assert not recovery.decisions and recovery.last_grip is None and recovery.fault is None
 
 
-def test_nonempty_and_ambiguous_closure_do_not_trigger_retry():
-    recovery = EmptyGraspRecovery(.015)
-    begin(recovery, 0)
-    for ms in range(240, 481, 40):
-        observe(recovery, ms, .12, .16)
-    assert recovery.phase == "policy"
-    assert not recovery.retry_used
-
-    begin(recovery, 600)
-    for ms in range(840, 1601, 40):
-        observe(recovery, ms, .12, .05)
-    assert recovery.phase == "policy"
-    assert not recovery.retry_used
+def test_no_back_candidate_resumes(recovery):
+    start(recovery)
+    finish_close(recovery, .02)
+    assert recovery.step(sample(4420, q=5.3, close=False)) is None
+    assert any(e.get("back") == "none" for e in recovery.events)
+    assert recovery.state == "RUN" and recovery.retries_used == 1
 
 
-@pytest.mark.parametrize("failure", ["stale", "override", "gap", "lost_command"])
-def test_recovery_faults_instead_of_releasing_on_bad_input(failure):
-    recovery = EmptyGraspRecovery(.015)
-    begin(recovery, 0)
-    observe(recovery, 240, .12, .015)
-    kwargs = {"fresh": False} if failure == "stale" else {"override": True} if failure == "override" else {}
-    if failure == "lost_command":
-        kwargs["closed"] = False
-    assert observe(recovery, 400 if failure == "gap" else 280, .12, .015, **kwargs) is None
-    assert recovery.phase == "blocked"
-    assert not recovery.retry_used
+def test_choose_latest_supported_approach(recovery):
+    approach(recovery, 2100, 1, True)
+    approach(recovery, 2300, 2, True)
+    approach(recovery, 2500, 3, False)
+    approach(recovery, 3100, 4, True)
+    start(recovery)
+    assert recovery.back_choice["decision_index"] == 2
 
 
-def test_duplicate_or_moving_samples_do_not_prove_empty():
-    recovery = EmptyGraspRecovery(.015)
-    begin(recovery, 0)
-    for ms in range(240, 961, 40):
-        observe(recovery, ms, .12, .015, dq=.4)
-        observe(recovery, ms, .12, .015)
-    observe(recovery, 1000, .12, .015, dq=.4)
-    assert recovery.phase == "policy"
-    assert not recovery.retry_used
-
-
-def test_empty_retry_without_second_approach_does_not_bypass_verification():
-    recovery = EmptyGraspRecovery(.015)
-    recovery.retry_used = True
-    arm = np.zeros(7)
-    position = np.zeros(3)
-    recovery.begin_close(0, arm, position, arm, position, True)
-    assert recovery.phase == "verify"
-    for ms in range(40, 241, 40):
-        observe(recovery, ms, 0., .015)
-    assert recovery.phase == "blocked"
+def test_stale_hand_interrupts_dwell_and_view_fallback_is_delayed(recovery):
+    start(recovery)
+    for ms in range(4040, 4241, 40):
+        recovery.step(sample(ms, age=101 if ms == 4200 else 0))
+    assert recovery.settle_ns is None
+    for ms in range(4280, 4441, 40):
+        recovery.step(sample(ms))
+    assert recovery.settle_ns == 4_440_000_000
+    assert recovery.classify_ready(sample(4800)) is None
+    result = recovery.classify_ready(sample(4840))
+    assert result["classification"] == "view_unavailable" and result["held"]

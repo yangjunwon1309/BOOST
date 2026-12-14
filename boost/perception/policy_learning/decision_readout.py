@@ -267,7 +267,8 @@ class DecisionReadout:
     def step(self, *, t_s: float, action_chunk: np.ndarray, current_hand_pose: np.ndarray,
              h: np.ndarray, pooled_pair: np.ndarray,
              noise_sampler: Callable[[int, int], np.ndarray] | None = None,
-             exclude_trial: str | None = None) -> tuple[dict, str]:
+             exclude_trial: str | None = None, executor_k: int | None = None,
+             align_feature: np.ndarray | None = None) -> tuple[dict, str]:
         started = time.perf_counter()
         chunk = np.asarray(action_chunk, dtype=np.float32)
         if chunk.shape != (5, 10) or not np.isfinite(chunk).all():
@@ -294,7 +295,7 @@ class DecisionReadout:
         close_candidates = np.flatnonzero(wp_grip < threshold)
         close_k = int(close_candidates[0]) if len(close_candidates) else -1
 
-        align_feature = self._align_feature(pooled)
+        align_feature = self._align_feature(pooled) if align_feature is None else np.asarray(align_feature)
         graph_rows, graph_dist = self._neighbors(
             align_feature, self.data["align"], exclude_trial=exclude_trial,
         )
@@ -337,10 +338,13 @@ class DecisionReadout:
             "policy": self.policy.upper(), "t_s": float(t_s),
             "wp_delta_mm": wp_delta.astype(np.float32).tolist(),
             "wp_grip": wp_grip.astype(np.float32).tolist(), "close_k": close_k,
+            "align_feature": align_feature.round(4).tolist(),
             "now_graph": now_graph, "now_head": now_head, "demo_close": demo_close,
             "target_graph": target_graph, "noise_close": noise_close,
             "readout_ms": float(elapsed_ms),
         }
+        if executor_k not in (None, 0):
+            result["target_graph_exec"] = self._target_summary(graph_rows, wp_delta[executor_k])
         line = self.format_line(result)
         return result, line
 

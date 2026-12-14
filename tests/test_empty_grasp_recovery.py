@@ -102,6 +102,23 @@ def test_two_retries_and_fault_is_sticky(recovery):
     assert recovery.fault == "grasp_guard: grasp not supported after 2 retries"
 
 
+@pytest.mark.parametrize("limit", [0, 4, None])
+def test_retry_limit(limit):
+    recovery = EmptyGraspRecovery(RecoveryConfig(retries=limit), FakeSupport())
+    for attempt in range(5):
+        t = 4000 + attempt * 5000
+        start(recovery, t)
+        finish_close(recovery, .02, t)
+        if attempt == limit:
+            assert recovery.state == "STOP"
+            assert recovery.fault == f"grasp_guard: grasp not supported after {limit} retries"
+            return
+        assert recovery.state == "OPEN"
+        assert recovery.step(sample(t + 400, q=5.3, close=False)) is None
+        assert recovery.retries_used == attempt + 1
+    assert limit is None and recovery.fault is None
+
+
 def test_reset_clears_session_state(recovery):
     approach(recovery, 2300, 1, True)
     start(recovery)

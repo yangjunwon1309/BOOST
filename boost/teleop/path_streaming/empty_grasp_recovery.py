@@ -25,7 +25,7 @@ class RecoveryConfig:
     back_speed: float = .5
     reach_rad: float = .045
     back_settle_s: float = 1.
-    retries: int = 2
+    retries: int | None = 2
     drop_s: float = .20
     hand_age_ms: float = 100.
     view_wait_s: float = .40
@@ -179,11 +179,12 @@ class EmptyGraspRecovery:
         self.back_choice = self._pick_back(t)
         self._transition("CLOSE", t, "close published")
 
-    def _failure(self, t, reason):
+    def _failure(self, t, reason, *, stop_reason=None):
         self.holding = False
         self.drop_ns = None
-        if self.retries_used >= self.config.retries:
-            self.stop(t, f"{reason} after {self.retries_used} retries")
+        limit = self.config.retries
+        if limit is not None and self.retries_used >= limit:
+            self.stop(t, f"{stop_reason or reason} after {self.retries_used} retries")
         else:
             self._transition("OPEN", t, reason)
 
@@ -230,7 +231,7 @@ class EmptyGraspRecovery:
             self.holding = True
             self._transition("RUN", sample.t, reason)
         else:
-            self._failure(sample.t, "grasp not supported" if self.retries_used >= self.config.retries else reason)
+            self._failure(sample.t, reason, stop_reason="grasp not supported")
         return event
 
     def _enter_back(self, sample):

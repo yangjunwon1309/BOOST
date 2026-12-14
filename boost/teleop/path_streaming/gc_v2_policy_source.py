@@ -388,7 +388,8 @@ def guard_tick_record(recovery, sample, session, seq, published, pad_error):
 def run_live(args, cfg, inference, kin, workspace, log, log_dir):
     from teleop.utils.recording_image_client import RecordingImageClient
 
-    recovery = EmptyGraspRecovery(RecoveryConfig(), args.grasp_support) if args.grasp_support is not None and args.publish else None
+    recovery = (EmptyGraspRecovery(args.recovery_config, args.grasp_support)
+                if args.grasp_support is not None and args.publish else None)
     context = zmq.Context.instance()
     gc = inference.policy in ("gc", "gc_abs", "gc_v3")
     raw = cfg.get("raw", False)
@@ -876,8 +877,10 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     for event in recovery.drain_events():
                         log({"session": session, **event})
                         if event["type"] == "grasp_guard_transition":
+                            limit = recovery.config.retries
                             print(f"[GUARD] {event['from']}→{event['state']} {event['reason']} "
-                                  f"(retry {event['retries_used']}/{recovery.config.retries})", flush=True)
+                                  f"(retry {event['retries_used']}/{limit if limit is not None else 'unlimited'})",
+                                  flush=True)
                         elif event["type"] == "grasp_guard_classify":
                             print(f"[GUARD] {event['classification']} q_s={event['q_s']:.3f} "
                                   f"hold={event['hold']['rows']}/{event['hold']['trials']}tr", flush=True)
@@ -1216,6 +1219,9 @@ def main():
     parser.add_argument("--reach-mm", type=float, default=None)
     parser.add_argument("--empty-grasp-recovery", action="store_true",
                         help="Enable graph-supported grasp verification and recovery")
+    parser.add_argument("--grasp-retries", type=int, metavar="N",
+                        help=f"Retry limit per PATH session (default: {RecoveryConfig.retries}, "
+                             "0: no retries, -1: unlimited); requires --empty-grasp-recovery")
     parser.add_argument("--grasp-support-dir", type=Path, help="defaults to grasp_support beside the readout pack")
     parser.add_argument("--head-rotation", type=int, choices=(0, 180),
                         help="Additional whole-frame rotation before the training crop")
@@ -1246,6 +1252,13 @@ def main():
     if args.empty_grasp_recovery and (args.dataset != "gray" or args.policy not in ("bc_v3", "gc_v3")
                                       or (not offline_mode and args.motion_profile != "raw")):
         parser.error("--empty-grasp-recovery requires gray v3 and, for live operation, --motion-profile raw")
+    args.recovery_config = RecoveryConfig()
+    if args.grasp_retries is not None:
+        if not args.empty_grasp_recovery:
+            parser.error("--grasp-retries requires --empty-grasp-recovery")
+        if args.grasp_retries < -1:
+            parser.error("--grasp-retries must be -1 or a non-negative integer")
+        args.recovery_config = RecoveryConfig(retries=None if args.grasp_retries == -1 else args.grasp_retries)
     if args.readout_selftest and (args.dataset != "gray" or args.policy not in ("bc_v3", "gc_v3")):
         parser.error("--readout-selftest requires --dataset gray and a v3 policy")
     if args.readout_selftest and (args.check_artifacts or args.verify_recorded is not None):
@@ -1308,7 +1321,7 @@ def main():
         "policy": args.policy, "dataset": args.dataset, "motion_profile": args.motion_profile,
         "arm_smoothing_tau": args.arm_smoothing_tau,
         "empty_grasp_recovery": args.empty_grasp_recovery,
-        "grasp_support": ({"runtime_config": asdict(RecoveryConfig()), "config": args.grasp_support.config,
+        "grasp_support": ({"runtime_config": asdict(args.recovery_config), "config": args.grasp_support.config,
                            "manifest": args.grasp_support.manifest} if args.grasp_support is not None else None),
         "grip_close_threshold_rad": args.grip_threshold,
         "executor": args.executor, "reach_mm": args.reach_mm,

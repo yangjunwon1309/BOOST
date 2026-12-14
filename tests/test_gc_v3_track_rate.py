@@ -18,6 +18,7 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
     release = threading.Event()
     records, packets = [], []
     session = "first"
+    began = None
     calls = 0
     sent_close = False
     guard_fault = None
@@ -74,14 +75,18 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
             return SimpleNamespace(q_arm7=target, failed=failed, position_error_m=0., rotation_error_rad=0.)
 
     def receive(_):
-        nonlocal session
+        nonlocal session, began
         if guard_fault is not None:
             raise StopIteration
+        now = time.monotonic_ns()
+        if began is None:
+            began = now
         if preemption == "session" and blocked.is_set() and not release.is_set():
             session = "second"
+            began = now
             release.set()
-        return {"session": session, "mode": "policy", "fault": None, "time_ns": time.monotonic_ns(),
-                "policy": "gc_v3", "grip": [False, sent_close]}
+        return {"session": session, "mode": "policy", "fault": None, "time_ns": now,
+                "episode_start_ns": began, "policy": "gc_v3", "grip": [False, sent_close]}
 
     def send(_, packet):
         nonlocal sent_close, guard_fault
@@ -99,6 +104,9 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
 
         def close(self):
             pass
+
+        def map(self, _name, frame, _now):
+            return frame.capture_monotonic_time_ns, 0
 
     monkeypatch.setitem(sys.modules, "teleop.utils.recording_image_client",
                         SimpleNamespace(RecordingImageClient=Resource))

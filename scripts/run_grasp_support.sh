@@ -13,7 +13,8 @@ python="$PWD/.pixi/envs/thor/bin/python"
 case "${1:-}" in
   pack) module=boost.perception.policy_learning.grasp_support_pack ;;
   replay) module=boost.teleop.path_streaming.empty_grasp_replay ;;
-  *) echo "Usage: $0 {pack|replay} [arguments]" >&2; exit 2 ;;
+  metrics) module=boost.teleop.path_streaming.real_policy_metrics ;;
+  *) echo "Usage: $0 {pack|replay|metrics} [arguments]" >&2; exit 2 ;;
 esac
 shift
 if [[ ! -x "$python" ]]; then

@@ -44,6 +44,7 @@ from .gc_v2_control import (
 from .gc_v2_workspace import Workspace
 from .empty_grasp_recovery import EmptyGraspRecovery, GraspSupport, HoldBand, RecoveryConfig, Sample
 from .grasp_guard_capture import GraspGuardCapture
+from .real_policy_episodes import PolicyEpisodeRecorder
 
 CAMERAS = ("head_camera", "right_wrist_camera")
 TICK_NS = 40_000_000
@@ -546,7 +547,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         stack.callback(measurements.close)
         observations = ObservationFeed(measurements, camera_buffer, clocks, cfg)
         stack.callback(observations.close)
-        publisher = feedback_socket = None
+        publisher = feedback_socket = episodes = None
         if args.publish:
             publisher = socket_latest(context, zmq.PUB, cfg["plan_endpoint"])
             stack.callback(publisher.close)
@@ -627,6 +628,10 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         recovery_session = None
         rate_ns = time.monotonic_ns()
         loop_ticks = track_checks = policy_requests = 0
+        if args.publish:
+            episodes = PolicyEpisodeRecorder(log_dir, CAMERAS, camera_buffer.snapshot,
+                                             clocks.map, args.head_rotation)
+            stack.callback(episodes.close)
         while True:
             if fast_track:
                 now = time.monotonic_ns()
@@ -636,16 +641,17 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     next_tick = now
             next_tick += poll_ns
             loop_ticks += 1
-            if feedback_socket is not None:
-                packet = receive(feedback_socket)
-                if packet is not None:
-                    latest_feedback = packet
+            packet = receive(feedback_socket) if feedback_socket is not None else None
+            if packet is not None:
+                latest_feedback = packet
             now = time.monotonic_ns()
             feedback_age_ns = RAW_TIMEOUT_NS if raw else 90_000_000
             feedback = latest_feedback if latest_feedback and 0 <= now - latest_feedback["time_ns"] <= feedback_age_ns else None
             session = feedback["session"] if feedback is not None and feedback["mode"] == "policy" else None
+            if episodes is not None and feedback is not None and packet is not None:
+                episodes.observe(feedback, now)
             if args.publish:
-                path_status = (feedback["mode"], feedback["fault"]) if feedback else ("offline", None)
+                path_status = (feedback["mode"], feedback["fault"], session) if feedback else ("offline", None, None)
                 if path_status != last_path_status:
                     log({"type": "path_status", "time_ns": now, "mode": path_status[0],
                          "fault": path_status[1], "session": session})
@@ -1552,6 +1558,7 @@ def main():
         "track_tuning": asdict(TrackTuning(args.grip_threshold)) if poll_ns == FAST_TRACK_TICK_NS else None,
         "checkpoint": str(inference.checkpoint), "hashes": inference.hashes, "config": cfg,
         "head_rotation": args.head_rotation, "publish": args.publish, "calib_mode": "raw",
+        "episode_logging": "path_keyboard_v1" if args.publish else None,
         "decision_readout": {
             "enabled": args.decision_readout is not None,
             "directory": str(args.readout_dir) if args.decision_readout is not None else None,

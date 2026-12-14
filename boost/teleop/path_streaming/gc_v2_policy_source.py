@@ -228,10 +228,11 @@ def match_camera_frames(buffers, clocks, cfg, previous_sequences, now):
     return [head[0], wrist[0]], [head[3] / 1e6, wrist[3] / 1e6], abs(head[1] - wrist[1]) / 1e6
 
 
-def measured_snapshot(measurements, clocks, cfg):
+def measured_snapshot(measurements, clocks, cfg, camera_buffer=None):
     robot = measurements.robot
     hand = measurements.hands.get("right")
     command = measurements.commands.get("right")
+    buffers = camera_buffer.snapshot() if camera_buffer is not None else None
     now = time.monotonic_ns()
     max_state = cfg["state_max_age_ms"] * 1e6
     raw = cfg.get("raw", False)
@@ -249,12 +250,12 @@ def measured_snapshot(measurements, clocks, cfg):
     if not -uncertainty <= now - robot_stamp <= max_state - uncertainty:
         raise ValueError("G1 bridge timestamp outside freshness limit")
     state_ages["G1 bridge"] = (now - robot_stamp) / 1e6
-    return now, robot[1], hand[1], command[1][0], state_ages
+    return now, robot[1], hand[1], command[1][0], state_ages, buffers
 
 
 def snapshot(measurements, camera_buffer, clocks, cfg, previous_sequences):
-    now, robot, hand, applied, state_ages = measured_snapshot(measurements, clocks, cfg)
-    frames, ages, skew_ms = match_camera_frames(camera_buffer.snapshot(), clocks, cfg, previous_sequences, now)
+    now, robot, hand, applied, state_ages, buffers = measured_snapshot(measurements, clocks, cfg, camera_buffer)
+    frames, ages, skew_ms = match_camera_frames(buffers, clocks, cfg, previous_sequences, now)
     return now, robot, hand, applied, frames, ages, skew_ms, state_ages
 
 
@@ -347,8 +348,8 @@ def check_collector_age(now_ns, obs_ns, raw):
         raise ValueError("observation collector stalled")
 
 
-def report_raw_rejection(publisher, log, session, now, error, input_ages):
-    if session and isinstance(error, StaleInput):
+def report_raw_rejection(publisher, log, session, now, error, input_ages, *, emit_fault=True):
+    if emit_fault and session and isinstance(error, StaleInput):
         send(publisher, {"session": session, "fault": str(error)})
     log({"type": "reject", "time_ns": now, "session": session,
          "reason": str(error), "input_age_ms": input_ages})
@@ -499,7 +500,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 if not raw and session and feedback["anchor"] is None:
                     raise FramePairUnavailable("waiting for a valid PATH joint reference")
                 if proprio_only:
-                    obs, robot, hand, applied_grip, state_ages = measured_snapshot(measurements, clocks, cfg)
+                    obs, robot, hand, applied_grip, state_ages, _ = measured_snapshot(measurements, clocks, cfg)
+                    now = time.monotonic_ns()
                     frames, ages, skew = [], [], None
                 else:
                     obs, robot, hand, applied_grip, frames, ages, skew, state_ages = history[-1]
@@ -741,6 +743,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                                    and inference.is_v3 and obs >= next_readout_ns)
                     guard_view_due = recovery_enabled and recovery.wants_view(guard_sample)
                     pooled_pair = align_feature = None
+                    readout_started = time.perf_counter()
                     if readout_due or guard_view_due or (recovery_enabled and due):
                         try:
                             head_bgr = frames[0].bgr
@@ -774,7 +777,6 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     if due or selected is not None:
                         log(decision_record)
                     if readout_due and pooled_pair is not None:
-                        readout_started = time.perf_counter()
                         try:
                             noise_sampler = None
                             if args.readout_noise == "on":
@@ -843,8 +845,9 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 executor = None
                 ready_until_ns = 0
                 if raw:
-                    report_raw_rejection(publisher, log, session, now, exc, input_ages)
-                    latest_error = str(exc)
+                    guard_fault = recovery.fault if session and recovery is not None else None
+                    report_raw_rejection(publisher, log, session, now, exc, input_ages, emit_fault=not guard_fault)
+                    latest_error = guard_fault or str(exc)
                 else:
                     next_decision_ns = 0
                     if str(exc) != latest_error:
@@ -857,8 +860,9 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 executor = None
                 ready_until_ns = 0
                 if raw:
-                    report_raw_rejection(publisher, log, session, now, exc, input_ages)
-                    latest_error = str(exc)
+                    guard_fault = recovery.fault if session and recovery is not None else None
+                    report_raw_rejection(publisher, log, session, now, exc, input_ages, emit_fault=not guard_fault)
+                    latest_error = guard_fault or str(exc)
                 else:
                     if not isinstance(exc, (ValueError, RuntimeError, ArithmeticError)):
                         raise

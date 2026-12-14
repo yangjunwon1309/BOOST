@@ -85,6 +85,8 @@ def replay_run(directory, support, offset, kin, output):
             q[22:29] = target
             target_pad = _pad(kin, q, offset)
             close_error = float(np.linalg.norm(target_pad - close_sample.pad) * 1000)
+            if i > 0:
+                guard.last_grip = policy[i - 1]["right_grip"]
             guard.on_published(t0, True, target, {"q": close_sample.q, "pad_error_mm": close_error})
             end_open = next((r for r in policy[i + 1:] if not r["right_grip"]), None)
             end_ns = end_open["obs_ns"] if end_open else sample_times[-1] + 1
@@ -107,7 +109,10 @@ def replay_run(directory, support, offset, kin, output):
                 classified = guard.classify_ready(observed, neighbors=neighbors)
                 if classified is not None:
                     break
-            old_block = next((r for r in stops if t0 <= r["obs_ns"] < end_ns), None)
+            # A v1 blocked event can be logged at the first tick with no
+            # measurement-bearing plan, just beyond the final valid sample.
+            block_limit = end_open["obs_ns"] if end_open else t0 + 3_000_000_000
+            old_block = next((r for r in stops if t0 <= r["obs_ns"] < block_limit), None)
             chunk = next((r["chunk"] for r in reversed(policy[:i + 1])
                           if r["decision_index"] == start["decision_index"] and "chunk" in r), None)
             status = classified["hold"] if classified else (support.evaluate(None, guard.q_s, "hold")

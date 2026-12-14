@@ -101,6 +101,22 @@ def test_raw_hold_and_recover(gate, reason):
     assert not gate.paused
 
 
+def test_grasp_guard_fault_remains_until_fresh_plan(gate):
+    gate, q = gate
+    gate.inbox.incoming = plan(gate, gate.hi, 1, NOW)
+    tick(gate, q, NOW)
+    reason = "grasp_guard: grasp not supported after 2 retries"
+    gate.inbox.incoming = {"session": gate.session, "fault": reason}
+    tick(gate, q, NOW + 100_000_000)
+    assert gate.paused and gate.fault == reason
+    tick(gate, q, NOW + control.RAW_TIMEOUT_NS + 1)
+    assert gate.paused and gate.fault == reason
+    now = NOW + control.RAW_TIMEOUT_NS + 2
+    gate.inbox.incoming = plan(gate, gate.lo, 2, now)
+    tick(gate, q, now)
+    assert not gate.paused and gate.fault is None
+
+
 def test_raw_initial_watchdog(gate):
     gate, q = gate
     tick(gate, q, NOW + 900_000_000)

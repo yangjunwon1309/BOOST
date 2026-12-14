@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from boost.perception.dataset_config import report_path as campaign_report_path
 from .common import OUTPUT_ROOT as V1_ROOT, PolicyLearningError, sha256_file, sha256_json, write_json_once
 from .dataset import ACTION_COLUMNS, STATE_COLUMNS
 from .training import FLOW_CHECKPOINTS
@@ -13,7 +14,7 @@ from .v2_common import SIM_ROOT, V2_ROOT, finish_stage, stage_hash, validate_sta
 from .v2_dataset import V2_STATE_COLUMNS
 
 
-REPORT_PATH = Path(__file__).resolve().parents[3] / "docs/reports/boost_bc_gc_v2.md"
+REPORT_PATH = campaign_report_path("boost_bc_gc_v2.md")
 OUTPUT_REPORT = V2_ROOT / "report.md"
 SIM_FILES = ("pairs.json", "theia_tokens.npz", "metrics.json", "adapter_candidates_fit_all.npz")
 

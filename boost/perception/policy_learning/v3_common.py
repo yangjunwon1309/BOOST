@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from boost.perception.dataset_config import BOOST_DATASET, DERIVED_ROOT
+from boost.perception.dataset_config import BOOST_DATASET, DERIVED_ROOT, gray_bundle_root, report_path
 
 from .common import PolicyLearningError, read_json, sha256_file, sha256_json, write_json_once
 
@@ -14,8 +14,8 @@ V3_ROOT = DERIVED_ROOT / "policy_v3"
 MODEL_ROOT = Path("/home/yjw/data/boost/models/theia-base")
 HF_HUB_CACHE = Path("/home/yjw/data/boost/models/theia-base_hf_cache")
 HF_MODULES_CACHE = Path("/home/yjw/data/boost/models/theia-base_hf_modules")
-BUNDLE_ROOT = Path("/media/yjw/Extreme SSD/boost_eval_in_gray_v3")
-REPORT_PATH = Path(__file__).resolve().parents[3] / "docs/reports/boost_gray_v3.md"
+BUNDLE_ROOT = gray_bundle_root()
+REPORT_PATH = report_path("boost_gray_v3.md")
 
 
 def _require_gray() -> None:

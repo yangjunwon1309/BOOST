@@ -14,7 +14,7 @@ import numpy as np
 import yaml
 
 from boost.perception.policy_learning.v2_absolute import rotation6_to_matrix
-from boost.perception.dataset_config import get_dataset_settings
+from boost.perception.dataset_config import get_dataset_settings, report_path as campaign_report_path
 from boost.sim.mujoco.episode_objects import EpisodeObjects
 from boost.sim.mujoco.sim_eval_v2_common import (
     JOINT_NAMES_29,
@@ -31,8 +31,8 @@ GRAY_DERIVED_ROOT = get_dataset_settings("gray").derived_root
 ROWS_PATH = GRAY_DERIVED_ROOT / "policy_v2/data/rows.npz"
 ALIGN_REF_PATH = GRAY_DERIVED_ROOT / "policy_v3/align_ref.json"
 ALIGN_REF_V2_PATH = GRAY_DERIVED_ROOT / "policy_v3/align_ref_v2.json"
-REPORT_PATH = REPO / "docs/reports/boost_sim_gray_align.md"
-TABLE_HEIGHT_REPORT_PATH = REPO / "docs/reports/boost_sim_gray_table_height.md"
+REPORT_PATH = campaign_report_path("boost_sim_gray_align.md")
+TABLE_HEIGHT_REPORT_PATH = campaign_report_path("boost_sim_gray_table_height.md")
 AXES = ("x", "y", "z")
 
 

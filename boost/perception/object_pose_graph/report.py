@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from boost.perception.dataset_config import report_path as campaign_report_path
 from .common import (
     OUTPUT_ROOT, ROOT, check_data_root, code_commit, load_yaml, percentiles, read_json,
     signature_matches_inputs, verify_manifest, write_json_once,
@@ -450,7 +451,7 @@ def run_report() -> dict:
     check_data_root()
     verify_manifest(manifest)
     output_path = OUTPUT_ROOT / "report/report.md"
-    repo_path = ROOT / "docs/reports/boost_object_pose_graph_v1.md"
+    repo_path = campaign_report_path("boost_object_pose_graph_v1.md")
     done_path = OUTPUT_ROOT / "report/report.done.json"
     signature = {
         "code_commit": code_commit(),

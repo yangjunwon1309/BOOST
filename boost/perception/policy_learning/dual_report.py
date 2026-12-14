@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
+from boost.perception.dataset_config import report_path as campaign_report_path
 from boost.perception.policy_learning.common import OUTPUT_ROOT, PolicyLearningError, read_json
 from boost.perception.policy_learning.dual import ALPHAS, COMPONENTS, _diag_dir, _graph_dir, alpha_tag
 
@@ -236,7 +237,7 @@ def _build_section(report: str) -> str:
 
 
 def run_dual_report() -> dict:
-    report_path = Path(__file__).resolve().parents[3] / "docs/reports/boost_bc_gc_v1.md"
+    report_path = campaign_report_path("boost_bc_gc_v1.md")
     external_path = OUTPUT_ROOT / "report.md"
     marker_path = OUTPUT_ROOT / "report.done.json"
     if not report_path.is_file() or not external_path.is_file() or not marker_path.is_file():

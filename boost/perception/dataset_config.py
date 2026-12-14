@@ -9,11 +9,21 @@ from __future__ import annotations
 import os
 import json
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
+GRAY_VARIANT = os.environ.get("BOOST_GRAY_VARIANT", "").strip()
+if GRAY_VARIANT not in ("", "combined"):
+    raise ValueError(f"unsupported BOOST_GRAY_VARIANT={GRAY_VARIANT!r}; expected empty or 'combined'")
+GC_OBJ_ONLY = GRAY_VARIANT == "combined"
+
+_GRAY_COMBINED_DATA_ROOT = Path("/media/yjw/Extreme SSD/box_parcel_gray_combined")
+_GRAY_COMBINED_DERIVED_ROOT = Path("/home/yjw/data/boost/derived/prep_gray_combined_v1")
+_GRAY_COMBINED_ANALYSIS_ROOT = Path("/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_combined_v1")
+_GRAY_COMBINED_BUNDLE_ROOT = Path("/media/yjw/Extreme SSD/boost_eval_in_gray_combined_v3")
+_GRAY_COMBINED_TRIAL_COUNT = 169
 
 
 @dataclass(frozen=True)
@@ -64,7 +74,12 @@ def get_dataset_settings(name: str | None = None) -> DatasetSettings:
     selected = (name if name is not None else os.environ.get("BOOST_DATASET", "orange"))
     selected = selected.strip().lower() or "orange"
     try:
-        return _DATASETS[selected]
+        settings = _DATASETS[selected]
+        if selected == "gray" and GRAY_VARIANT == "combined":
+            return replace(settings, data_root=_GRAY_COMBINED_DATA_ROOT,
+                           derived_root=_GRAY_COMBINED_DERIVED_ROOT,
+                           expected_trial_count=_GRAY_COMBINED_TRIAL_COUNT)
+        return settings
     except KeyError as exc:
         raise ValueError(
             f"unsupported BOOST_DATASET={selected!r}; expected one of {', '.join(_DATASETS)}"
@@ -87,7 +102,8 @@ GRAY_ELIGIBILITY_PATH = DERIVED_ROOT / "report/gray_trial_eligibility.json"
 ANALYSIS_ROOT = (
     Path(os.environ.get(
         "BOOST_GRAY_ANALYSIS_ROOT",
-        "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1",
+        str(_GRAY_COMBINED_ANALYSIS_ROOT if GRAY_VARIANT == "combined"
+            else "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1"),
     ))
     if BOOST_DATASET == "gray" else DERIVED_ROOT / "analysis"
 )
@@ -123,9 +139,25 @@ EXPECTED_TRIAL_COUNT = (
 )
 
 
+def gray_bundle_root() -> Path:
+    return (_GRAY_COMBINED_BUNDLE_ROOT if GRAY_VARIANT == "combined"
+            else Path("/media/yjw/Extreme SSD/boost_eval_in_gray_v3"))
+
+
+def report_path(name: str | Path) -> Path:
+    relative = Path(name)
+    if relative.is_absolute():
+        raise ValueError("report_path expects a relative report filename")
+    report_root = ROOT / "docs/reports"
+    if GRAY_VARIANT == "combined":
+        report_root = report_root / "gray_combined"
+    return report_root / relative
+
+
 def shell_exports() -> str:
     values = {
         "BOOST_DATASET": BOOST_DATASET,
+        "BOOST_GRAY_VARIANT": GRAY_VARIANT,
         "DATA_ROOT": str(DATA_ROOT),
         "DERIVED_ROOT": str(DERIVED_ROOT),
         "SIM_ROOT": str(SIM_ROOT),
@@ -153,6 +185,7 @@ if __name__ == "__main__":
                 f"{key}={value}"
                 for key, value in (
                     ("BOOST_DATASET", BOOST_DATASET),
+                    ("BOOST_GRAY_VARIANT", GRAY_VARIANT),
                     ("DATA_ROOT", DATA_ROOT),
                     ("DERIVED_ROOT", DERIVED_ROOT),
                     ("SIM_ROOT", SIM_ROOT),

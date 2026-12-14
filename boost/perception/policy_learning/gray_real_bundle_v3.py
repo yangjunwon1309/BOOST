@@ -40,7 +40,24 @@ def write_manifest(root: Path) -> None:
 
 def verify_bundle(root: str | Path) -> float:
     root = Path(root)
-    missing = [relative for relative in REQUIRED if not (root / relative).is_file()]
+    config_path = root / "real_config.json"
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Gray v3 real bundle at {root} is missing: real_config.json")
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    policies = config.get("policies")
+    if policies is None:
+        required = REQUIRED
+    else:
+        if (not isinstance(policies, list) or not policies or len(policies) != len(set(policies))
+                or any(policy not in ("bc", "gc") for policy in policies)):
+            raise ValueError("Invalid policies in gray v3 real_config.json")
+        required = (
+            "policy_v3/norm_cmd.npz", "policy_v2/norm.npz", "pca/pca_right_wrist.npz",
+            "pca/features_mu_sigma.npz", "real_config.json", "identity.json",
+            *(f"policy_v3/{policy}/ema_{step}.pt"
+              for policy in policies for step in CHECKPOINT_STEPS),
+        )
+    missing = [relative for relative in required if not (root / relative).is_file()]
     if missing:
         raise FileNotFoundError(f"Gray v3 real bundle at {root} is missing: {', '.join(missing)}")
     if not (root / "models/theia-base").is_dir():
@@ -71,7 +88,6 @@ def verify_bundle(root: str | Path) -> float:
         bad = [key for key in sorted(sums_stable.keys() | check.keys())
                if sums_stable.get(key) != check.get(key)]
         raise ValueError(f"Gray v3 manifest.sha256 mismatch: {', '.join(bad[:20])}")
-    config = json.loads((root / "real_config.json").read_text(encoding="utf-8"))
     threshold = float(config["grip_close_threshold_rad"])
     if config.get("dataset") != "gray" or not 0.0 < threshold < 5.4:
         raise ValueError("Invalid gray v3 real_config.json")

@@ -18,7 +18,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from boost.perception.dataset_config import ANALYSIS_ROOT
+from boost.perception.dataset_config import ANALYSIS_ROOT, report_path as campaign_report_path
 from boost.perception.policy_learning import v3_stages as stages
 from boost.perception.policy_learning.common import PolicyLearningError, read_json
 from boost.perception.policy_learning.flow_model import ConditionalFlowVectorField
@@ -45,7 +45,7 @@ SIM_TOKENS_DIR = V3_ROOT / "head_tokens_sim"
 GC_ALIGN_DIR = V3_ROOT / "gc_align"
 CHECK_DIR = V3_ROOT / "check_gc_align"
 CONTACT_SHEET = ANALYSIS_ROOT / "sim_pair_v3/contact_sheet.png"
-REPORT = Path(__file__).resolve().parents[3] / "docs/reports/boost_gray_v3_gc_align.md"
+REPORT = campaign_report_path("boost_gray_v3_gc_align.md")
 CONTACT_PREVIEW = ANALYSIS_ROOT / "sim_pair_v3/contact_sheet_preview.png"
 TABLE_DZ = 0.00997
 STEPS = 25_000
@@ -104,7 +104,7 @@ V2_SETTINGS = GCAlignSettings(
     check_dir=V3_ROOT / "check_gc_align_v2",
     contact_sheet=ANALYSIS_ROOT / "sim_pair_v3/contact_sheet_v2.png",
     contact_preview=ANALYSIS_ROOT / "sim_pair_v3/contact_sheet_v2_preview.png",
-    report=Path(__file__).resolve().parents[3] / "docs/reports/boost_gray_v3_gc_align_v2.md",
+    report=campaign_report_path("boost_gray_v3_gc_align_v2.md"),
     views_stage="sim_views_v2", tokens_stage="sim_tokens_v2",
     train_stage="gc_align_v2", check_stage="check_gc_align_v2",
     start_checkpoint=ORIG_CKPT, steps=15_000,

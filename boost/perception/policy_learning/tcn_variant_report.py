@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 from scipy.sparse import load_npz
 
+from boost.perception.dataset_config import report_path as campaign_report_path
 from boost.perception.policy_learning.candidate_diag import _nearest_indices
 from boost.perception.policy_learning.common import (
     GRAPH_ROOT, OUTPUT_ROOT, PolicyLearningError, sha256_file,
@@ -443,7 +444,7 @@ def run_tcn_variant_report() -> dict:
             raise PolicyLearningError(f"comparison report input missing: {path}")
     summary_by_space = {}
     section = _build_section(rows, summary_by_space)
-    report_path = Path(__file__).resolve().parents[3] / "docs/reports/boost_bc_gc_v1.md"
+    report_path = campaign_report_path("boost_bc_gc_v1.md")
     report = report_path.read_text(encoding="utf-8")
     title, remainder = report.split("\n\n", 1)
     heading = "## 특징 head 비교"

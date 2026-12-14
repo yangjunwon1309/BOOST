@@ -20,7 +20,7 @@ def main() -> int:
                                            "sim_views", "sim_tokens", "gc_align", "check_gc_align",
                                            "sim_views_v2", "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2",
                                            "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj",
-                                           "readout_pack"))
+                                           "bundle_gc_obj", "readout_pack"))
     args = parser.parse_args()
     from boost.perception.dataset_config import BOOST_DATASET
     if BOOST_DATASET == "gray" and args.stage in ("labels", "gc", "sim_eval"):
@@ -32,7 +32,7 @@ def main() -> int:
                                                   "sim_views", "sim_tokens", "gc_align", "check_gc_align",
                                                   "sim_views_v2", "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2",
                                                   "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj",
-                                                  "readout_pack"):
+                                                  "bundle_gc_obj", "readout_pack"):
         parser.error(f"stage {args.stage!r} is only available for BOOST_DATASET=gray")
     if args.stage == "state":
         from boost.perception.policy_learning.v2_dataset import run_v2_state
@@ -85,7 +85,7 @@ def main() -> int:
                         "head_tokens", "bc_v3", "gc_v3", "check_v3", "bundle_v3",
                         "sim_views", "sim_tokens", "gc_align", "check_gc_align",
                         "sim_views_v2", "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2",
-                        "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj"):
+                        "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj", "bundle_gc_obj"):
         import os
         os.environ.setdefault("HF_HUB_CACHE", "/home/yjw/data/boost/models/theia-base_hf_cache")
         os.environ.setdefault("HF_MODULES_CACHE", "/home/yjw/data/boost/models/theia-base_hf_modules")
@@ -115,6 +115,7 @@ def main() -> int:
             "labels_cmd_obj": v3_gc_obj.run_labels_cmd_obj,
             "gc_obj": v3_gc_obj.run_gc_obj,
             "check_gc_obj": v3_gc_obj.run_check_gc_obj,
+            "bundle_gc_obj": v3_gc_obj.run_bundle_gc_obj,
         }[args.stage]()
     else:
         if BOOST_DATASET == "gray":

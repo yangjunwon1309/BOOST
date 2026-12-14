@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 
+from boost.perception.dataset_config import report_path as campaign_report_path
 from boost.perception.policy_learning.common import OUTPUT_ROOT, PolicyLearningError, read_json
 from boost.perception.policy_learning.dual import ALPHAS, COMPONENTS, alpha_name, alpha_tag
 from boost.perception.policy_learning.dual_nolw import ALIGN_ROOT, DUAL_NOLW_ROOT, PCA_ROOT
@@ -238,7 +239,7 @@ def _build_section(existing_report: str) -> str:
 
 
 def run_dual_nolw_report() -> dict:
-    report_path = Path(__file__).resolve().parents[3] / "docs/reports/boost_bc_gc_v1.md"
+    report_path = campaign_report_path("boost_bc_gc_v1.md")
     external_path = OUTPUT_ROOT / "report.md"
     marker_path = OUTPUT_ROOT / "report.done.json"
     if not report_path.is_file() or not external_path.is_file() or not marker_path.is_file():

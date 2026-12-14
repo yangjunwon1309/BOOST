@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from boost.perception.dataset_config import (
-    ANALYSIS_ROOT, BOOST_DATASET, DATA_ROOT, DERIVED_ROOT, EXPECTED_TRIAL_COUNT,
+    ANALYSIS_ROOT, BOOST_DATASET, DATA_ROOT, DERIVED_ROOT, EXPECTED_TRIAL_COUNT, GC_OBJ_ONLY,
     GRASP_RULE, SIM_ROOT,
 )
 from boost.perception.object_pose_graph.common import (
@@ -169,10 +169,13 @@ def run_grasp_rule_diagnostic() -> dict:
     started = time.perf_counter()
     check_data_root()
     manifest, manifest_sha = _manifest()
-    old_summary = read_json(GRASP_SUMMARY)
-    old_outputs = old_summary.get("output_sha256", {})
-    if set(old_outputs) != set(manifest["trials"]):
-        raise RuntimeError("previous fixed-2.7 grasp summary does not cover all manifest trials")
+    if GC_OBJ_ONLY:
+        old_outputs = {}
+    else:
+        old_summary = read_json(GRASP_SUMMARY)
+        old_outputs = old_summary.get("output_sha256", {})
+        if set(old_outputs) != set(manifest["trials"]):
+            raise RuntimeError("previous fixed-2.7 grasp summary does not cover all manifest trials")
     try:
         pairs = json.loads((SIM_ROOT / "pairs.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -193,16 +196,19 @@ def run_grasp_rule_diagnostic() -> dict:
     for trial in ordered_trials:
         data_path = DATA_ROOT / trial / "data.csv"
         segment_path = OUTPUT_ROOT / trial / "grasp_segments.json"
-        expected_hash = old_outputs[trial]
-        if not segment_path.is_file() or hash_file(segment_path) != expected_hash:
-            raise RuntimeError(f"previous fixed-2.7 grasp output hash differs for {trial}")
         table = pd.read_csv(data_path)
         relative = segment_grasps(table, threshold_rule=GRASP_RULE)
-        old_record = read_json(segment_path)
-        old_events = old_record.get("grasp_segments", [])
         fixed_events = _segment_records(table, "fixed_2p7")["grasp_segments"]
-        if _triplets(old_events) != _triplets(fixed_events):
-            raise RuntimeError(f"previous fixed-2.7 segments do not reproduce for {trial}")
+        if GC_OBJ_ONLY:
+            old_events = fixed_events
+        else:
+            expected_hash = old_outputs[trial]
+            if not segment_path.is_file() or hash_file(segment_path) != expected_hash:
+                raise RuntimeError(f"previous fixed-2.7 grasp output hash differs for {trial}")
+            old_record = read_json(segment_path)
+            old_events = old_record.get("grasp_segments", [])
+            if _triplets(old_events) != _triplets(fixed_events):
+                raise RuntimeError(f"previous fixed-2.7 segments do not reproduce for {trial}")
         old_count = len(old_events)
         new_events = [event for arm in ("left", "right") for event in relative[arm]["events"]]
         new_count = len(new_events)
@@ -306,6 +312,8 @@ def run_grasp_rule_diagnostic() -> dict:
                  "passed": exactly_one_right >= 52},
         "seconds": time.perf_counter() - started,
     }
+    if GC_OBJ_ONLY:
+        summary["previous_fixed_2p7_source"] = "recomputed from combined data.csv; orange_validate was not run"
     summary_path = diagnostic_dir / "summary.json"
     if summary_path.exists():
         raise RuntimeError(f"grasp-rule diagnostic output already exists: {summary_path}")
@@ -391,10 +399,11 @@ def run_gray_grasp_segments() -> dict:
     if (diagnostic.get("rule") != GRASP_RULE or not diagnostic.get("gate", {}).get("passed")
             or int(diagnostic.get("trial_count", -1)) != EXPECTED_TRIAL_COUNT):
         raise RuntimeError("trial-relative grasp diagnostic/gate is missing or failed")
-    if not ORANGE_CHECK_SUMMARY.is_file():
+    if not GC_OBJ_ONLY and not ORANGE_CHECK_SUMMARY.is_file():
         raise RuntimeError("required read-only five-trial orange segment comparison is missing")
-    orange_result = read_json(ORANGE_CHECK_SUMMARY)
-    if not orange_result.get("all_triplets_match") or orange_result.get("comparison_count") != 5:
+    orange_result = read_json(ORANGE_CHECK_SUMMARY) if not GC_OBJ_ONLY else None
+    if (not GC_OBJ_ONLY and (not orange_result.get("all_triplets_match")
+                             or orange_result.get("comparison_count") != 5)):
         raise RuntimeError("orange grasp-segment comparison did not pass")
 
     input_hashes = {}
@@ -421,10 +430,13 @@ def run_gray_grasp_segments() -> dict:
         "segment_count": segment_count,
         "algorithm": f"segment_grasps(data.csv), gripper command stable-close windows, rule={GRASP_RULE}",
         "diagnostic_summary_sha256": hash_file(diagnostic_path),
-        "object_association": False, "orange_validation_summary_sha256": hash_file(ORANGE_CHECK_SUMMARY),
+        "object_association": False,
+        "orange_validation_summary_sha256": (None if GC_OBJ_ONLY else hash_file(ORANGE_CHECK_SUMMARY)),
         "manifest_sha256": manifest_sha, "input_data_csv_sha256": input_hashes,
         "output_sha256": output_hashes, "seconds": time.perf_counter() - started,
     }
+    if GC_OBJ_ONLY:
+        summary["orange_validation_skipped"] = True
     if GRASP_SUMMARY.is_file():
         saved = read_json(GRASP_SUMMARY)
         for key in ("stage", "trial_count", "segment_count", "algorithm", "object_association",

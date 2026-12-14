@@ -53,7 +53,7 @@ HEAD_ROW_FRAME = HEAD_DIR / "row_frame.npy"
 HEAD_SUMMARY = HEAD_DIR / "summary.json"
 HEAD_TOKENS_DIR = V3_ROOT / "head_tokens"
 HEAD_TOKENS_SUMMARY = HEAD_TOKENS_DIR / "summary.json"
-HEAD_TOKENS_FALLBACK = Path("/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/v3_head_tokens/tokens.npy")
+HEAD_TOKENS_FALLBACK = ANALYSIS_ROOT / "v3_head_tokens/tokens.npy"
 ALIGN_FEATURES = ALIGN_DIR / "features_rows.npy"
 ALIGN_NODE_FEATURES = GRAPH_DIR / "features.npy"
 ALIGN_INFO = GRAPH_DIR / "tau_kappa.json"
@@ -1136,7 +1136,8 @@ def _token_interpolation_approximation(rows: dict, row_frame: np.ndarray,
 
 
 def _identity_row(index: int, rows: dict, row_frame: np.ndarray, frames: dict,
-                  align: dict, baseline: dict[str, np.ndarray]) -> dict:
+                  align: dict, baseline: dict[str, np.ndarray], *,
+                  policies: tuple[str, ...] = ("bc_v3", "gc_v3")) -> dict:
     trial = str(rows["trial_names"][int(rows["row_trial"][index])])
     trial_dir = DATA_ROOT / trial
     image_entries = _read_image_index(trial_dir / "images_index.csv")
@@ -1164,17 +1165,21 @@ def _identity_row(index: int, rows: dict, row_frame: np.ndarray, frames: dict,
         "reference": {"proprio": rows["state_raw"][index, 128:].astype(float).tolist(),
                       "previous": rows["zhat_raw"][index].astype(float).tolist(),
                       "valid": bool(rows["mprev"][index])},
-        "baseline_output": {name: baseline[name].tolist() for name in ("bc_v3", "gc_v3")},
+        "baseline_output": {name: baseline[name].tolist() for name in policies},
     }
 
 
-def _runtime_equivalence(identity_rows: list[dict], rows: dict) -> dict:
+def _runtime_equivalence(identity_rows: list[dict], rows: dict, *,
+                         policies: tuple[str, ...] = ("bc_v3", "gc_v3"),
+                         checkpoint_paths: dict[str, Path] | None = None) -> dict:
     from boost.perception.image_graph_theia_t.embedding import _prepare_image
     from .gc_v2_inference import PolicyInference
 
-    results = {"bc_v3": [], "gc_v3": []}
-    for policy in ("bc_v3", "gc_v3"):
-        inference = PolicyInference(V3_ROOT, None, "100000", policy,
+    results = {policy: [] for policy in policies}
+    checkpoint_paths = {} if checkpoint_paths is None else checkpoint_paths
+    for policy in policies:
+        checkpoint = checkpoint_paths.get(policy, "100000")
+        inference = PolicyInference(V3_ROOT, None, checkpoint, policy,
                                     device=DEVICE, head_encoder_dir=MODEL_ROOT)
         for item in identity_rows:
             trial_dir = DATA_ROOT / item["trial"]

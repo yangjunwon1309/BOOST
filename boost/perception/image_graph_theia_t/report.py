@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from boost.perception.dataset_config import report_path as campaign_report_path
 from .common import OUTPUT_ROOT, ROOT, CAMERAS, ImageGraphError, git_commit, load_json, load_inputs_manifest, sha256_file, sha256_json, stage_signature, write_json_once, write_once
 
 
@@ -281,7 +282,7 @@ def run_report() -> dict:
                 signatures[f"graph_gsr/{label}/{path.name}"]=sha256_file(path)
     report_sig=stage_signature(manifest_sha,sha256_json({"configuration_sha256":manifest["configuration_sha256"]}),{"source_done_sha256":signatures})
     report_out=OUTPUT_ROOT/"report.md"
-    repo_out=ROOT/"docs/reports/boost_image_graph_theia_t_v1.md"
+    repo_out=campaign_report_path("boost_image_graph_theia_t_v1.md")
     done=OUTPUT_ROOT/"report.done.json"
     if done.is_file():
         saved=load_json(done)

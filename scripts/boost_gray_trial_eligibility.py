@@ -17,7 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from boost.perception.dataset_config import (
-    ANALYSIS_ROOT, BOOST_DATASET, BASE_EXPECTED_TRIAL_COUNT, DATA_ROOT, DERIVED_ROOT,
+    ANALYSIS_ROOT, BOOST_DATASET, BASE_EXPECTED_TRIAL_COUNT, DATA_ROOT, DERIVED_ROOT, GC_OBJ_ONLY,
     GRAY_ELIGIBILITY_PATH, TRIAL_GRADES_PATH,
 )
 
@@ -99,6 +99,50 @@ def _write_or_verify(path: Path, content: str, *, allow_excluded_grade_update: b
 def _filter_grade_manifest(eligible: list[str], missing_trials: list[str]) -> dict:
     csv_path = DATA_ROOT / "trial_quality_metadata.csv"
     csv_sha256 = _sha256(csv_path)
+    if GC_OBJ_ONLY:
+        labels = {"best": "Best", "okay": "Okay", "worse": "Worse"}
+        source_grades = {}
+        present = set(eligible) | set(missing_trials)
+        csv_only = set()
+        with csv_path.open(newline="", encoding="utf-8-sig") as stream:
+            reader = csv.DictReader(stream)
+            if not reader.fieldnames or not {"trial_folder", "quality_label"}.issubset(reader.fieldnames):
+                raise RuntimeError("combined trial_quality_metadata.csv lacks trial_folder/quality_label")
+            for row in reader:
+                trial = str(row.get("trial_folder", "")).strip()
+                normalized = "".join(str(row.get("quality_label", "")).split()).casefold()
+                grade = labels.get(normalized)
+                if not trial:
+                    raise RuntimeError("combined trial_quality_metadata.csv contains an empty trial_folder")
+                if trial not in present:
+                    csv_only.add(trial)
+                    continue
+                if trial in source_grades:
+                    raise RuntimeError(f"combined trial grade appears more than once: {trial}")
+                if grade is None:
+                    raise RuntimeError(f"combined trial has an unknown quality_label: {trial}")
+                source_grades[trial] = grade
+        absent = sorted(present - set(source_grades))
+        if absent:
+            raise RuntimeError(f"combined trial metadata is missing folder grades: {absent}")
+        csv_only = sorted(csv_only)
+        result = {
+            "csv_sha256": csv_sha256,
+            "grades": {trial: source_grades[trial] for trial in eligible},
+            "ignored_missing_trials": sorted(missing_trials),
+            "source_grade_trial_count": len(source_grades) + len(csv_only),
+            "csv_only_trials": csv_only,
+        }
+        if TRIAL_GRADES_PATH.is_file():
+            saved = json.loads(TRIAL_GRADES_PATH.read_text(encoding="utf-8"))
+            if saved != result:
+                raise RuntimeError(f"existing combined grade manifest differs: {TRIAL_GRADES_PATH}")
+            return saved
+        temporary = TRIAL_GRADES_PATH.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+                             encoding="utf-8")
+        os.replace(temporary, TRIAL_GRADES_PATH)
+        return result
     grade_doc = json.loads(TRIAL_GRADES_PATH.read_text(encoding="utf-8"))
     if grade_doc.get("csv_sha256") != csv_sha256:
         raise RuntimeError("trial_grades.json CSV hash differs from trial_quality_metadata.csv")
@@ -178,7 +222,9 @@ def main() -> int:
     if not eligible:
         raise RuntimeError("gray eligibility rule excluded every trial")
     current_trial_dirs = sorted(path.name for path in DATA_ROOT.glob("path_wrist_experiment_*") if path.is_dir())
-    if current_trial_dirs != eligible:
+    expected_present_dirs = sorted(item["trial"] for item in u0["trials"]
+                                   if (DATA_ROOT / item["trial"]).is_dir())
+    if (current_trial_dirs != expected_present_dirs if GC_OBJ_ONLY else current_trial_dirs != eligible):
         raise RuntimeError("current gray trial directories differ from the eligible U0 inventory")
     result = {
         "record_revision": 2,
@@ -203,6 +249,8 @@ def main() -> int:
         "excluded_trials": excluded, "excluded_trial_count": len(excluded),
         "trial_directories_present": sum((DATA_ROOT / item["trial"]).is_dir() for item in u0["trials"]),
     }
+    if GC_OBJ_ONLY:
+        result["variant"] = "combined"
     if GRAY_ELIGIBILITY_PATH.is_file():
         saved = json.loads(GRAY_ELIGIBILITY_PATH.read_text(encoding="utf-8"))
         if saved != result:

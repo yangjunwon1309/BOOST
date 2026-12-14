@@ -7,7 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
-from boost.perception.dataset_config import ANALYSIS_ROOT, DERIVED_ROOT, TRIAL_GRADES_PATH
+from boost.perception.dataset_config import (ANALYSIS_ROOT, DERIVED_ROOT, TRIAL_GRADES_PATH,
+                                             report_path as campaign_report_path)
 
 from .common import OUTPUT_ROOT as V1_ROOT, PolicyLearningError, read_json, sha256_json
 from .training import FLOW_CHECKPOINTS
@@ -16,7 +17,7 @@ from .v2_dataset import DATA_DIR, NORM_PATH
 
 
 ROOT = Path(__file__).resolve().parents[3]
-DOC_REPORT = ROOT / "docs/reports/boost_gray_abs_v1.md"
+DOC_REPORT = campaign_report_path("boost_gray_abs_v1.md")
 GATE_IMAGE = ANALYSIS_ROOT / "head_rot_check/gray_head_orientation_gate.png"
 U0_ANALYSIS_COPY = ANALYSIS_ROOT / "U0_preflight.json"
 U1_ANALYSIS_SUMMARY = ANALYSIS_ROOT / "head_rot_check/U1_rotation.json"

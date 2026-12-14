@@ -22,7 +22,7 @@ import torch
 import zmq
 from scipy.spatial.transform import Rotation
 
-from boost.perception.dataset_config import ANALYSIS_ROOT, DATA_ROOT
+from boost.perception.dataset_config import ANALYSIS_ROOT, DATA_ROOT, report_path as campaign_report_path
 from boost.perception.image_graph_theia_t.common import OUTPUT_ROOT as IMAGE_ROOT
 from boost.perception.image_graph_theia_t.embedding import (
     _prepare_image, _read_image_index, _safe_image_path,
@@ -1859,7 +1859,7 @@ def report_gap() -> Path:
               ("none (current pose skipped)" if skipped else "hello, snapshot only"),
               ""]
     report = "\n".join(lines)
-    report_path = Path(__file__).resolve().parents[3] / "docs/reports/boost_sim_gray_v3_gap.md"
+    report_path = campaign_report_path("boost_sim_gray_v3_gap.md")
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(report, encoding="utf-8")
     DIAG_OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)

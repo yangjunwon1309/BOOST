@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from boost.perception.dataset_config import ANALYSIS_ROOT, GC_OBJ_ONLY
 from boost.perception.policy_learning.common import PolicyLearningError, sha256_file
 from boost.perception.policy_learning.dual_nolw import ALIGN_ROOT
 from boost.perception.policy_learning.tcn_variant_report import _progress_rows
@@ -23,14 +24,15 @@ ALIGN_CHECKPOINT = ALIGN_ROOT / "checkpoints/step_20000.pt"
 CMD_TARGETS = V3_ROOT / "cmd_targets.npz"
 ALIGN_REF = V3_ROOT / "align_ref_v2.json"
 CHECK_V3 = V3_ROOT / "check_v3/summary.json"
+CHECK_GC_OBJ = ANALYSIS_ROOT / "policy_v3_gc_obj/check_gc_obj/summary.json"
 V3_REAL_REF = V3_ROOT / "diag/real_ref.npz"
-GC_OBJ_ROOT = Path("/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/policy_v3_gc_obj/gc_obj")
+GC_OBJ_ROOT = ANALYSIS_ROOT / "policy_v3_gc_obj/gc_obj"
 GC_OBJ_H = GC_OBJ_ROOT / "real_ref_h_gc_100000.npz"
-CHECKPOINTS = {
+CHECKPOINTS = ({"gc_obj": GC_OBJ_ROOT / "ema_100000.pt"} if GC_OBJ_ONLY else {
     "bc_v3": V3_ROOT / "bc/ema_100000.pt",
     "gc_v3": V3_ROOT / "gc/ema_100000.pt",
     "gc_obj": GC_OBJ_ROOT / "ema_100000.pt",
-}
+})
 
 
 def _npz(path: Path) -> dict[str, np.ndarray]:
@@ -84,12 +86,13 @@ def _h_reference(source_path: Path, source_h: str, target_keys: list[tuple[str, 
     return relative, h, missing
 
 
-def _build_common() -> tuple[dict[str, np.ndarray], dict]:
+def _build_common(*, gc_obj_only: bool = False) -> tuple[dict[str, np.ndarray], dict]:
     v1 = _npz(V1_ROWS)
     v2 = _npz(V2_ROWS)
     cmd = _npz(CMD_TARGETS)
     align_doc = json.loads(ALIGN_REF.read_text(encoding="utf-8"))
-    check = json.loads(CHECK_V3.read_text(encoding="utf-8"))
+    check_path = CHECK_GC_OBJ if gc_obj_only else CHECK_V3
+    check = json.loads(check_path.read_text(encoding="utf-8"))
     target_keys = _keys(v2["trial_names"], v2["row_trial"], v2["row_ids"])
     v1_keys = _keys(v1["trial_names"], v1["row_trial"], v1["row_ids"])
     v1_u, _, _ = _progress_rows(v1)
@@ -183,12 +186,14 @@ def _write_json(path: Path, value: object) -> None:
         stream.write("\n")
 
 
-def run_readout_pack() -> dict:
-    if not Path("/media/yjw/Extreme SSD").is_mount():
-        raise PolicyLearningError("gray analysis SSD is not mounted; readout pack requires its GC-obj inputs")
-    input_paths = [V1_ROWS, V2_ROWS, V1_ALIGN, ALIGN_NORM, ALIGN_CHECKPOINT,
-                   CMD_TARGETS, ALIGN_REF, CHECK_V3, V3_REAL_REF, GC_OBJ_H,
-                   *CHECKPOINTS.values()]
+def _readout_stage_spec() -> tuple[list[Path], dict, dict[str, Path], list[Path]]:
+    if GC_OBJ_ONLY:
+        input_paths = [V1_ROWS, V2_ROWS, V1_ALIGN, ALIGN_NORM, ALIGN_CHECKPOINT,
+                       CMD_TARGETS, ALIGN_REF, CHECK_GC_OBJ, GC_OBJ_H, *CHECKPOINTS.values()]
+    else:
+        input_paths = [V1_ROWS, V2_ROWS, V1_ALIGN, ALIGN_NORM, ALIGN_CHECKPOINT,
+                       CMD_TARGETS, ALIGN_REF, CHECK_V3, V3_REAL_REF, GC_OBJ_H,
+                       *CHECKPOINTS.values()]
     h_relative = {
         name: Path("h_ref") / f"{sha256_file(checkpoint)[:12]}.npz"
         for name, checkpoint in CHECKPOINTS.items()
@@ -202,26 +207,42 @@ def run_readout_pack() -> dict:
         "policies": {name: str(path) for name, path in CHECKPOINTS.items()},
         "align_model": str(ALIGN_CHECKPOINT), "output_dir": str(READOUT_DIR),
     }
+    if GC_OBJ_ONLY:
+        config["mode"] = "gc_obj_only"
+    return input_paths, config, h_relative, output_paths
+
+
+def run_readout_pack() -> dict:
+    if not Path("/media/yjw/Extreme SSD").is_mount():
+        raise PolicyLearningError("gray analysis SSD is not mounted; readout pack requires its GC-obj inputs")
+    input_paths, config, h_relative, output_paths = _readout_stage_spec()
     started, input_sha, config_sha, done = stage_start("readout_pack", input_paths, config, output_paths)
     if done is not None:
         return {"stage": "readout_pack", "skipped": True, **done["result"]}
 
-    common, summary = _build_common()
+    common, summary = _build_common(gc_obj_only=GC_OBJ_ONLY)
     target_keys = _keys(common["trial_names"], common["trial"], common["row_id"])
     references = {}
     missing_h = {}
-    for name in ("bc_v3", "gc_v3"):
+    if GC_OBJ_ONLY:
         relative, value, missing = _h_reference(
-            V3_REAL_REF, "h_bc" if name == "bc_v3" else "h_gc", target_keys,
-            policy=name, checkpoint=CHECKPOINTS[name],
+            GC_OBJ_H, "h_gc", target_keys, policy="gc_v3", checkpoint=CHECKPOINTS["gc_obj"],
         )
-        references[name] = (relative, value, CHECKPOINTS[name])
-        missing_h[name] = missing
-    relative, value, missing = _h_reference(
-        GC_OBJ_H, "h_gc", target_keys, policy="gc_v3", checkpoint=CHECKPOINTS["gc_obj"],
-    )
-    references["gc_obj"] = (relative, value, CHECKPOINTS["gc_obj"])
-    missing_h["gc_obj"] = missing
+        references["gc_obj"] = (relative, value, CHECKPOINTS["gc_obj"], "gc_v3")
+        missing_h["gc_obj"] = missing
+    else:
+        for name in ("bc_v3", "gc_v3"):
+            relative, value, missing = _h_reference(
+                V3_REAL_REF, "h_bc" if name == "bc_v3" else "h_gc", target_keys,
+                policy=name, checkpoint=CHECKPOINTS[name],
+            )
+            references[name] = (relative, value, CHECKPOINTS[name], name)
+            missing_h[name] = missing
+        relative, value, missing = _h_reference(
+            GC_OBJ_H, "h_gc", target_keys, policy="gc_v3", checkpoint=CHECKPOINTS["gc_obj"],
+        )
+        references["gc_obj"] = (relative, value, CHECKPOINTS["gc_obj"], "gc_obj")
+        missing_h["gc_obj"] = missing
     if len({str(item[0]) for item in references.values()}) != len(references):
         raise PolicyLearningError("checkpoint SHA256 prefixes collide in readout h_ref names")
     summary["missing_h_rows"] = missing_h
@@ -236,11 +257,11 @@ def run_readout_pack() -> dict:
         with (building / "align_head.pt").open("xb") as stream:
             torch.save(align_checkpoint["model"], stream)
         _write_npz(building / "align_norm.npz", **_npz(ALIGN_NORM))
-        for name, (relative, value, checkpoint) in references.items():
+        for name, (relative, value, checkpoint, policy_name) in references.items():
             path = building / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("xb") as stream:
-                np.savez(stream, h=value.astype(np.float32), policy=np.asarray(name),
+                np.savez(stream, h=value.astype(np.float32), policy=np.asarray(policy_name),
                          checkpoint_name=np.asarray(checkpoint.name),
                          checkpoint_sha256=np.asarray(sha256_file(checkpoint)))
         manifest = {

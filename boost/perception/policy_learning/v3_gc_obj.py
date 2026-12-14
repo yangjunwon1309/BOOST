@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -9,13 +10,15 @@ import cv2
 import numpy as np
 import torch
 
-from boost.perception.dataset_config import ANALYSIS_ROOT
+from boost.perception.dataset_config import ANALYSIS_ROOT, GC_OBJ_ONLY, report_path
 from . import parcel_follow, v3_stages as stages
-from .common import PolicyLearningError, read_json
+from .common import PolicyLearningError, read_json, sha256_file
 from .ik import G1Dex1Model
 from .training import FLOW_CHECKPOINTS
 from .v2_absolute import absolute_pose_errors, transform_from_absolute
-from .v3_common import V1_ROOT, V2_ROOT, V3_ROOT, finish_stage, json_once, stage_start
+from .v3_common import (BUNDLE_ROOT, HF_HUB_CACHE, HF_MODULES_CACHE, MODEL_ROOT,
+                        V1_ROOT, V2_ROOT, V3_ROOT, finish_stage, json_once, stage_hash,
+                        stage_start, validate_stage)
 from .v3_head import HeadTokenPool
 
 
@@ -26,6 +29,7 @@ NODES = stages.NODES
 SPLIT = stages.SPLIT
 ALIGN_REF = V3_ROOT / "align_ref_v2.json"
 LABEL_DIR = V3_ROOT / "labels_cmd"
+THETA_SUMMARY = ANALYSIS_ROOT / "grasp_rule/summary.json"
 SSD_ROOT = Path("/media/yjw/Extreme SSD")
 OUTPUT_ROOT = ANALYSIS_ROOT / "policy_v3_gc_obj"
 LABEL_OBJ_DIR = OUTPUT_ROOT / "labels_cmd_obj"
@@ -33,7 +37,7 @@ GC_OBJ_DIR = OUTPUT_ROOT / "gc_obj"
 CHECK_DIR = OUTPUT_ROOT / "check_gc_obj"
 DIAG_REAL_REF = V3_ROOT / "diag/real_ref.npz"
 FIGURE_DIR = ANALYSIS_ROOT / "parcel_follow_obj"
-REPORT_PATH = Path(__file__).resolve().parents[3] / "docs/reports/boost_gray_v3_gc_obj.md"
+REPORT_PATH = report_path("boost_gray_v3_gc_obj.md")
 
 _LABEL_NAMES = ("row_index.npy", "zhat.npy", "mprev.npy", "goals.npy", "weights.npy",
                 "energy.npy", "candidate_ids.npy", "map_weights.npy", "map_slot.npy")
@@ -499,7 +503,8 @@ def _label_pad_for_entries(entries: list[tuple], labels: dict, row_local: dict[i
 def _summarize_c2_group(entries: list[tuple], predictions: dict[str, np.ndarray],
                         prediction_local: dict[int, int], cmd_chunks: np.ndarray,
                         label_sources: dict[str, dict], label_local: dict[int, int],
-                        mean: np.ndarray, std: np.ndarray, offset: np.ndarray) -> tuple[dict, dict]:
+                        mean: np.ndarray, std: np.ndarray, offset: np.ndarray,
+                        prediction_sources: tuple[str, ...] = ("BC", "GC v3", "GC-obj")) -> tuple[dict, dict]:
     if not entries:
         return {"row_count": 0, "trial_count": 0, "sources": {}}, {"trial_means": {}}
     row_ids = np.asarray([item[0] for item in entries], dtype=np.int64)
@@ -509,7 +514,7 @@ def _summarize_c2_group(entries: list[tuple], predictions: dict[str, np.ndarray]
     demo = np.asarray([_pad_position(cmd_chunks[row, waypoint], offset)
                        for row, waypoint in zip(row_ids, waypoints, strict=True)], dtype=np.float64)
     values: dict[str, np.ndarray] = {"demo": demo}
-    for source in ("BC", "GC v3", "GC-obj"):
+    for source in prediction_sources:
         values[source] = np.asarray([
             _pad_position(predictions[source][prediction_local[int(row)], waypoint], offset)
             for row, waypoint in zip(row_ids, waypoints, strict=True)], dtype=np.float64)
@@ -675,9 +680,35 @@ def _run_c1(rows: dict, check_v3: dict) -> dict:
             "GC_obj": gc_obj, "table_rows": rows_out}
 
 
+def _run_c1_gc_obj_only(rows: dict, theta: float) -> dict:
+    if not torch.cuda.is_available():
+        raise PolicyLearningError("check_gc_obj requires CUDA")
+    selected, future, identities = stages._heldout_decisions(rows)
+    kin = G1Dex1Model()
+    gc_obj = {}
+    rows_out = []
+    for step in FLOW_CHECKPOINTS:
+        checkpoint = GC_OBJ_DIR / f"ema_{step}.pt"
+        prediction = stages._predict_training_rows("gc", rows, selected, step=step,
+                                                    checkpoint_path=checkpoint)
+        previous = stages._decision_metrics(rows, selected, future, prediction, theta, kin)
+        corrected = stages._decision_metrics(rows, selected, selected, prediction, theta, kin)
+        gc_obj[str(step)] = {"r_plus_5": previous, "r": corrected}
+        rows_out.extend(_c1_rows(previous, f"GC-obj {step}", "r+5"))
+        rows_out.extend(_c1_rows(corrected, f"GC-obj {step}", "r"))
+        del prediction
+        torch.cuda.empty_cache()
+    return {"row_count": int(len(selected)),
+            "phase_counts": {str(p): int(np.count_nonzero(rows["phase"][selected] == p))
+                             for p in (0, 1, 2)},
+            "rows": {"selected": selected.tolist(), "future": future.tolist(),
+                     "identity": identities.tolist()},
+            "GC_obj": gc_obj, "table_rows": rows_out}
+
+
 def _run_c2(rows: dict, cmd: dict, labels_old: dict, labels_obj: dict,
             align_doc: dict, split: dict,
-            checkpoints: dict[str, Path], norm: dict) -> tuple[dict, dict]:
+            checkpoints: dict[str, Path], norm: dict, *, gc_obj_only: bool = False) -> tuple[dict, dict]:
     align = {str(item["trial"]): item for item in align_doc["trials"]}
     offset = np.asarray(align_doc["o_f_tip"], dtype=np.float64)
     windows, missing = _check_window_entries(rows, split, align)
@@ -688,9 +719,12 @@ def _run_c2(rows: dict, cmd: dict, labels_old: dict, labels_obj: dict,
     query = np.asarray(all_rows, dtype=np.int64)
     prediction_local = {int(row): i for i, row in enumerate(query)}
     predictions = {}
-    for source, policy, checkpoint in (("BC", "bc", V3_ROOT / "bc/ema_100000.pt"),
-                                       ("GC v3", "gc", V3_ROOT / "gc/ema_100000.pt"),
-                                       ("GC-obj", "gc", checkpoints["100000"])):
+    prediction_specs = (("GC-obj", "gc", checkpoints["100000"]),) if gc_obj_only else (
+        ("BC", "bc", V3_ROOT / "bc/ema_100000.pt"),
+        ("GC v3", "gc", V3_ROOT / "gc/ema_100000.pt"),
+        ("GC-obj", "gc", checkpoints["100000"]),
+    )
+    for source, policy, checkpoint in prediction_specs:
         predictions[source] = stages._predict_training_rows(policy, rows, query,
                                                              checkpoint_path=checkpoint)
         torch.cuda.empty_cache()
@@ -708,7 +742,8 @@ def _run_c2(rows: dict, cmd: dict, labels_old: dict, labels_obj: dict,
                 }
             group, plot = _summarize_c2_group(entries, predictions, prediction_local,
                                                cmd["chunks"], labels_available, old_local,
-                                               norm["cmd_mean"], norm["cmd_std"], offset)
+                                               norm["cmd_mean"], norm["cmd_std"], offset,
+                                               prediction_sources=tuple(item[0] for item in prediction_specs))
             windows[window][split_name] = group | {"plot": plot}
     return {"windows": windows, "missing_event_trials": missing}, predictions
 
@@ -748,7 +783,7 @@ def _c2_source_table(result: dict, window: str, split_name: str) -> list[dict]:
     return rows
 
 
-def _check_inputs(token_path: Path) -> tuple[list[Path], list[Path]]:
+def _check_inputs(token_path: Path, *, gc_obj_only: bool = False) -> tuple[list[Path], list[Path]]:
     checkpoint_paths = [GC_OBJ_DIR / f"ema_{step}.pt" for step in FLOW_CHECKPOINTS]
     ref_paths = [GC_OBJ_DIR / f"real_ref_h_gc_{step}.npz" for step in FLOW_CHECKPOINTS]
     inputs = [ROWS, CMD_FILE, CMD_NORM, NODES, SPLIT, ALIGN_REF,
@@ -764,15 +799,23 @@ def _check_inputs(token_path: Path) -> tuple[list[Path], list[Path]]:
               *[LABEL_DIR / name for name in _LABEL_NAMES],
               *[LABEL_OBJ_DIR / name for name in (*_LABEL_NAMES, "delta.npy", "event_points.json")],
               Path(__file__).resolve().parents[3] / "assets/robot/g1_29dof_with_dex1.urdf"]
+    if gc_obj_only:
+        inputs = [ROWS, CMD_FILE, CMD_NORM, NODES, SPLIT, ALIGN_REF,
+                  *checkpoint_paths, GC_OBJ_DIR / "summary.json", V3_ROOT / "labels_cmd.done.json",
+                  OUTPUT_ROOT / "labels_cmd_obj.done.json", OUTPUT_ROOT / "gc_obj.done.json",
+                  V1_ROOT / "data/rows.npz", V2_ROOT / "norm.npz", stages.HEAD_ROW_FRAME,
+                  stages.HEAD_TOKENS_SUMMARY, token_path, THETA_SUMMARY,
+                  *[LABEL_DIR / name for name in _LABEL_NAMES],
+                  *[LABEL_OBJ_DIR / name for name in (*_LABEL_NAMES, "delta.npy", "event_points.json")],
+                  Path(__file__).resolve().parents[3] / "assets/robot/g1_29dof_with_dex1.urdf"]
     outputs = [CHECK_DIR / "summary.json", *ref_paths,
                FIGURE_DIR / "scatter_grasp.png", FIGURE_DIR / "scatter_release.png", REPORT_PATH]
+    if gc_obj_only:
+        outputs.append(CHECK_DIR / "identity.json")
     return inputs, outputs
 
 
-def run_check_gc_obj() -> dict:
-    _require_ssd_output()
-    token_path = stages._head_tokens_path()
-    inputs, outputs = _check_inputs(token_path)
+def _check_config(*, gc_obj_only: bool = False) -> dict:
     config = {
         "stage": "check_gc_obj", "checkpoint_steps": list(FLOW_CHECKPOINTS),
         "C1": "heldout decisions; legacy r+5 and corrected current r; _decision_metrics",
@@ -781,6 +824,23 @@ def run_check_gc_obj() -> dict:
         "analysis_root": str(ANALYSIS_ROOT), "output_root": str(OUTPUT_ROOT),
         "flow_sample_steps": 10,
     }
+    if gc_obj_only:
+        config["mode"] = "gc_obj_only"
+        config["C3"] = "gc_obj checkpoint HeadTokenPool output; all V2 rows in V2 row order"
+        config["C4"] = {
+            "identity_rows": 4,
+            "policy_name": "gc_v3",
+            "checkpoint": str(GC_OBJ_DIR / "ema_100000.pt"),
+            "limits": {"position_mm": 1.0, "rotation_deg": 0.5, "grip_rad": 0.01},
+        }
+    return config
+
+
+def run_check_gc_obj() -> dict:
+    _require_ssd_output()
+    token_path = stages._head_tokens_path()
+    inputs, outputs = _check_inputs(token_path, gc_obj_only=GC_OBJ_ONLY)
+    config = _check_config(gc_obj_only=GC_OBJ_ONLY)
     started, input_sha, config_sha, done = stage_start(
         "check_gc_obj", inputs, config, outputs, marker_root=OUTPUT_ROOT)
     if done is not None:
@@ -800,15 +860,31 @@ def run_check_gc_obj() -> dict:
     nodes = stages._load_npz(NODES)
     align_doc = read_json(ALIGN_REF)
     split = read_json(SPLIT)
-    check_v3 = read_json(V3_ROOT / "check_v3/summary.json")
     gc_training = read_json(GC_OBJ_DIR / "summary.json")
-    c1 = _run_c1(rows, check_v3)
+    theta_doc = read_json(THETA_SUMMARY if GC_OBJ_ONLY else V3_ROOT / "check_v3/summary.json")
+    if GC_OBJ_ONLY:
+        thresholds = [float(item["arms"]["right"]["theta"])
+                      for item in theta_doc["per_trial"].values()
+                      if item["arms"]["right"]["theta"] is not None]
+        if not thresholds:
+            raise PolicyLearningError("theta summary has no right-arm thresholds")
+        theta = float(np.median(thresholds))
+        c1 = _run_c1_gc_obj_only(rows, theta)
+    else:
+        theta = float(theta_doc["theta_rad"])
+        c1 = _run_c1(rows, theta_doc)
     c2, _predictions = _run_c2(rows, cmd, old_labels, obj_labels, align_doc, split,
-                               {str(step): GC_OBJ_DIR / f"ema_{step}.pt" for step in FLOW_CHECKPOINTS}, norm)
+                               {str(step): GC_OBJ_DIR / f"ema_{step}.pt" for step in FLOW_CHECKPOINTS}, norm,
+                               gc_obj_only=GC_OBJ_ONLY)
     del _predictions
     torch.cuda.empty_cache()
 
-    diag_trials, diag_rows, diag_v2_indices = _real_reference_rows(rows)
+    if GC_OBJ_ONLY:
+        diag_trials = rows["trial_names"].astype(str)[np.asarray(rows["row_trial"], dtype=np.int64)]
+        diag_rows = np.asarray(rows["row_ids"], dtype=np.int64)
+        diag_v2_indices = np.arange(len(diag_rows), dtype=np.int64)
+    else:
+        diag_trials, diag_rows, diag_v2_indices = _real_reference_rows(rows)
     row_frame = np.asarray(np.load(stages.HEAD_ROW_FRAME, mmap_mode="r", allow_pickle=False), dtype=np.int64)
     if np.any(diag_v2_indices >= len(row_frame)):
         raise PolicyLearningError("C3 row_frame mapping is out of range")
@@ -825,16 +901,47 @@ def run_check_gc_obj() -> dict:
             c2["windows"][window][split_name].pop("plot", None)
     c2_table = [row for window in ("grasp", "release") for split_name in ("train", "held-out")
                 for row in _c2_source_table(c2, window, split_name)]
+    c4 = None
+    identities = None
+    if GC_OBJ_ONLY:
+        _, _, identity_indices = stages._heldout_decisions(rows)
+        identity_predictions = stages._predict_training_rows(
+            "gc", rows, identity_indices, checkpoint_path=GC_OBJ_DIR / "ema_100000.pt")
+        row_frame = np.asarray(np.load(stages.HEAD_ROW_FRAME, mmap_mode="r", allow_pickle=False),
+                               dtype=np.int64)
+        with np.load(stages.HEAD_FRAMES, allow_pickle=False) as saved:
+            frames = {key: saved[key].copy() for key in saved.files}
+        align = read_json(stages.TIME_ALIGN)["per_trial"]
+        identities = [
+            stages._identity_row(int(index), rows, row_frame, frames, align,
+                                 {"gc_v3": identity_predictions[local]}, policies=("gc_v3",))
+            for local, index in enumerate(identity_indices)
+        ]
+        del identity_predictions
+        torch.cuda.empty_cache()
+        equivalence = stages._runtime_equivalence(
+            identities, rows, policies=("gc_v3",),
+            checkpoint_paths={"gc_v3": GC_OBJ_DIR / "ema_100000.pt"})
+        if not equivalence["passed"]:
+            raise PolicyLearningError(f"GC-obj real inference path hard check failed: {equivalence}")
+        c4 = {"identity_row_count": len(identities), "identity": {"rows": identities},
+              "real_path_equivalence": equivalence}
     result = {
-        "stage": "check_gc_obj", "C1": c1, "C2": c2,
+        "stage": "check_gc_obj", "mode": "gc_obj_only" if GC_OBJ_ONLY else "legacy",
+        "theta_rad": theta, "C1": c1, "C2": c2,
         "C2_table": c2_table, "C3_real_reference_files": ref_paths,
         "gc_obj_training": gc_training,
         "figures": {key: str(path) for key, path in figures.items()},
         "analysis_root": str(ANALYSIS_ROOT), "seconds": time.perf_counter() - started,
     }
-    report = _render_report(result)
+    if c4 is not None:
+        result["C4"] = {key: value for key, value in c4.items() if key != "identity"}
+    report = _render_report_gc_obj_only(result) if GC_OBJ_ONLY else _render_report(result)
     CHECK_DIR.mkdir(parents=True, exist_ok=False)
     json_once(CHECK_DIR / "summary.json", result)
+    if identities is not None:
+        json_once(CHECK_DIR / "identity.json", {"rows": identities})
+    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
     REPORT_PATH.write_text(report, encoding="utf-8")
     return finish_stage("check_gc_obj", input_sha, config_sha, outputs, result,
                         marker_root=OUTPUT_ROOT)
@@ -951,5 +1058,182 @@ def _render_report(summary: dict) -> str:
               f"- `labels_cmd_obj`, `gc_obj`, `check_gc_obj` 산출물과 done marker는 `{OUTPUT_ROOT}`에 저장했습니다. 재사용 입력은 기존 V3_ROOT에서 읽습니다.",
               "- 해당 phase event row가 없는 trial의 측정 사건 위치를 `null`로 두도록 수정하고 결과를 재생성했습니다. 수정 전 label stage 결과는 `.r1`로 보존했습니다.", ""]
     return "\n".join(lines)
+
+
+def _render_report_gc_obj_only(summary: dict) -> str:
+    label_summary = read_json(LABEL_OBJ_DIR / "summary.json")
+    train = summary["gc_obj_training"]
+    lines = ["# BOOST gray combined GC-obj check", "",
+             "## 비교군", "",
+             "- BC v3 비교: 해당 없음 (비교군 없음)",
+             "- GC v3 비교: 해당 없음 (비교군 없음)", "",
+             "## C1 — held-out real 행동", "",
+             f"결정 행 {summary['C1']['row_count']}; phase count {summary['C1']['phase_counts']}; θ={_fmt(summary['theta_rad'], 7)} rad.", "",
+             "| 정책 | 정의 | phase | n | 위치 p50/p90 (mm) | 회전 p50/p90 (°) | IK 실패율 | grip 닫힘 비율 |",
+             "|---|---|---:|---:|---|---|---:|---:|"]
+    for item in summary["C1"]["table_rows"]:
+        pos, rot = item["position_mm"], item["rotation_deg"]
+        lines.append(f"| {item['source']} | {item['definition']} | {item['phase']} | {item['count']} | "
+                     f"{_fmt(pos['p50'])}/{_fmt(pos['p90'])} | {_fmt(rot['p50'])}/{_fmt(rot['p90'])} | "
+                     f"{_fmt(item['ik_failure_rate'])} | {_fmt(item['grip_close_ratio'])} |")
+    lines += ["", "## C2 — parcel 추종", "",
+              "β/R²/spread는 trial 평균에서 계산했습니다. A 기준은 사건 순간 측정 pad, B 기준은 demo입니다.", ""]
+    for window in ("grasp", "release"):
+        lines += [f"### {window}", "",
+                  "| split | source | 행 | trial | A x β/R² | A y β/R² | A z β/R² | B x β/R² | B y β/R² | B z β/R² | demo 행 오차 p50/p90 (mm) |",
+                  "|---|---|---:|---:|---|---|---|---|---|---|---|"]
+        for split_name in ("train", "held-out"):
+            group = summary["C2"]["windows"][window][split_name]
+            for source in ("demo", "GC-obj", "label", "label_obj"):
+                item = group["sources"].get(source)
+                if item is None:
+                    continue
+                def fit(axis, field):
+                    value = item[field][axis]
+                    return f"{_fmt(value['slope'])}/{_fmt(value['r2'])}"
+                err = item["row_error_mm_p50_p90"]
+                err_text = "—" if err is None else f"{_fmt(err['p50'])}/{_fmt(err['p90'])}"
+                lines.append(f"| {split_name} | {source} | {item['row_count']} | {item['trial_count']} | "
+                             f"{fit('x', 'trial_axis_A_event_parcel')} | {fit('y', 'trial_axis_A_event_parcel')} | "
+                             f"{fit('z', 'trial_axis_A_event_parcel')} | {fit('x', 'trial_axis_B_demo')} | "
+                             f"{fit('y', 'trial_axis_B_demo')} | {fit('z', 'trial_axis_B_demo')} | {err_text} |")
+        lines.append("")
+    lines += ["## C3 — 실측 head 기준", "",
+              f"전체 V2 행 순서 reference 파일 수: {len(summary['C3_real_reference_files'])} checkpoint.", "",
+              "| checkpoint | reference 파일 |", "|---:|---|"]
+    for step, path in summary["C3_real_reference_files"].items():
+        lines.append(f"| {step} | `{path}` |")
+    lines += ["", "## C4 — 실기 추론 경로 일치", "",
+              f"identity 행: {summary['C4']['identity_row_count']}; hard check: {summary['C4']['real_path_equivalence']['passed']}.",
+              "", "| 정책 | 행 | 위치 차 (mm) | 회전 차 (°) | grip 차 (rad) |",
+              "|---|---|---:|---:|---:|"]
+    for policy, records in summary["C4"]["real_path_equivalence"]["by_policy"].items():
+        for item in records:
+            lines.append(f"| {policy} | {item['trial']}:{item['global_row']} | "
+                         f"{item['waypoint1_position_mm']:.6f} | {item['waypoint1_rotation_deg']:.6f} | "
+                         f"{item['waypoint1_grip_abs_error_rad']:.7f} |")
+    lines += ["", "## GC-obj 학습 요약", "",
+              f"steps: {train['steps']}; device: `{train['device']}`; token storage: `{train['token_storage']['mode']}`; "
+              f"seconds/step: {_fmt(train.get('seconds_per_step'))}.", "",
+              "| step | MSE | 평균 step (s) | ETA (s) |", "|---:|---:|---:|---:|"]
+    for item in train["loss_and_timing"]:
+        lines.append(f"| {item['step']} | {_fmt(item['mse'], 7)} | {_fmt(item['step_seconds'], 6)} | {_fmt(item['eta_seconds'], 6)} |")
+    lines += ["", "## labels_cmd_obj", "",
+              f"선택 변형: {label_summary['selected_variant']}; K1: {label_summary['K1']['pass']}; "
+              f"K2 finite/sum: {label_summary['K2']['all_finite']}/{label_summary['K2']['weights_sum_within_1e-6']}; "
+              f"K3 same-trial/unchanged: {label_summary['K3']['same_trial_only_row_count']}/{label_summary['K3']['unchanged']}.",
+              "", f"산출물: `{OUTPUT_ROOT}`.", f"보고서: `{REPORT_PATH}`.", ""]
+    return "\n".join(lines)
+
+
+def run_bundle_gc_obj() -> dict:
+    if not GC_OBJ_ONLY:
+        raise PolicyLearningError("bundle_gc_obj is available only with BOOST_GRAY_VARIANT=combined")
+    _require_ssd_output()
+    if not SSD_ROOT.is_mount():
+        raise PolicyLearningError(f"SSD is not mounted; refusing to write bundle: {SSD_ROOT}")
+    for directory in (MODEL_ROOT, HF_HUB_CACHE, HF_MODULES_CACHE):
+        if not directory.is_dir() or not any(directory.iterdir()):
+            raise PolicyLearningError(f"required read-only model/cache directory is missing or empty: {directory}")
+    checkpoint_paths = [GC_OBJ_DIR / f"ema_{step}.pt" for step in FLOW_CHECKPOINTS]
+    input_paths = [V3_ROOT / "cmd_targets.done.json", V3_ROOT / "head_cache.done.json",
+                   V3_ROOT / "theia_base.done.json", V3_ROOT / "labels_cmd.done.json",
+                   V3_ROOT / "head_tokens.done.json", stages.HEAD_TOKENS_SUMMARY,
+                   OUTPUT_ROOT / "labels_cmd_obj.done.json", OUTPUT_ROOT / "gc_obj.done.json",
+                   OUTPUT_ROOT / "check_gc_obj.done.json", CHECK_DIR / "summary.json",
+                   CHECK_DIR / "identity.json", V3_ROOT / "cmd_targets.npz", V2_ROOT / "norm.npz",
+                   THETA_SUMMARY, Path(__file__).resolve().parents[3] / "assets/robot/g1_29dof_with_dex1.urdf",
+                   IMAGE_ROOT / "graph/pca_right_wrist.npz", *checkpoint_paths]
+    input_paths.extend(stages._all_files(MODEL_ROOT))
+    input_paths.extend(stages._all_files(HF_HUB_CACHE))
+    input_paths.extend(stages._all_files(HF_MODULES_CACHE))
+    config = {
+        "stage": "bundle_gc_obj", "mode": "gc_obj_only", "bundle": str(BUNDLE_ROOT),
+        "checkpoint_steps": list(FLOW_CHECKPOINTS), "policies": ["gc"], "gc_source": "gc_obj",
+        "include": ["GC-obj checkpoints", "norms", "right-wrist PCA/center", "theta",
+                    "identity", "Theia-base", "dedicated HF caches", "manifest"],
+    }
+    inputs, input_sha = stage_hash(input_paths)
+    from .common import sha256_json
+    config_sha = sha256_json(config)
+    marker_path = V3_ROOT / "bundle_gc_obj.done.json"
+    summary_path = V3_ROOT / "bundle_gc_obj_summary.json"
+    if marker_path.is_file():
+        saved_marker = read_json(marker_path)
+        recorded_outputs = saved_marker.get("outputs")
+        if not isinstance(recorded_outputs, dict):
+            raise PolicyLearningError("bundle_gc_obj done marker has no output hash mapping")
+        outputs = [Path(path) for path in recorded_outputs]
+        done = validate_stage("bundle_gc_obj", input_sha, config_sha, outputs)
+        if done is not None:
+            return {"stage": "bundle_gc_obj", "skipped": True, **done["result"]}
+        raise PolicyLearningError("bundle_gc_obj marker exists but one or more recorded outputs are invalid")
+    if BUNDLE_ROOT.exists() or summary_path.exists():
+        raise PolicyLearningError("combined bundle or summary exists without a matching done marker; refusing overwrite")
+
+    building = BUNDLE_ROOT.with_name(f".{BUNDLE_ROOT.name}.building")
+    if building.exists():
+        raise PolicyLearningError(f"incomplete bundle build exists; preserving it for inspection: {building}")
+    started = time.perf_counter()
+    building.mkdir(parents=True, exist_ok=False)
+    try:
+        for step, source in zip(FLOW_CHECKPOINTS, checkpoint_paths, strict=True):
+            destination = building / "policy_v3/gc" / f"ema_{step}.pt"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+        policy_root = building / "policy_v3"
+        shutil.copy2(V3_ROOT / "norm_cmd.npz", policy_root / "norm_cmd.npz")
+        (building / "policy_v2").mkdir(parents=True, exist_ok=False)
+        shutil.copy2(V2_ROOT / "norm.npz", building / "policy_v2/norm.npz")
+        pca_dir = building / "pca"
+        pca_dir.mkdir(parents=True, exist_ok=False)
+        shutil.copy2(IMAGE_ROOT / "graph/pca_right_wrist.npz", pca_dir / "pca_right_wrist.npz")
+        from . import v2_runtime
+        blocks = np.zeros((5, 64), dtype=np.float32)
+        blocks[4] = v2_runtime._projection_centers()["right_wrist"]
+        stages._write_npz_once(pca_dir / "features_mu_sigma.npz", mu=blocks.reshape(-1),
+                               component_dims=np.full(5, 64, dtype=np.int32))
+        check = read_json(CHECK_DIR / "summary.json")
+        real_config = {
+            "dataset": "gray", "grip_close_threshold_rad": float(check["theta_rad"]),
+            "theta_source": str(THETA_SUMMARY.resolve()), "policies": ["gc"],
+            "gc_source": "gc_obj", "variant": "combined",
+        }
+        stages._write_json_atomic(building / "real_config.json", real_config)
+        shutil.copy2(CHECK_DIR / "identity.json", building / "identity.json")
+        shutil.copytree(MODEL_ROOT, building / "models/theia-base")
+        shutil.copytree(HF_HUB_CACHE, building / "hf_cache_extra")
+        shutil.copytree(HF_MODULES_CACHE, building / "hf_modules_extra")
+
+        checkpoint_hashes = {source.name: sha256_file(source) for source in checkpoint_paths}
+        payload_count = sum(1 for path in building.rglob("*") if path.is_file()) + 1
+        report = (
+            "# BOOST gray combined GC-obj bundle\n\n"
+            f"- Input manifest SHA256: `{input_sha}`\n"
+            f"- Checkpoint SHA256: `{json.dumps(checkpoint_hashes, sort_keys=True)}`\n"
+            f"- θ (rad): `{float(check['theta_rad']):.9g}`\n"
+            f"- Payload file count (manifest excluded): `{payload_count}`\n"
+        )
+        (building / "report.md").write_text(report, encoding="utf-8")
+        from .gray_real_bundle_v3 import write_manifest, verify_bundle
+        write_manifest(building)
+        threshold = verify_bundle(building)
+        BUNDLE_ROOT.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(building, BUNDLE_ROOT)
+        threshold = verify_bundle(BUNDLE_ROOT)
+        result = {
+            "stage": "bundle_gc_obj", "bundle": str(BUNDLE_ROOT), "threshold_rad": threshold,
+            "policies": ["gc"], "gc_source": "gc_obj", "payload_file_count": payload_count,
+            "input_sha256": input_sha, "checkpoint_sha256": checkpoint_hashes,
+            "bundle_manifest_sha256": sha256_file(BUNDLE_ROOT / "manifest.json"),
+            "seconds": time.perf_counter() - started,
+        }
+        json_once(summary_path, result)
+        outputs = stages._all_files(BUNDLE_ROOT) + [summary_path]
+        return finish_stage("bundle_gc_obj", input_sha, config_sha, outputs, result)
+    except Exception:
+        if building.exists():
+            shutil.rmtree(building)
+        raise
 
 

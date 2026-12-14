@@ -7,7 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from boost.perception.dataset_config import ANALYSIS_ROOT
+from boost.perception.dataset_config import ANALYSIS_ROOT, report_path as campaign_report_path
 from boost.perception.image_graph_theia_t.common import DATA_ROOT as TRIAL_DATA_ROOT
 from .common import GRAPH_ROOT, PolicyLearningError, read_json
 from .v3_common import V1_ROOT, V2_ROOT, V3_ROOT, finish_stage, json_once, stage_start
@@ -23,7 +23,7 @@ ALIGN_REF = V3_ROOT / "align_ref_v2.json"
 LABEL_DIR = V3_ROOT / "labels_cmd"
 OUTPUT_DIR = V3_ROOT / "diag_parcel_follow"
 FIGURE_DIR = ANALYSIS_ROOT / "parcel_follow"
-REPORT_PATH = Path(__file__).resolve().parents[3] / "docs/reports/boost_gray_v3_parcel_follow.md"
+REPORT_PATH = campaign_report_path("boost_gray_v3_parcel_follow.md")
 FULL_E_CHECK = ANALYSIS_ROOT / "gc_abs_fullE_check/summary.json"
 
 

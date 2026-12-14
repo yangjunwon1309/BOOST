@@ -1,3 +1,12 @@
+# 보관(2026-12-14)
+
+- 진행 위치: `v4_sim_wrist` 완료(19,338장, 미연결 0), `v4_rules`에서 중단.
+- 중단 사유: train trial `path_wrist_experiment_013`에 phase 1 행이 없음.
+- 아직 없는 것: 색 규칙, phase 판정, 그래프, 라벨, GC 체크포인트.
+- 산출물: `/home/yjw/data/boost/derived/prep_gray_v1/policy_v3/phase_v4/` (`du -sh`: 2.8G).
+- 보관 이유: 연구 방향을 기존 이미지 임베딩 + chunk 실행 + 복구(`gray-abs-v1`)로 정함. 이 브랜치는 `gray-abs-v1`에 합치지 않음.
+- 다시 시작할 때: trial 013 처리 방식을 정한 뒤 `v4_rules`부터 실행. `v4_sim_wrist`는 다시 실행하지 않음.
+
 # BOOST gray v4 phase GC — run status
 
 ## Stage status

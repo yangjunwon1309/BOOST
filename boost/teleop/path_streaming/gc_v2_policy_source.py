@@ -40,6 +40,7 @@ from .gc_v2_control import (
     make_points, max_direct_move, max_move, receive, right_limits, send, socket_latest,
 )
 from .gc_v2_workspace import Workspace
+from .empty_grasp_recovery import EmptyGraspRecovery
 
 CAMERAS = ("head_camera", "right_wrist_camera")
 TICK_NS = 40_000_000
@@ -367,6 +368,8 @@ def raw_target(target_q, lo, hi, elapsed_ms, deadline_ms):
 def run_live(args, cfg, inference, kin, workspace, log, log_dir):
     from teleop.utils.recording_image_client import RecordingImageClient
 
+    recovery = EmptyGraspRecovery(args.empty_grasp_q) if args.empty_grasp_recovery and args.publish else None
+    recovery_workspace = Workspace(kin, cfg["workspace"]) if recovery is not None else None
     context = zmq.Context.instance()
     gc = inference.policy in ("gc", "gc_abs", "gc_v3")
     raw = cfg.get("raw", False)
@@ -431,6 +434,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         readout_slow_count = 0
         next_readout_ns = 0
         executor = None
+        recovery_session = None
         while True:
             next_tick += TICK_NS
             if feedback_socket is not None:
@@ -456,6 +460,12 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 session_began_ns = now
                 next_decision_ns = 0
                 executor = None
+            if recovery is not None:
+                if session and session != recovery_session:
+                    recovery.reset()
+                    recovery_session = session
+                elif session is None and recovery.active:
+                    recovery.abort(now, "PATH feedback lost during grasp recovery")
             input_ages = None
             try:
                 if session and feedback.get("policy", "gc") != inference.policy:
@@ -480,13 +490,36 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     grip_goal = "close" if feedback["grip"][1] else "open"
                     dex1_summary = f" right_grip={grip_goal} dex1_cmd={applied_grip:.2f} dex1_q={hand[0]:.2f}"
                 sequences = [frame.sequence for frame in frames]
-                due = obs >= next_decision_ns and (not session or obs >= session_began_ns)
-                selected = None
-                if due or (executor is not None and args.executor == "track"):
+                recovery_command = None
+                recovery_enabled = recovery is not None and session is not None
+                if recovery_enabled:
                     ee = kin.forward(robot.q)
-                if not due and executor is not None and args.executor == "track":
+                    resume_before = recovery.resume_ns
+                    fresh = (max(state_ages.values()) + input_ages["collector"] <= 120.
+                             and max(ages) + input_ages["collector"] <= 200.)
+                    override = feedback.get("grip_override") is not None
+                    recovery_command = recovery.observe(
+                        obs, robot.q[RIGHT], ee[:3, 3], hand, applied_grip, feedback["grip"][1],
+                        fresh=fresh, override=override, camera_ns=obs - int(max(ages) * 1e6),
+                    )
+                    if recovery_command is not None and recovery_command.phase == "retreat":
+                        executor = None
+                    if recovery.resume_ns != resume_before:
+                        executor = None
+                        encoded_key = None
+                        next_decision_ns = 0
+                    if recovery.fault:
+                        ready_until_ns = 0
+                        latest_error = recovery.fault
+                        send(publisher, {"session": session, "fault": recovery.fault})
+                policy_allowed = not recovery_enabled or not recovery.active
+                due = policy_allowed and obs >= next_decision_ns and (not session or obs >= session_began_ns)
+                selected = None
+                if not recovery_enabled and (due or (executor is not None and args.executor == "track")):
+                    ee = kin.forward(robot.q)
+                if policy_allowed and not due and executor is not None and args.executor == "track":
                     selected = executor.tick(robot.q, ee, kin.ik_right_arm)
-                if due or selected is not None:
+                if due or selected is not None or recovery_command is not None:
                     if due:
                         next_decision_ns = obs + decision_period_ns - 2_000_000
                         ik_started = time.monotonic_ns()
@@ -518,7 +551,10 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                             encoded_key = feature_key
                         encode_ms = (time.monotonic_ns() - ik_started) / 1e6
                         previous = np.zeros(7, dtype=np.float32)
-                        valid = gc and len(history) == 6 and (not session or history[0][0] >= session_began_ns)
+                        history_floor = session_began_ns if session else 0
+                        if recovery_enabled and recovery.resume_ns is not None:
+                            history_floor = max(history_floor, recovery.resume_ns)
+                        valid = gc and len(history) == 6 and history[0][0] >= history_floor
                         if valid:
                             delta = np.linalg.inv(kin.forward(history[0][1].q)) @ ee
                             previous[:] = np.r_[delta[:3, 3], Rotation.from_matrix(delta[:3, :3]).as_rotvec(), applied_grip]
@@ -541,12 +577,15 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         solution = selected.ik_solution
                     elif inference.policy == "gc_abs":
                         solution = kin.ik_right_arm(robot.q, transform_from_absolute(action))
-                    elif gc:
+                    elif gc and due:
                         delta = np.eye(4)
                         delta[:3, :3] = Rotation.from_rotvec(action[3:6]).as_matrix()
                         delta[:3, 3] = action[:3]
                         solution = kin.ik_right_arm(robot.q, ee @ delta)
-                    target_q = solution.q_arm7 if solution is not None else action[:7]
+                    if recovery_command is not None:
+                        target_q = recovery_command.arm
+                    else:
+                        target_q = solution.q_arm7 if solution is not None else action[:7]
                     ik_failed = bool(solution.failed) if solution is not None else None
                     if not raw and session is not None:
                         start = np.asarray(feedback["anchor"])
@@ -576,6 +615,12 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     points = end[None, :] if direct else make_points(start, end)
                     if workspace is not None:
                         workspace.check(robot.q, left, start, end)
+                    if recovery_command is not None and recovery_command.phase in ("retreat", "reopen"):
+                        if not np.array_equal(target_q, end):
+                            raise ValueError("recovery command clipped at a right-arm joint limit")
+                        recovery_workspace.check(robot.q, left, start, end)
+                        elapsed_ms = (time.monotonic_ns() - obs) / 1e6
+                        eligible = elapsed_ms <= 120.
                     if not raw:
                         elapsed_ms = (time.monotonic_ns() - obs) / 1e6
                         eligible = (not ik_failed and elapsed_ms <= cfg["decision_deadline_ms"]
@@ -586,11 +631,17 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     } if solution is not None else {}
                     executor_fields = ({"executor_k": selected.k, "skipped_ks": selected.skipped_ks}
                                        if selected is not None else {})
-                    grip = selected.grip_rad if selected is not None else float(action[-1])
+                    if recovery_command is not None:
+                        grip = 0. if recovery_command.close else 5.4
+                    else:
+                        grip = selected.grip_rad if selected is not None else float(action[-1])
                     grip_fields = ({"grip_rad": grip, "right_grip": grip < args.grip_threshold}
                                    if raw else {"grip_rad": float(np.clip(grip, 0, 5.4))})
                     decision_record = {
-                        "type": "decision" if due else "executor_tick", "decision_index": attempts if due else attempts - 1,
+                        "type": ("grasp_recovery" if recovery_command is not None else
+                                 "decision" if due else "executor_tick"),
+                        "decision_index": attempts if due else attempts - 1,
+                        **({"recovery_phase": recovery_command.phase} if recovery_command is not None else {}),
                         "obs_ns": obs, "session": session, "policy": inference.policy,
                         "sequences": sequences, "camera_age_ms": ages, "camera_skew_ms": skew,
                         "input_age_ms": input_ages,
@@ -624,6 +675,13 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         if sensor_error:
                             log(decision_record)
                             raise sensor_error
+                        if (recovery_enabled and recovery_command is None and selected is not None
+                                and fresh and not override):
+                            q_at_target = robot.q.copy()
+                            q_at_target[RIGHT] = end
+                            target_position = kin.forward(q_at_target)[:3, 3]
+                            recovery.begin_close(obs, robot.q[RIGHT], ee[:3, 3], end, target_position,
+                                                 grip_fields["right_grip"])
                         seq += 1
                         send(publisher, {
                             "schema": PLAN_SCHEMA, "session": session, "sequence": seq, "policy": inference.policy,
@@ -704,6 +762,9 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         "hand_grips": current_hand_grips(measurements, time.monotonic_ns(), RAW_TIMEOUT_NS if raw else TICK_NS),
                     })
             except FramePairUnavailable as exc:
+                if session and recovery is not None and recovery.active:
+                    recovery.abort(now, str(exc))
+                    send(publisher, {"session": session, "fault": recovery.fault})
                 executor = None
                 ready_until_ns = 0
                 if raw:
@@ -715,6 +776,9 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         latest_error = str(exc)
                         log({"type": "camera_pair_wait", "time_ns": now, "session": session, "reason": latest_error})
             except Exception as exc:
+                if session and recovery is not None and recovery.active:
+                    recovery.abort(now, str(exc))
+                    send(publisher, {"session": session, "fault": recovery.fault})
                 executor = None
                 ready_until_ns = 0
                 if raw:
@@ -728,6 +792,11 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     if str(exc) != latest_error:
                         latest_error = str(exc)
                         log({"type": "reject", "time_ns": now, "session": session, "reason": latest_error})
+            finally:
+                if recovery is not None:
+                    for event in recovery.drain_events():
+                        log({"type": "grasp_recovery_state", "session": session, **event})
+                        print(f"[grasp recovery] {event['phase']}: {event['reason']}", flush=True)
             if now - last_status >= 1_000_000_000:
                 print(f"[{inference.policy.upper()}] decisions={attempts} session={session or '-'} "
                       f"status={latest_error or 'observing'}{dex1_summary if feedback and not latest_error else ''}",
@@ -1051,6 +1120,10 @@ def main():
     parser.add_argument("--dds-interface", default=os.environ.get("DEX1_DDS_INTERFACE", "eth0"))
     parser.add_argument("--executor", choices=EXECUTOR_MODES, default=None)
     parser.add_argument("--reach-mm", type=float, default=None)
+    parser.add_argument("--empty-grasp-recovery", action="store_true",
+                        help="Verify early empty closures and retry one nearby approach (live gray GC v3 track)")
+    parser.add_argument("--empty-grasp-q", type=float, default=.015,
+                        help="Measured Dex1 empty closed endpoint in radians")
     parser.add_argument("--head-rotation", type=int, choices=(0, 180),
                         help="Additional whole-frame rotation before the training crop")
     parser.add_argument("--readout-dir", type=Path,
@@ -1077,6 +1150,12 @@ def main():
     if args.readout_every < 0:
         parser.error("--readout-every must be non-negative")
     offline_mode = args.check_artifacts or args.verify_recorded is not None or args.readout_selftest
+    if args.empty_grasp_recovery and (args.dataset != "gray" or args.policy != "gc_v3"
+                                      or args.executor != "track" or args.motion_profile != "raw"
+                                      or offline_mode):
+        parser.error("--empty-grasp-recovery requires live gray gc_v3 --executor track --motion-profile raw")
+    if not np.isfinite(args.empty_grasp_q) or not 0. <= args.empty_grasp_q <= .10:
+        parser.error("--empty-grasp-q must be in [0, 0.10] rad")
     if args.readout_selftest and (args.dataset != "gray" or args.policy not in ("bc_v3", "gc_v3")):
         parser.error("--readout-selftest requires --dataset gray and a v3 policy")
     if args.readout_selftest and (args.check_artifacts or args.verify_recorded is not None):
@@ -1132,6 +1211,8 @@ def main():
     (log_dir / "run.json").write_text(json.dumps({
         "policy": args.policy, "dataset": args.dataset, "motion_profile": args.motion_profile,
         "arm_smoothing_tau": args.arm_smoothing_tau,
+        "empty_grasp_recovery": args.empty_grasp_recovery and args.publish,
+        "empty_grasp_q": args.empty_grasp_q,
         "grip_close_threshold_rad": args.grip_threshold,
         "executor": args.executor, "reach_mm": args.reach_mm,
         "checkpoint": str(inference.checkpoint), "hashes": inference.hashes, "config": cfg,

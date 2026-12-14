@@ -1,0 +1,165 @@
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from boost.teleop.path_streaming import gc_v2_policy_source as source
+from boost.teleop.path_streaming.empty_grasp_recovery import HoldBand, RecoveryConfig
+
+
+@pytest.mark.parametrize("preemption", [None, "session", "grasp", "ik"])
+def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, preemption):
+    frames = [SimpleNamespace(sequence=1, capture_monotonic_time_ns=1, bgr=None)] * 2
+    blocked = threading.Event()
+    release = threading.Event()
+    records, packets = [], []
+    session = "first"
+    calls = 0
+    sent_close = False
+    guard_fault = None
+
+    def robot(x=0.):
+        q = np.zeros(29)
+        q[22] = x
+        return SimpleNamespace(q=q, dq=np.zeros(29), lowstate_sequence=time.monotonic_ns())
+
+    def observation(*_):
+        now = time.monotonic_ns()
+        # The vision collector sees an unchanged wrist pose at 25 Hz.
+        stamp = now - now % source.TICK_NS
+        latest = (stamp, robot(), (5.3, 0.), 5.4, frames, [10., 10.], 0., {})
+        history = tuple((stamp - i * source.TICK_NS, *latest[1:]) for i in reversed(range(6)))
+        return history, None, 0
+
+    def measured(*_):
+        # A subsequent hardware state reaches k1 while another chunk is computing.
+        ages = {"right Dex1": 0.}
+        x = .03 if blocked.is_set() else 0.
+        if preemption == "ik" and any(r["type"] == "executor_hold" for r in records):
+            x = .06
+        return time.monotonic_ns(), robot(x), (5.3, 0.), 5.4, ages, None
+
+    class FakeVision:
+        def __init__(self, *_):
+            pass
+
+        def predict(self, *_):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                blocked.set()
+                assert release.wait(1.0), "control loop stopped polling during Flow"
+            chunk = np.tile([0., 0., 0., 1., 0., 0., 0., 1., 0., 5.4], (5, 1))
+            chunk[:, 0] = np.arange(5) * .03
+            if calls == 2 and preemption is not None:
+                chunk[:, 0] += .12
+            if preemption == "grasp":
+                chunk[2:, 9] = 0.
+            return np.zeros(156), chunk, 0., None, None, None, 0.
+
+    class Kin:
+        def forward(self, q):
+            pose = np.eye(4)
+            pose[0, 3] = q[22]
+            return pose
+
+        def ik_right_arm(self, q, goal):
+            target = q[22:29].copy()
+            target[0] = goal[0, 3]
+            failed = preemption == "ik" and target[0] > .12
+            return SimpleNamespace(q_arm7=target, failed=failed, position_error_m=0., rotation_error_rad=0.)
+
+    def receive(_):
+        nonlocal session
+        if guard_fault is not None:
+            raise StopIteration
+        if preemption == "session" and blocked.is_set() and not release.is_set():
+            session = "second"
+            release.set()
+        return {"session": session, "mode": "policy", "fault": None, "time_ns": time.monotonic_ns(),
+                "policy": "gc_v3", "grip": [False, sent_close]}
+
+    def send(_, packet):
+        nonlocal sent_close, guard_fault
+        if packet.get("fault"):
+            guard_fault = packet["fault"]
+        if "target_q" in packet:
+            packets.append(packet)
+            sent_close = packet["right_grip"]
+            if preemption != "session" and blocked.is_set() and packet.get("executor_k") == 2:
+                release.set()
+
+    class Resource:
+        def __init__(self, *_, **__):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "teleop.utils.recording_image_client",
+                        SimpleNamespace(RecordingImageClient=Resource))
+    for name in ("CameraClocks", "Measurements"):
+        monkeypatch.setattr(source, name, Resource)
+    monkeypatch.setattr(source, "ObservationFeed", lambda *_: SimpleNamespace(latest=observation, close=lambda: None))
+    monkeypatch.setattr(source, "load_teleimager_config", lambda *_: (
+        {cam: {"enable_recording_zmq": True} for cam in source.CAMERAS}, {}, None, None,
+    ))
+    monkeypatch.setattr(source, "measured_snapshot", measured)
+    monkeypatch.setattr(source, "LivePolicyVision", FakeVision)
+    monkeypatch.setattr(source, "socket_latest", Resource)
+    monkeypatch.setattr(source, "receive", receive)
+    monkeypatch.setattr(source, "send", send)
+    args = SimpleNamespace(grasp_support=None, publish=True, relay_config=None, lcm_url=None, state_channel=None,
+                           dds_interface=None, arm_smoothing_tau=None, head_rotation=0, readout_every=0,
+                           executor="track", pad_offset=np.zeros(3), reach_mm=17.,
+                           max_decisions=3 if preemption == "ik" else 2,
+                           grip_threshold=4.6, motion_profile="raw", track_hz=50)
+    model = SimpleNamespace(policy="gc_v3", checkpoint="mock", is_v3=True, encode_v3=lambda *_: None,
+                            state=lambda *_: None, predict=lambda *_: None)
+    cfg = source.load_config(source.CONFIG, "raw")
+    if preemption == "grasp":
+        args.grasp_support = SimpleNamespace(
+            config={"q_open_ok": 5.}, evaluate=lambda *_: {"rows": 0},
+        )
+        args.recovery_config = RecoveryConfig()
+        args.hold_band = HoldBand(5., 3.37, 3.13, 4.47)
+        with pytest.raises(StopIteration):
+            source.run_live(args, cfg, model, Kin(), None, records.append, tmp_path)
+    else:
+        source.run_live(args, cfg, model, Kin(), None, records.append, tmp_path)
+
+    assert blocked.is_set() and release.is_set()
+    assert [p["sequence"] for p in packets] == list(range(1, len(packets) + 1))
+    decisions = [r for r in records if r["type"] == "decision"]
+    if preemption == "grasp":
+        assert calls == 2 and len(decisions) == 1
+        assert guard_fault == "grasp_guard: close not delivered"
+        assert max(p["target_q"][0] for p in packets) <= .06
+    elif preemption == "session":
+        assert len(decisions) == 2
+        assert calls == 3
+        assert [p["session"] for p in packets] == ["first", "second"]
+        assert max(p["target_q"][0] for p in packets) <= .06
+    elif preemption == "ik":
+        assert len(decisions) == 2
+        held = next(r for r in records if r["type"] == "executor_hold")
+        assert held["retained_executor_k"] == 2 and held["reason"] == "ik_failed"
+        following = next(r for r in records if r["type"] == "executor_tick" and r["executor_k"] == 3)
+        assert following["decision_index"] == decisions[0]["decision_index"]
+    else:
+        assert len(decisions) == 2
+        assert calls == 2
+        assert [p["executor_k"] for p in packets] == [1, 2, 2]
+        assert any(r["type"] == "executor_tick" for r in records)
+        assert decisions[1]["vision_obs_ns"] - decisions[0]["vision_obs_ns"] == 200_000_000
+
+
+def test_thor_track_rate_leaves_other_modes_at_25_hz():
+    assert source.waypoint_poll_ns("gc_v3", "track", "raw") == 20_000_000
+    assert source.waypoint_poll_ns("gc_v3", "track", "raw", 25) == 40_000_000
+    assert source.waypoint_poll_ns("gc_v3", "wp0", "raw") == 40_000_000
+    assert source.waypoint_poll_ns("gc_v3", "track", "direct") == 40_000_000
+    assert source.waypoint_poll_ns("bc_v3", "track", "raw") == 40_000_000

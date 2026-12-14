@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import datetime
@@ -27,7 +28,7 @@ from boost.io.path_transport.g1_direct_protocol import (
 from boost.io.teleimager_config import load_teleimager_config
 from boost.perception.image_graph_theia_t.embedding import _forward_batch, _prepare_image, _read_image_index, _safe_image_path
 from boost.perception.policy_learning.gc_v2_inference import PolicyInference
-from boost.perception.policy_learning.chunk_executor import ChunkExecutor, EXECUTOR_MODES
+from boost.perception.policy_learning.chunk_executor import ChunkExecutor, EXECUTOR_MODES, TrackTuning
 from boost.perception.policy_learning.decision_readout import DecisionReadout
 from boost.perception.policy_learning.gray_real_bundle import verify_bundle
 from boost.perception.policy_learning.gray_real_bundle_v3 import verify_bundle as verify_bundle_v3
@@ -46,6 +47,8 @@ from .grasp_guard_capture import GraspGuardCapture
 
 CAMERAS = ("head_camera", "right_wrist_camera")
 TICK_NS = 40_000_000
+FAST_TRACK_TICK_NS = 20_000_000
+FAST_TRACK_REACH_MM = 17.
 DATA_ROOT = Path(os.environ.get("BOOST_EVAL_DATA", "/home/url/data/boost"))
 
 
@@ -335,6 +338,71 @@ def readout_pooled_pair(frames, rotation, encoder):
     return _forward_batch(encoder, [head_tiny, wrist_tiny])
 
 
+class LivePolicyVision:
+    def __init__(self, inference, rotation, preview_path):
+        self.inference = inference
+        self.rotation = rotation
+        self.preview_path = preview_path
+        self.key = None
+        self.encoded = None
+
+    def predict(self, frames, measured, previous, valid, vision_epoch, readout_engine=None):
+        started = time.monotonic_ns()
+        key = (vision_epoch, tuple((frame.sequence, frame.capture_monotonic_time_ns) for frame in frames))
+        if key != self.key:
+            if self.inference.is_v3:
+                head_bgr = frames[0].bgr
+                if self.rotation == 180:
+                    head_bgr = cv2.rotate(head_bgr, cv2.ROTATE_180)
+                head_rgb = head_view_bgr(head_bgr)
+                wrist_rgb = _prepare_image(frames[1].bgr, "right_wrist")
+                if wrist_rgb is None:
+                    raise ValueError("invalid right-wrist camera dimensions")
+                if self.key is None or self.key[0] != vision_epoch:
+                    padding = wrist_rgb.shape[0] - head_rgb.shape[0]
+                    head_preview = cv2.copyMakeBorder(head_rgb, padding // 2, padding - padding // 2,
+                                                      0, 0, cv2.BORDER_CONSTANT)
+                    preview = cv2.cvtColor(np.hstack((head_preview, wrist_rgb)), cv2.COLOR_RGB2BGR)
+                    cv2.imwrite(str(self.preview_path), preview)
+                self.encoded = self.inference.encode_v3(head_rgb, wrist_rgb)
+            else:
+                images = image_pair(frames, self.rotation)
+                if self.key is None or self.key[0] != vision_epoch:
+                    preview = np.hstack([cv2.cvtColor(image, cv2.COLOR_RGB2BGR) for image in images])
+                    cv2.imwrite(str(self.preview_path), preview)
+                self.encoded = self.inference.encode(images)
+            self.key = key
+        encode_ms = (time.monotonic_ns() - started) / 1e6
+        state = self.inference.state(self.encoded, measured)
+        action = self.inference.predict(state, previous, valid)
+        pooled = align = error = None
+        readout_prep_ms = 0.
+        if readout_engine is not None:
+            started = time.perf_counter()
+            try:
+                pooled = readout_pooled_pair(frames, self.rotation, self.inference.encoder)
+                align = readout_engine._align_feature(pooled)
+            except Exception as exc:
+                error = str(exc)
+            readout_prep_ms = (time.perf_counter() - started) * 1000.
+        return state, action, encode_ms, pooled, align, error, readout_prep_ms
+
+
+def policy_history(kin, history, history_floor, gc, ee, applied_grip):
+    previous = np.zeros(7, dtype=np.float32)
+    valid = gc and len(history) == 6 and history[0][0] >= history_floor
+    if valid:
+        delta = np.linalg.inv(kin.forward(history[0][1].q)) @ ee
+        previous[:] = np.r_[delta[:3, 3], Rotation.from_matrix(delta[:3, :3]).as_rotvec(), applied_grip]
+    return previous, valid
+
+
+def waypoint_poll_ns(policy, executor, motion_profile, track_hz=None):
+    if policy == "gc_v3" and executor == "track" and motion_profile == "raw" and track_hz != 25:
+        return FAST_TRACK_TICK_NS
+    return TICK_NS
+
+
 def current_hand_grips(measurements, now_ns, max_age_ns=TICK_NS):
     grips = []
     for side in ("left", "right"):
@@ -397,6 +465,45 @@ def guard_tick_record(recovery, sample, session, seq, published, pad_error):
     }
 
 
+def log_policy_readout(engine, inference, noise, record, t_s, pose, state, previous, valid, action, pooled, align,
+                       prep_ms, log):
+    started = time.perf_counter()
+    decision_index, obs = record["decision_index"], record["obs_ns"]
+    executor_k = record.get("executor_k")
+    try:
+        noise_sampler = None
+        if noise:
+            def noise_sampler(seed, count):
+                generator = torch.Generator(device=inference.device)
+                generator.manual_seed(int(seed))
+                initial = torch.randn((count, 50), generator=generator, device=inference.device, dtype=torch.float32)
+                states = np.repeat(state[None, :], count, axis=0)
+                previous_batch = np.repeat(previous[None, :], count, axis=0)
+                valid_batch = np.full(count, float(bool(valid)), dtype=np.float32)
+                return inference.sample_v3(states, previous_batch, valid_batch, initial=initial)
+
+        value, _ = engine.step(t_s=t_s, action_chunk=action, current_hand_pose=pose, h=state[:128],
+                               pooled_pair=pooled, noise_sampler=noise_sampler, executor_k=executor_k,
+                               align_feature=align)
+        value["readout_ms"] = prep_ms + (time.perf_counter() - started) * 1000.
+        line = engine.format_line(value)
+        if executor_k is not None:
+            skipped_ks = record["skipped_ks"]
+            value.update(executor_k=executor_k, skipped_ks=skipped_ks)
+            target_u = value["target_graph_exec"]["u_p50"]
+            target_text = f"{target_u:.2f}" if target_u is not None else "—"
+            line += f" | exec=k{executor_k}({record['executor_mode']}) skipped={list(skipped_ks)} tgt(k) u={target_text}"
+        if "guard_state" in record:
+            line += f" guard={record['guard_state']}"
+        log({"type": "decision_readout", "decision_index": decision_index, "obs_ns": obs, "readout": value})
+        print(line, flush=True)
+        return value["readout_ms"]
+    except Exception as exc:
+        log({"type": "decision_readout_error", "decision_index": decision_index, "obs_ns": obs, "error": str(exc)})
+        print(f"[GC] decision readout error: {exc}", flush=True)
+        return None
+
+
 def run_live(args, cfg, inference, kin, workspace, log, log_dir):
     from teleop.utils.recording_image_client import RecordingImageClient
 
@@ -407,6 +514,9 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
     raw = cfg.get("raw", False)
     direct = cfg["direct_updates"]
     decision_period_ns = TICK_NS * (5 if gc else 1)
+    poll_ns = waypoint_poll_ns(inference.policy, args.executor, args.motion_profile, args.track_hz)
+    fast_track = poll_ns == FAST_TRACK_TICK_NS
+    track_tuning = TrackTuning(args.grip_threshold) if fast_track else None
     camera_cfg, hosts, _, _ = load_teleimager_config(args.relay_config, CAMERAS)
     for camera in CAMERAS:
         if not camera_cfg.get(camera, {}).get("enable_recording_zmq"):
@@ -432,6 +542,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
             stack.callback(feedback_socket.close)
         print(f"[{inference.policy.upper()}] {'PATH proposal' if args.publish else 'shadow'}; "
               f"{inference.checkpoint}; cameras={hosts}", flush=True)
+        if fast_track:
+            print("[GC] Flow 5 Hz, waypoint checks 50 Hz", flush=True)
         if args.arm_smoothing_tau is not None:
             print(f"[GC] Requested G1 arm LPF tau={args.arm_smoothing_tau:g}s", flush=True)
         # Warm CUDA before collecting deadlines.
@@ -443,6 +555,12 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         else:
             inference.encode([np.zeros((224, 224, 3), np.uint8)] * 2)
             inference.predict(np.zeros(156, np.float32), np.zeros(7, np.float32), False)
+        vision = LivePolicyVision(inference, args.head_rotation, log_dir / "policy_input_head_right_wrist.png")
+        worker = stack.enter_context(ThreadPoolExecutor(max_workers=1)) if fast_track else None
+        flow_job = None
+        readout_job = None
+        policy_epoch = vision_epoch = 0
+        last_track_sequence = None
         latest_feedback = None
         use_arm_lpf_override = args.publish and args.arm_smoothing_tau is not None
         last_path_status = None
@@ -453,7 +571,6 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         next_decision_ns = 0
         latest_error = None
         last_status = 0
-        encoded_key = encoded = None
         next_tick = time.monotonic_ns()
         lo, hi = right_limits()
         lo += cfg["joint_margin_rad"]
@@ -471,14 +588,41 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         **{kind: recovery.support.evaluate(align, q_s, kind) for kind in ("hold", "approach")}}
 
             guard_capture = GraspGuardCapture(log_dir / "guard_frames", guard_view, log)
-            stack.callback(guard_capture.update, (), flush=True)
+            if fast_track:
+                capture_events = []
+                capture_job = None
+                capture_pending = False
+                capture_history_ns = None
+
+                def update_capture(events, history, *, flush=False):
+                    for event_session, event in events:
+                        guard_capture.add(event_session, event)
+                    guard_capture.update(history, flush=flush)
+                    return bool(guard_capture.pending)
+
+                def flush_capture():
+                    worker.submit(update_capture, capture_events, (), flush=True).result()
+
+                stack.callback(flush_capture)
+            else:
+                stack.callback(guard_capture.update, (), flush=True)
         readout_every = int(args.readout_every) if readout_engine is not None else 0
         readout_slow_count = 0
         next_readout_ns = 0
         executor = None
+        active_decision_index = None
         recovery_session = None
+        rate_ns = time.monotonic_ns()
+        loop_ticks = track_checks = policy_requests = 0
         while True:
-            next_tick += TICK_NS
+            if fast_track:
+                now = time.monotonic_ns()
+                if next_tick > now:
+                    time.sleep((next_tick - now) / 1e9)
+                elif now - next_tick >= poll_ns:
+                    next_tick = now
+            next_tick += poll_ns
+            loop_ticks += 1
             if feedback_socket is not None:
                 packet = receive(feedback_socket)
                 if packet is not None:
@@ -502,6 +646,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 session_began_ns = now
                 next_decision_ns = 0
                 executor = None
+                policy_epoch += 1
+                last_track_sequence = None
             if recovery is not None:
                 if session and session != recovery_session:
                     recovery.reset()
@@ -509,6 +655,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 elif session is None and recovery.state != "RUN":
                     recovery.stop(now, "PATH feedback lost during grasp recovery")
             input_ages = None
+            readout_duration = None
             history = ()
             try:
                 if session and feedback.get("policy", "gc") != inference.policy:
@@ -527,6 +674,12 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     obs, robot, hand, applied_grip, state_ages, _ = measured_snapshot(measurements, clocks, cfg)
                     now = time.monotonic_ns()
                     frames, ages, skew = [], [], None
+                elif fast_track:
+                    vision_ns, _, _, _, frames, ages, skew, _ = history[-1]
+                    obs, robot, hand, applied_grip, state_ages, _ = measured_snapshot(measurements, clocks, cfg)
+                    now = time.monotonic_ns()
+                    check_collector_age(now, vision_ns, raw)
+                    ages = [age + (obs - vision_ns) / 1e6 for age in ages]
                 else:
                     obs, robot, hand, applied_grip, frames, ages, skew, state_ages = history[-1]
                 if use_arm_lpf_override:
@@ -564,7 +717,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     recovery_command = recovery.step(guard_sample, pad_error_mm=pad_error)
                     if recovery.resume_ns != resume_before:
                         executor = None
-                        encoded_key = None
+                        policy_epoch += 1
+                        vision_epoch += 1
                         next_decision_ns = 0
                     if recovery_command is not None and recovery_command.fault:
                         ready_until_ns = 0
@@ -577,64 +731,76 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 policy_allowed = not recovery_enabled or recovery.state == "RUN"
                 due = (policy_allowed and not proprio_only and obs >= next_decision_ns
                        and (not session or obs >= session_began_ns))
+                flow_source_ns = obs
+                pooled_pair = align_feature = readout_error = None
+                readout_prep_ms = 0.
+                if fast_track:
+                    due = False
+                    if flow_job is not None and flow_job[0].done():
+                        future, job_epoch, job_vision, previous, valid = flow_job
+                        flow_job = None
+                        if job_epoch == policy_epoch and policy_allowed and not proprio_only:
+                            flow_source_ns, _, _, _, flow_frames, flow_ages, flow_skew, _ = job_vision
+                            check_collector_age(now, flow_source_ns, raw)
+                            state, action, encode_ms, pooled_pair, align_feature, readout_error, readout_prep_ms = future.result()
+                            due = True
+                    if (not due and flow_job is None and policy_allowed and not proprio_only
+                            and history[-1][0] >= max(next_decision_ns, session_began_ns,
+                                                     (recovery.resume_ns or 0) if recovery_enabled else 0)):
+                        source_ns, source_robot, source_hand, source_grip, source_frames, *_ = history[-1]
+                        source_ee = kin.forward(source_robot.q)
+                        history_floor = session_began_ns
+                        if recovery_enabled and recovery.resume_ns is not None:
+                            history_floor = max(history_floor, recovery.resume_ns)
+                        previous, valid = policy_history(kin, history, history_floor, gc, source_ee, source_grip)
+                        future = worker.submit(
+                            vision.predict, source_frames, proprio(source_robot, source_hand, source_ee),
+                            previous, valid, vision_epoch,
+                            readout_engine if recovery_enabled or (readout_every > 0 and source_ns >= next_readout_ns)
+                            else None,
+                        )
+                        flow_job = future, policy_epoch, history[-1], previous, valid
+                        next_decision_ns = source_ns + decision_period_ns - 2_000_000
+                        policy_requests += 1
                 selected = None
                 if not recovery_enabled and (due or (executor is not None and args.executor == "track")):
                     ee = kin.forward(robot.q)
                 if policy_allowed and not proprio_only and not due and executor is not None and args.executor == "track":
-                    selected = executor.tick(robot.q, ee, kin.ik_right_arm)
+                    if not fast_track or robot.lowstate_sequence != last_track_sequence:
+                        last_track_sequence = robot.lowstate_sequence
+                        track_checks += 1
+                        selected = executor.tick(robot.q, ee, kin.ik_right_arm)
                 if not guard_stop and (due or selected is not None or recovery_command is not None):
                     if due:
-                        next_decision_ns = obs + decision_period_ns - 2_000_000
-                        ik_started = time.monotonic_ns()
-                        feature_key = tuple((frame.sequence, frame.capture_monotonic_time_ns) for frame in frames)
-                        if feature_key != encoded_key:
-                            if inference.is_v3:
-                                head_bgr = frames[0].bgr
-                                if args.head_rotation == 180:
-                                    head_bgr = cv2.rotate(head_bgr, cv2.ROTATE_180)
-                                head_rgb = head_view_bgr(head_bgr)
-                                wrist_rgb = _prepare_image(frames[1].bgr, "right_wrist")
-                                if wrist_rgb is None:
-                                    raise ValueError("invalid right-wrist camera dimensions")
-                                if encoded_key is None:
-                                    padding = wrist_rgb.shape[0] - head_rgb.shape[0]
-                                    head_preview = cv2.copyMakeBorder(
-                                        head_rgb, padding // 2, padding - padding // 2, 0, 0,
-                                        cv2.BORDER_CONSTANT,
-                                    )
-                                    preview = cv2.cvtColor(np.hstack((head_preview, wrist_rgb)), cv2.COLOR_RGB2BGR)
-                                    cv2.imwrite(str(log_dir / "policy_input_head_right_wrist.png"), preview)
-                                encoded = inference.encode_v3(head_rgb, wrist_rgb)
-                            else:
-                                images = image_pair(frames, args.head_rotation)
-                                if encoded_key is None:
-                                    preview = np.hstack([cv2.cvtColor(image, cv2.COLOR_RGB2BGR) for image in images])
-                                    cv2.imwrite(str(log_dir / "policy_input_head_right_wrist.png"), preview)
-                                encoded = inference.encode(images)
-                            encoded_key = feature_key
-                        encode_ms = (time.monotonic_ns() - ik_started) / 1e6
-                        previous = np.zeros(7, dtype=np.float32)
-                        history_floor = session_began_ns if session else 0
-                        if recovery_enabled and recovery.resume_ns is not None:
-                            history_floor = max(history_floor, recovery.resume_ns)
-                        valid = gc and len(history) == 6 and history[0][0] >= history_floor
-                        if valid:
-                            delta = np.linalg.inv(kin.forward(history[0][1].q)) @ ee
-                            previous[:] = np.r_[delta[:3, 3], Rotation.from_matrix(delta[:3, :3]).as_rotvec(), applied_grip]
-                        state = inference.state(encoded, proprio(robot, hand, ee))
-                        action = inference.predict(state, previous, valid)
+                        if not fast_track:
+                            next_decision_ns = obs + decision_period_ns - 2_000_000
+                            history_floor = session_began_ns if session else 0
+                            if recovery_enabled and recovery.resume_ns is not None:
+                                history_floor = max(history_floor, recovery.resume_ns)
+                            previous, valid = policy_history(kin, history, history_floor, gc, ee, applied_grip)
+                            state, action, encode_ms, *_ = vision.predict(
+                                frames, proprio(robot, hand, ee), previous, valid, vision_epoch,
+                            )
                         if inference.is_v3 and policy_allowed:
                             if executor is None:
-                                executor = ChunkExecutor(args.executor, args.pad_offset, args.reach_mm / 1000.)
+                                executor = ChunkExecutor(args.executor, args.pad_offset, args.reach_mm / 1000.,
+                                                         track_tuning=track_tuning)
                             selected = executor.new_plan(action, robot.q, kin.ik_right_arm, T_hand_now=ee)
+                            last_track_sequence = robot.lowstate_sequence
+                            track_checks += int(fast_track)
                             if selected is None:
                                 log({"type": "executor_hold", "obs_ns": obs, "session": session,
-                                     "decision_index": attempts, "executor_k": None, "ik_failed": True,
-                                     "skipped_ks": executor.skipped_ks})
+                                     "decision_index": attempts, "executor_k": None,
+                                     "reason": executor.replan_status,
+                                     "ik_failed": executor.replan_status == "ik_failed",
+                                     "skipped_ks": executor.skipped_ks, "retained_executor_k": executor.k,
+                                     "vision_obs_ns": flow_source_ns, "g1_q": robot.q.tolist(),
+                                     "chunk": action.tolist()})
                                 attempts += 1
                                 if args.max_decisions and attempts >= args.max_decisions:
                                     return
                                 continue
+                            active_decision_index = attempts
                     solution = None
                     if selected is not None:
                         solution = selected.ik_solution
@@ -656,7 +822,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     else:
                         start, left = robot.q[RIGHT], robot.q[LEFT]
                     if raw:
-                        elapsed_ms = (time.monotonic_ns() - obs) / 1e6
+                        elapsed_ms = (time.monotonic_ns() - (flow_source_ns if due else obs)) / 1e6
                         end, eligible = raw_target(target_q, lo, hi, elapsed_ms, cfg["decision_deadline_ms"])
                         factor = 1.
                     else:
@@ -696,10 +862,14 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                                    if raw else {"grip_rad": float(np.clip(grip, 0, 5.4))})
                     decision_record = {
                         "type": "decision" if due else "executor_tick",
-                        "decision_index": attempts if due else attempts - 1,
+                        "decision_index": attempts if due else active_decision_index,
+                        **({"vision_obs_ns": flow_source_ns} if fast_track and due else {}),
                         **({"published": False, "guard_state": recovery.state} if recovery_enabled else {}),
                         "obs_ns": obs, "session": session, "policy": inference.policy,
-                        "sequences": sequences, "camera_age_ms": ages, "camera_skew_ms": skew,
+                        "sequences": [frame.sequence for frame in flow_frames] if fast_track and due else sequences,
+                        "camera_age_ms": ([age + (obs - flow_source_ns) / 1e6 for age in flow_ages]
+                                          if fast_track and due else ages),
+                        "camera_skew_ms": flow_skew if fast_track and due else skew,
                         "input_age_ms": input_ages,
                         "g1_q": robot.q.tolist(), "grip_q_dq": hand, "applied_grip_rad": applied_grip,
                         **({"state": state.tolist(), "mprev": int(valid), "previous": previous.tolist(),
@@ -742,17 +912,21 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                             **ik_fields, **executor_fields,
                             **({"guard_state": recovery.state} if recovery_enabled else {}),
                         })
+                        if fast_track or recovery_enabled:
+                            decision_record["published"] = True
                         if recovery_enabled and recovery_command is None:
                             q_at_target = robot.q.copy()
                             q_at_target[RIGHT] = end
                             target_pose = kin.forward(q_at_target)
                             target_pad = target_pose[:3, 3] + target_pose[:3, :3] @ args.pad_offset
                             if feedback.get("grip_override") is None:
+                                close_before = recovery.close_ns
                                 recovery.on_published(obs, grip_fields["right_grip"], end, {
                                     "q": hand[0], "pad_error_mm": float(np.linalg.norm(target_pad - guard_sample.pad) * 1000.),
                                     "decision_index": decision_record["decision_index"],
                                 })
-                            decision_record["published"] = True
+                                if recovery.close_ns != close_before:
+                                    policy_epoch += 1
                         if recovery_enabled and recovery_command is not None:
                             q_at_target = robot.q.copy()
                             q_at_target[RIGHT] = end
@@ -764,12 +938,14 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                                               "right_grip": recovery_command.close,
                                               "grip_rad": grip_fields["grip_rad"]})
                             log(guard_log)
-                    # Do all optional Theia-tiny work after publishing the command.
+                    # The fast path prepares pooled features on the worker. The legacy path does it here.
                     readout_due = (due and readout_engine is not None and readout_every > 0
                                    and inference.is_v3 and obs >= next_readout_ns)
-                    pooled_pair = align_feature = None
-                    readout_started = time.perf_counter()
-                    if readout_due or (recovery_enabled and due):
+                    if readout_error is not None and due:
+                        log({"type": "decision_readout_error", "obs_ns": obs,
+                             "decision_index": decision_record["decision_index"], "error": readout_error})
+                    if not fast_track and (readout_due or (recovery_enabled and due)):
+                        started = time.perf_counter()
                         try:
                             pooled_pair = readout_pooled_pair(frames, args.head_rotation, inference.encoder)
                             if recovery_enabled:
@@ -777,6 +953,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         except Exception as exc:
                             log({"type": "decision_readout_error", "obs_ns": obs,
                                  "decision_index": decision_record["decision_index"], "error": str(exc)})
+                        readout_prep_ms = (time.perf_counter() - started) * 1000.
                     if recovery_enabled:
                         if due:
                             approach = recovery.support.evaluate(align_feature, hand[0], "approach")
@@ -793,62 +970,18 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                                 })
                     if due or selected is not None:
                         log(decision_record)
-                    if readout_due and pooled_pair is not None:
-                        try:
-                            noise_sampler = None
-                            if args.readout_noise == "on":
-                                def noise_sampler(seed: int, count: int) -> np.ndarray:
-                                    generator = torch.Generator(device=inference.device)
-                                    generator.manual_seed(int(seed))
-                                    initial = torch.randn((count, 50), generator=generator,
-                                                          device=inference.device, dtype=torch.float32)
-                                    states = np.repeat(state[None, :], count, axis=0)
-                                    previous_batch = np.repeat(previous[None, :], count, axis=0)
-                                    valid_batch = np.full(count, float(bool(valid)), dtype=np.float32)
-                                    return inference.sample_v3(
-                                        states, previous_batch, valid_batch, initial=initial,
-                                    )
-
-                            value, _line = readout_engine.step(
-                                t_s=float((obs - readout_clock_start_ns) / 1e9),
-                                action_chunk=action, current_hand_pose=ee,
-                                h=state[:128], pooled_pair=pooled_pair,
-                                noise_sampler=noise_sampler, executor_k=executor_fields.get("executor_k"),
-                                align_feature=align_feature,
-                            )
-                            value["readout_ms"] = (time.perf_counter() - readout_started) * 1000.0
-                            value.update(executor_fields)
-                            line = readout_engine.format_line(value)
-                            if selected is not None:
-                                line += f" | exec=k{selected.k}({args.executor}) skipped={list(selected.skipped_ks)}"
-                                if "target_graph_exec" in value:
-                                    exec_u = value["target_graph_exec"]["u_p50"]
-                                    line += f" tgt(k) u={exec_u:.2f}" if exec_u is not None else " tgt(k) u=—"
-                            if recovery_enabled:
-                                line += f" guard={decision_record['guard_state']}"
-                            log({"type": "decision_readout", "decision_index": decision_record["decision_index"],
-                                 "obs_ns": obs, "readout": value})
-                            print(line, flush=True)
-                            if value["readout_ms"] > 80.0:
-                                readout_slow_count += 1
-                            else:
-                                readout_slow_count = 0
-                            if readout_slow_count >= 5:
-                                readout_every *= 2
-                                readout_slow_count = 0
-                                print(f"[decision readout] readout_ms exceeded 80 ms five times; "
-                                      f"readout-every increased to {readout_every}", flush=True)
-                                log({"type": "readout_rate_limited", "obs_ns": obs,
-                                     "readout_every": readout_every,
-                                     "threshold_ms": 80.0, "consecutive_count": 5})
-                            next_readout_ns = obs + 200_000_000 * readout_every
-                        except Exception as exc:
-                            readout_error = f"{type(exc).__name__}: {exc}"
-                            log({"type": "decision_readout_error",
-                                 "decision_index": decision_record["decision_index"],
-                                 "obs_ns": obs, "error": readout_error})
-                            print(f"[decision readout] {readout_error}", flush=True)
-                            next_readout_ns = obs + 200_000_000 * readout_every
+                    if readout_due and pooled_pair is not None and readout_job is None:
+                        readout_args = (
+                            readout_engine, inference, args.readout_noise == "on",
+                            {**decision_record, "executor_mode": args.executor},
+                            (flow_source_ns - readout_clock_start_ns) / 1e9, ee, state, previous, valid, action,
+                            pooled_pair, align_feature, readout_prep_ms, log,
+                        )
+                        if fast_track:
+                            readout_job = worker.submit(log_policy_readout, *readout_args)
+                        else:
+                            readout_duration = log_policy_readout(*readout_args)
+                        next_readout_ns = obs + 200_000_000 * readout_every
                     latest_error = None
                 if publisher is not None and session is None and time.monotonic_ns() <= ready_until_ns:
                     send(publisher, {
@@ -856,6 +989,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         "hand_grips": current_hand_grips(measurements, time.monotonic_ns(), RAW_TIMEOUT_NS if raw else TICK_NS),
                     })
             except FramePairUnavailable as exc:
+                policy_epoch += 1
                 if session and recovery is not None and recovery.state != "RUN":
                     recovery.stop(now, str(exc))
                     send(publisher, {"session": session, "fault": recovery.fault})
@@ -871,6 +1005,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         latest_error = str(exc)
                         log({"type": "camera_pair_wait", "time_ns": now, "session": session, "reason": latest_error})
             except Exception as exc:
+                policy_epoch += 1
                 if session and recovery is not None and recovery.state != "RUN":
                     recovery.stop(now, str(exc))
                     send(publisher, {"session": session, "fault": recovery.fault})
@@ -892,7 +1027,10 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 if recovery is not None:
                     for event in recovery.drain_events():
                         if event["type"] == "grasp_guard_classify":
-                            guard_capture.add(session, event)
+                            if fast_track:
+                                capture_events.append((session, event))
+                            else:
+                                guard_capture.add(session, event)
                             continue
                         log({"session": session, **event})
                         if event["type"] == "grasp_guard_transition":
@@ -903,7 +1041,35 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         elif event["type"] == "grasp_guard_back":
                             print(f"[GUARD] BACK {event.get('decision_index', 'none')} "
                                   f"approach={event.get('approach_support')} T={event.get('duration_s')}", flush=True)
-                    guard_capture.update(history)
+                    if fast_track:
+                        if capture_job is not None and capture_job.done():
+                            capture_pending = capture_job.result()
+                            capture_job = None
+                        history_ns = history[-1][0] if history else None
+                        if capture_job is None and (capture_events or (capture_pending and history_ns != capture_history_ns)):
+                            capture_job = worker.submit(update_capture, capture_events, history)
+                            capture_events = []
+                            capture_history_ns = history_ns
+                    else:
+                        guard_capture.update(history)
+            if readout_job is not None and readout_job.done():
+                readout_duration = readout_job.result()
+                readout_job = None
+            if readout_duration is not None and readout_duration > 80.0:
+                readout_slow_count += 1
+                if readout_slow_count >= 5:
+                    readout_every *= 2
+                    readout_slow_count = 0
+                    print(f"[decision readout] readout_ms exceeded 80 ms five times; "
+                          f"readout-every increased to {readout_every}", flush=True)
+                    log({"type": "readout_rate_limited", "obs_ns": now, "readout_every": readout_every})
+                    next_readout_ns = now + 200_000_000 * readout_every
+            if fast_track and now - rate_ns >= 1_000_000_000:
+                duration = (now - rate_ns) / 1e9
+                log({"type": "track_rate", "time_ns": now, "session": session, "loop_hz": loop_ticks / duration,
+                     "checks_hz": track_checks / duration, "flow_requests_hz": policy_requests / duration})
+                rate_ns = now
+                loop_ticks = track_checks = policy_requests = 0
             if now - last_status >= 1_000_000_000:
                 print(f"[{inference.policy.upper()}] decisions={attempts} session={session or '-'} "
                       f"status={latest_error or 'observing'}{dex1_summary if feedback and not latest_error else ''}",
@@ -911,11 +1077,12 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 last_status = now
             if args.max_decisions and attempts >= args.max_decisions:
                 return
-            sleep_ns = next_tick - time.monotonic_ns()
-            if sleep_ns > 0:
-                time.sleep(sleep_ns / 1e9)
-            elif sleep_ns < -TICK_NS:
-                next_tick = time.monotonic_ns()
+            if not fast_track:
+                sleep_ns = next_tick - time.monotonic_ns()
+                if sleep_ns > 0:
+                    time.sleep(sleep_ns / 1e9)
+                elif sleep_ns < -poll_ns:
+                    next_tick = time.monotonic_ns()
 
 
 def verify_recorded(args, inference, log_dir):
@@ -1233,7 +1400,10 @@ def main():
     parser.add_argument("--state-channel", default=os.environ.get("PATH_LCM_STATE_CHANNEL", ROBOT_STATE_CHANNEL))
     parser.add_argument("--dds-interface", default=os.environ.get("DEX1_DDS_INTERFACE", "eth0"))
     parser.add_argument("--executor", choices=EXECUTOR_MODES, default=None)
-    parser.add_argument("--reach-mm", type=float, default=None)
+    parser.add_argument("--track-hz", type=int, choices=(25, 50),
+                        help="GC v3 raw track waypoint check rate (default: 50)")
+    parser.add_argument("--reach-mm", type=float, default=None,
+                        help="Waypoint reach distance in mm (default: 17 at 50 Hz raw track, otherwise 15)")
     parser.add_argument("--empty-grasp-recovery", action="store_true",
                         help="Enable grasp verification against the demo hold q band and recovery")
     parser.add_argument("--grasp-retries", type=int, metavar="N",
@@ -1263,7 +1433,11 @@ def main():
     if (args.executor is not None or args.reach_mm is not None) and args.policy not in ("bc_v3", "gc_v3"):
         parser.error("--executor and --reach-mm require bc_v3 or gc_v3")
     args.executor = args.executor or "wp0"
-    args.reach_mm = 15. if args.reach_mm is None else args.reach_mm
+    if args.track_hz is not None and (args.policy, args.executor, args.motion_profile) != ("gc_v3", "track", "raw"):
+        parser.error("--track-hz requires --policy gc_v3 --executor track --motion-profile raw")
+    poll_ns = waypoint_poll_ns(args.policy, args.executor, args.motion_profile, args.track_hz)
+    if args.reach_mm is None:
+        args.reach_mm = FAST_TRACK_REACH_MM if poll_ns == FAST_TRACK_TICK_NS else 15.
     if not np.isfinite(args.reach_mm) or args.reach_mm <= 0:
         parser.error("--reach-mm must be finite and positive")
     if args.readout_every < 0:
@@ -1357,6 +1531,8 @@ def main():
                            "manifest": args.grasp_support.manifest} if args.grasp_support is not None else None),
         "grip_close_threshold_rad": args.grip_threshold,
         "executor": args.executor, "reach_mm": args.reach_mm,
+        "waypoint_poll_hz": 1e9 / poll_ns,
+        "track_tuning": asdict(TrackTuning(args.grip_threshold)) if poll_ns == FAST_TRACK_TICK_NS else None,
         "checkpoint": str(inference.checkpoint), "hashes": inference.hashes, "config": cfg,
         "head_rotation": args.head_rotation, "publish": args.publish, "calib_mode": "raw",
         "decision_readout": {
@@ -1382,8 +1558,11 @@ def main():
         print(f"[{args.policy.upper()}] features={features.shape}, output={result.shape}, finite={np.isfinite(result).all()}")
         return
     with (log_dir / "decisions.jsonl").open("w", buffering=1) as out:
+        log_lock = threading.Lock()
         def log(record):
-            out.write(json.dumps(record, allow_nan=False) + "\n")
+            line = json.dumps(record, allow_nan=False) + "\n"
+            with log_lock:
+                out.write(line)
         try:
             run_live(args, cfg, inference, kin, workspace, log, log_dir)
         except KeyboardInterrupt:

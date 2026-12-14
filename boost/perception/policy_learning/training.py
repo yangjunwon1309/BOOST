@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import math
 import os
 import time
@@ -70,6 +71,15 @@ def _write_checkpoint_once(path: Path, state: dict[str, torch.Tensor]) -> str:
         os.link(temporary, path)
     except FileExistsError as exc:
         raise PolicyLearningError(f"refusing to overwrite checkpoint: {path}") from exc
+    except OSError as exc:
+        # exFAT does not support hard links. The temporary file is a sibling,
+        # so rename remains an atomic same-filesystem publish operation.
+        unsupported_link = {errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP}
+        if exc.errno not in unsupported_link:
+            raise
+        if path.exists():
+            raise PolicyLearningError(f"refusing to overwrite checkpoint: {path}") from exc
+        os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
     return sha256_file(path)

@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import errno
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import torch
 
 from boost.perception.policy_learning.gray_real_bundle_v3 import verify_bundle, write_manifest
+from boost.perception.policy_learning.common import PolicyLearningError
+from boost.perception.policy_learning.training import _write_checkpoint_once
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +53,32 @@ def _make_gc_bundle(root: Path, *, policies: list[str] | None) -> None:
 
 
 class GcObjOnlyTests(unittest.TestCase):
+    def test_checkpoint_writer_uses_atomic_fallback_without_hardlink_support(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ema_100000.pt"
+            state = {"step": torch.tensor([100_000])}
+            with patch("boost.perception.policy_learning.training.os.link",
+                       side_effect=PermissionError(errno.EPERM, "Operation not permitted")):
+                digest = _write_checkpoint_once(path, state)
+
+            self.assertTrue(path.is_file())
+            self.assertFalse(path.with_suffix(".pt.tmp").exists())
+            self.assertEqual(len(digest), 64)
+            saved = torch.load(path, map_location="cpu", weights_only=True)
+            self.assertTrue(torch.equal(saved["step"], state["step"]))
+
+    def test_checkpoint_fallback_refuses_to_replace_existing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ema_100000.pt"
+            path.write_bytes(b"existing checkpoint")
+            with patch("boost.perception.policy_learning.training.os.link",
+                       side_effect=PermissionError(errno.EPERM, "Operation not permitted")):
+                with self.assertRaises(PolicyLearningError):
+                    _write_checkpoint_once(path, {"step": torch.tensor([100_000])})
+
+            self.assertEqual(path.read_bytes(), b"existing checkpoint")
+            self.assertFalse(path.with_suffix(".pt.tmp").exists())
+
     def test_gc_only_bundle_is_accepted_without_bc_checkpoints(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "bundle"

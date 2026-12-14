@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 from .common import PolicyLearningError
 
@@ -101,6 +100,8 @@ def node_absolute_targets(rows: dict, nodes: dict) -> tuple[np.ndarray, dict]:
     node_valid = np.asarray(rows["node_z_valid"], dtype=bool)[source_global]
     if node_p.shape != (len(node_row), 3) or node_r6.shape != (len(node_row), 6) or node_z.shape != (len(node_row), 7):
         raise PolicyLearningError("graph node pose or relative-target arrays have invalid shapes")
+    from scipy.spatial.transform import Rotation
+
     current_rotation = rotation6_to_matrix(node_r6)
     future_rotation = current_rotation @ Rotation.from_rotvec(node_z[:, 3:6]).as_matrix()
     future_position = node_p + np.einsum("nij,nj->ni", current_rotation, node_z[:, :3])
@@ -154,6 +155,8 @@ def transform_from_absolute(goal: np.ndarray) -> np.ndarray:
 def absolute_pose_errors(goal: np.ndarray, actual_position: np.ndarray,
                          actual_r6: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     values = np.asarray(goal, dtype=np.float64)
+    from scipy.spatial.transform import Rotation
+
     target_rotation = rotation6_to_matrix(values[..., 3:9])
     actual_rotation = rotation6_to_matrix(np.asarray(actual_r6, dtype=np.float64))
     position_mm = np.linalg.norm(values[..., :3] - np.asarray(actual_position, dtype=np.float64), axis=-1) * 1000.0

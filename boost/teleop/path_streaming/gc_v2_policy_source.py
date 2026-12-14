@@ -26,6 +26,7 @@ from boost.io.path_transport.g1_direct_protocol import (
 from boost.io.teleimager_config import load_teleimager_config
 from boost.perception.image_graph_theia_t.embedding import _forward_batch, _prepare_image, _read_image_index, _safe_image_path
 from boost.perception.policy_learning.gc_v2_inference import PolicyInference
+from boost.perception.policy_learning.chunk_executor import ChunkExecutor, EXECUTOR_MODES
 from boost.perception.policy_learning.decision_readout import DecisionReadout
 from boost.perception.policy_learning.gray_real_bundle import verify_bundle
 from boost.perception.policy_learning.gray_real_bundle_v3 import verify_bundle as verify_bundle_v3
@@ -429,6 +430,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         readout_every = int(args.readout_every) if readout_engine is not None else 0
         readout_slow_count = 0
         next_readout_ns = 0
+        executor = None
         while True:
             next_tick += TICK_NS
             if feedback_socket is not None:
@@ -453,6 +455,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 last_session = session
                 session_began_ns = now
                 next_decision_ns = 0
+                executor = None
             input_ages = None
             try:
                 if session and feedback.get("policy", "gc") != inference.policy:
@@ -477,48 +480,67 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     grip_goal = "close" if feedback["grip"][1] else "open"
                     dex1_summary = f" right_grip={grip_goal} dex1_cmd={applied_grip:.2f} dex1_q={hand[0]:.2f}"
                 sequences = [frame.sequence for frame in frames]
-                if obs >= next_decision_ns and (not session or obs >= session_began_ns):
-                    next_decision_ns = obs + decision_period_ns - 2_000_000
+                due = obs >= next_decision_ns and (not session or obs >= session_began_ns)
+                selected = None
+                if due or (executor is not None and args.executor == "track"):
                     ee = kin.forward(robot.q)
-                    ik_started = time.monotonic_ns()
-                    feature_key = tuple((frame.sequence, frame.capture_monotonic_time_ns) for frame in frames)
-                    if feature_key != encoded_key:
+                if not due and executor is not None and args.executor == "track":
+                    selected = executor.tick(robot.q, ee, kin.ik_right_arm)
+                if due or selected is not None:
+                    if due:
+                        next_decision_ns = obs + decision_period_ns - 2_000_000
+                        ik_started = time.monotonic_ns()
+                        feature_key = tuple((frame.sequence, frame.capture_monotonic_time_ns) for frame in frames)
+                        if feature_key != encoded_key:
+                            if inference.is_v3:
+                                head_bgr = frames[0].bgr
+                                if args.head_rotation == 180:
+                                    head_bgr = cv2.rotate(head_bgr, cv2.ROTATE_180)
+                                head_rgb = head_view_bgr(head_bgr)
+                                wrist_rgb = _prepare_image(frames[1].bgr, "right_wrist")
+                                if wrist_rgb is None:
+                                    raise ValueError("invalid right-wrist camera dimensions")
+                                if encoded_key is None:
+                                    padding = wrist_rgb.shape[0] - head_rgb.shape[0]
+                                    head_preview = cv2.copyMakeBorder(
+                                        head_rgb, padding // 2, padding - padding // 2, 0, 0,
+                                        cv2.BORDER_CONSTANT,
+                                    )
+                                    preview = cv2.cvtColor(np.hstack((head_preview, wrist_rgb)), cv2.COLOR_RGB2BGR)
+                                    cv2.imwrite(str(log_dir / "policy_input_head_right_wrist.png"), preview)
+                                encoded = inference.encode_v3(head_rgb, wrist_rgb)
+                            else:
+                                images = image_pair(frames, args.head_rotation)
+                                if encoded_key is None:
+                                    preview = np.hstack([cv2.cvtColor(image, cv2.COLOR_RGB2BGR) for image in images])
+                                    cv2.imwrite(str(log_dir / "policy_input_head_right_wrist.png"), preview)
+                                encoded = inference.encode(images)
+                            encoded_key = feature_key
+                        encode_ms = (time.monotonic_ns() - ik_started) / 1e6
+                        previous = np.zeros(7, dtype=np.float32)
+                        valid = gc and len(history) == 6 and (not session or history[0][0] >= session_began_ns)
+                        if valid:
+                            delta = np.linalg.inv(kin.forward(history[0][1].q)) @ ee
+                            previous[:] = np.r_[delta[:3, 3], Rotation.from_matrix(delta[:3, :3]).as_rotvec(), applied_grip]
+                        state = inference.state(encoded, proprio(robot, hand, ee))
+                        action = inference.predict(state, previous, valid)
                         if inference.is_v3:
-                            head_bgr = frames[0].bgr
-                            if args.head_rotation == 180:
-                                head_bgr = cv2.rotate(head_bgr, cv2.ROTATE_180)
-                            head_rgb = head_view_bgr(head_bgr)
-                            wrist_rgb = _prepare_image(frames[1].bgr, "right_wrist")
-                            if wrist_rgb is None:
-                                raise ValueError("invalid right-wrist camera dimensions")
-                            if encoded_key is None:
-                                padding = wrist_rgb.shape[0] - head_rgb.shape[0]
-                                head_preview = cv2.copyMakeBorder(
-                                    head_rgb, padding // 2, padding - padding // 2, 0, 0,
-                                    cv2.BORDER_CONSTANT,
-                                )
-                                preview = cv2.cvtColor(np.hstack((head_preview, wrist_rgb)), cv2.COLOR_RGB2BGR)
-                                cv2.imwrite(str(log_dir / "policy_input_head_right_wrist.png"), preview)
-                            encoded = inference.encode_v3(head_rgb, wrist_rgb)
-                        else:
-                            images = image_pair(frames, args.head_rotation)
-                            if encoded_key is None:
-                                preview = np.hstack([cv2.cvtColor(image, cv2.COLOR_RGB2BGR) for image in images])
-                                cv2.imwrite(str(log_dir / "policy_input_head_right_wrist.png"), preview)
-                            encoded = inference.encode(images)
-                        encoded_key = feature_key
-                    encode_ms = (time.monotonic_ns() - ik_started) / 1e6
-                    previous = np.zeros(7, dtype=np.float32)
-                    valid = gc and len(history) == 6 and (not session or history[0][0] >= session_began_ns)
-                    if valid:
-                        delta = np.linalg.inv(kin.forward(history[0][1].q)) @ ee
-                        previous[:] = np.r_[delta[:3, 3], Rotation.from_matrix(delta[:3, :3]).as_rotvec(), applied_grip]
-                    state = inference.state(encoded, proprio(robot, hand, ee))
-                    action = inference.predict(state, previous, valid)
+                            if executor is None:
+                                executor = ChunkExecutor(args.executor, args.pad_offset, args.reach_mm / 1000.)
+                            selected = executor.new_plan(action, robot.q, kin.ik_right_arm, T_hand_now=ee)
+                            if selected is None:
+                                log({"type": "executor_hold", "obs_ns": obs, "session": session,
+                                     "decision_index": attempts, "executor_k": None, "ik_failed": True,
+                                     "skipped_ks": executor.skipped_ks})
+                                attempts += 1
+                                if args.max_decisions and attempts >= args.max_decisions:
+                                    return
+                                continue
                     solution = None
-                    if inference.policy in ("gc_abs", "bc_v3", "gc_v3"):
-                        goal = action[0] if inference.is_v3 else action
-                        solution = kin.ik_right_arm(robot.q, transform_from_absolute(goal))
+                    if selected is not None:
+                        solution = selected.ik_solution
+                    elif inference.policy == "gc_abs":
+                        solution = kin.ik_right_arm(robot.q, transform_from_absolute(action))
                     elif gc:
                         delta = np.eye(4)
                         delta[:3, :3] = Rotation.from_rotvec(action[3:6]).as_matrix()
@@ -562,24 +584,27 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         "ik_failed": ik_failed, "ik_position_m": finite_float(solution.position_error_m),
                         "ik_rotation_rad": finite_float(solution.rotation_error_rad), "ik_q": target_q.tolist(),
                     } if solution is not None else {}
-                    grip = float(action[0, 9] if inference.is_v3 else action[-1])
+                    executor_fields = ({"executor_k": selected.k, "skipped_ks": selected.skipped_ks}
+                                       if selected is not None else {})
+                    grip = selected.grip_rad if selected is not None else float(action[-1])
                     grip_fields = ({"grip_rad": grip, "right_grip": grip < args.grip_threshold}
                                    if raw else {"grip_rad": float(np.clip(grip, 0, 5.4))})
                     decision_record = {
-                        "type": "decision", "decision_index": attempts,
+                        "type": "decision" if due else "executor_tick", "decision_index": attempts if due else attempts - 1,
                         "obs_ns": obs, "session": session, "policy": inference.policy,
                         "sequences": sequences, "camera_age_ms": ages, "camera_skew_ms": skew,
                         "input_age_ms": input_ages,
                         "g1_q": robot.q.tolist(), "grip_q_dq": hand, "applied_grip_rad": applied_grip,
-                        "state": state.tolist(), "mprev": int(valid), "previous": previous.tolist(),
-                        ("chunk" if inference.is_v3 else "goal" if inference.policy == "gc_abs" else "z" if gc else "action"): action.tolist(),
+                        **({"state": state.tolist(), "mprev": int(valid), "previous": previous.tolist(),
+                            ("chunk" if inference.is_v3 else "goal" if inference.policy == "gc_abs" else "z" if gc else "action"): action.tolist()}
+                           if due else {}),
                         **ik_fields, "target_q": target_q.tolist(), "motion_scale": factor,
-                        "limited_q": end.tolist(), "encoder_ms": encode_ms, "elapsed_ms": elapsed_ms,
+                        "limited_q": end.tolist(), "encoder_ms": encode_ms if due else None, "elapsed_ms": elapsed_ms,
                         "plan_q": points.tolist(), "path_grip": feedback["grip"] if feedback else None,
                         "eligible": bool(eligible),
-                        **grip_fields,
+                        **grip_fields, **executor_fields,
                     }
-                    attempts += 1
+                    attempts += int(due)
                     if raw and not eligible:
                         log(decision_record)
                         raise ValueError(f"decision deadline exceeded ({elapsed_ms:.1f} ms)")
@@ -607,13 +632,13 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                             **({"target_q": end.tolist()} if direct else {"q_right_rad": points.tolist()}),
                             **grip_fields,
                             **({"arm_smoothing_tau": args.arm_smoothing_tau} if args.arm_smoothing_tau is not None else {}),
-                            **ik_fields,
+                            **ik_fields, **executor_fields,
                         })
                     # Record the command after it is offered to PATH.  The
                     # readout is deliberately computed afterward and emitted
                     # as a linked decision_readout event by decision_index.
                     log(decision_record)
-                    if (readout_engine is not None and readout_every > 0
+                    if (due and readout_engine is not None and readout_every > 0
                             and inference.is_v3 and obs >= next_readout_ns):
                         readout_started = time.perf_counter()
                         try:
@@ -646,7 +671,9 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                                 noise_sampler=noise_sampler,
                             )
                             value["readout_ms"] = (time.perf_counter() - readout_started) * 1000.0
-                            line = readout_engine.format_line(value)
+                            value.update(executor_fields)
+                            line = (readout_engine.format_line(value) +
+                                    f" | exec=k{selected.k}({args.executor}) skipped={list(selected.skipped_ks)}")
                             log({"type": "decision_readout", "decision_index": decision_record["decision_index"],
                                  "obs_ns": obs, "readout": value})
                             print(line, flush=True)
@@ -677,6 +704,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         "hand_grips": current_hand_grips(measurements, time.monotonic_ns(), RAW_TIMEOUT_NS if raw else TICK_NS),
                     })
             except FramePairUnavailable as exc:
+                executor = None
                 ready_until_ns = 0
                 if raw:
                     report_raw_rejection(publisher, log, session, now, exc, input_ages)
@@ -687,6 +715,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         latest_error = str(exc)
                         log({"type": "camera_pair_wait", "time_ns": now, "session": session, "reason": latest_error})
             except Exception as exc:
+                executor = None
                 ready_until_ns = 0
                 if raw:
                     report_raw_rejection(publisher, log, session, now, exc, input_ages)
@@ -795,6 +824,28 @@ def verify_recorded(args, inference, log_dir):
         raise SystemExit("Recorded observation equivalence failed")
 
 
+def recorded_executor_targets(args, kin, action, proprioception):
+    # Only waist and right-arm joints affect FK of the right hand in pelvis coordinates.
+    q = np.zeros(29, dtype=np.float64)
+    q[12:15] = proprioception[14:17]
+    q[RIGHT] = proprioception[:7]
+    pose = kin.forward(q)
+    results = {}
+    for mode in EXECUTOR_MODES:
+        executor = ChunkExecutor(mode, args.pad_offset, args.reach_mm / 1000.)
+        target = executor.new_plan(action, q, kin.ik_right_arm, T_hand_now=pose)
+        results[mode] = {
+            "executor_k": target.k if target else None,
+            "skipped_ks": executor.skipped_ks,
+            "ik_failed": target is None or bool(target.ik_solution.failed),
+            "ik_position_mm": (finite_float(target.ik_solution.position_error_m * 1000.)
+                               if target else None),
+            "ik_rotation_deg": (finite_float(np.degrees(target.ik_solution.rotation_error_rad))
+                                if target else None),
+        }
+    return results
+
+
 def verify_recorded_v3(args, inference, log_dir):
     identity = json.loads(args.verify_recorded.read_text(encoding="utf-8"))
     if len(identity.get("rows", [])) != 4:
@@ -809,6 +860,7 @@ def verify_recorded_v3(args, inference, log_dir):
     jpegtran = shutil.which("jpegtran") or "/home/url/data/boost/boost_eval_in/preflight_tools/local/usr/bin/jpegtran"
     from boost.perception.image_graph_theia_t.embedding import _read_image_index
 
+    kin = G1Dex1Model()
     results = []
     for row in identity["rows"]:
         trial_dir = data_root / row["trial"]
@@ -849,6 +901,7 @@ def verify_recorded_v3(args, inference, log_dir):
             "training_image_sha256_match": input_sha_matches,
             "waypoint1_position_mm": float(pos), "waypoint1_rotation_deg": float(rot),
             "waypoint1_grip_abs_error_rad": float(abs(predicted[0, 9] - expected[0, 9])),
+            "executor_targets": recorded_executor_targets(args, kin, predicted, reference["proprio"]),
         }
         results.append(result)
     passed = all(item["waypoint1_position_mm"] <= 1.0 and
@@ -885,6 +938,7 @@ def run_readout_selftest(args, inference, readout: DecisionReadout) -> dict:
         (str(trial_names[int(trial)]), int(row_id)): index
         for index, (trial, row_id) in enumerate(zip(common["trial"], common["row_id"], strict=True))
     }
+    kin = G1Dex1Model()
     elapsed_values = []
     rows_result = []
     jpegtran = shutil.which("jpegtran") or str(
@@ -966,7 +1020,8 @@ def run_readout_selftest(args, inference, readout: DecisionReadout) -> dict:
                             "readout_ms": result["readout_ms"],
                             "now_graph_u_p50": result["now_graph"]["u_p50"],
                             "demo_close": result["demo_close"],
-                            "target_close_wp0_ratio": result["target_graph"]["close_wp0_ratio"]})
+                            "target_close_wp0_ratio": result["target_graph"]["close_wp0_ratio"],
+                            "executor_targets": recorded_executor_targets(args, kin, action, proprio)})
     summary = {
         "passed": True, "rows": rows_result,
         "readout_ms_p50": float(np.percentile(elapsed_values, 50)),
@@ -994,6 +1049,8 @@ def main():
     parser.add_argument("--lcm-url", default=os.environ.get("PATH_LCM_URL", "udpm://239.255.76.67:7667?ttl=1"))
     parser.add_argument("--state-channel", default=os.environ.get("PATH_LCM_STATE_CHANNEL", ROBOT_STATE_CHANNEL))
     parser.add_argument("--dds-interface", default=os.environ.get("DEX1_DDS_INTERFACE", "eth0"))
+    parser.add_argument("--executor", choices=EXECUTOR_MODES, default=None)
+    parser.add_argument("--reach-mm", type=float, default=None)
     parser.add_argument("--head-rotation", type=int, choices=(0, 180),
                         help="Additional whole-frame rotation before the training crop")
     parser.add_argument("--readout-dir", type=Path,
@@ -1011,6 +1068,12 @@ def main():
     offline.add_argument("--check-artifacts", action="store_true", help="Load and run the checkpoint without live subscriptions")
     offline.add_argument("--verify-recorded", type=Path, help="Recompute archived observations listed in identity.json")
     args = parser.parse_args()
+    if (args.executor is not None or args.reach_mm is not None) and args.policy not in ("bc_v3", "gc_v3"):
+        parser.error("--executor and --reach-mm require bc_v3 or gc_v3")
+    args.executor = args.executor or "wp0"
+    args.reach_mm = 15. if args.reach_mm is None else args.reach_mm
+    if not np.isfinite(args.reach_mm) or args.reach_mm <= 0:
+        parser.error("--reach-mm must be finite and positive")
     if args.readout_every < 0:
         parser.error("--readout-every must be non-negative")
     offline_mode = args.check_artifacts or args.verify_recorded is not None or args.readout_selftest
@@ -1039,6 +1102,7 @@ def main():
     if args.readout_dir is None:
         args.readout_dir = args.input.expanduser().resolve().parent / "boost_gray_v3_extra/readout"
     args.readout_dir = args.readout_dir.expanduser().resolve()
+    args.pad_offset = np.zeros(3)
     args.decision_readout = None
     needs_readout = args.readout_selftest or (inference.is_v3 and args.readout_every > 0
                                               and not offline_mode)
@@ -1051,6 +1115,11 @@ def main():
             args.decision_readout = DecisionReadout(
                 args.readout_dir, inference.checkpoint, args.policy, inference.device,
             )
+    if args.decision_readout is not None:
+        args.pad_offset = args.decision_readout.data["o_f_tip"]
+    elif inference.is_v3 and (args.executor == "track" or args.verify_recorded is not None):
+        with np.load(args.readout_dir / "common.npz", allow_pickle=False) as pack:
+            args.pad_offset = pack["o_f_tip"]
     if args.readout_selftest:
         run_readout_selftest(args, inference, args.decision_readout)
         return
@@ -1064,6 +1133,7 @@ def main():
         "policy": args.policy, "dataset": args.dataset, "motion_profile": args.motion_profile,
         "arm_smoothing_tau": args.arm_smoothing_tau,
         "grip_close_threshold_rad": args.grip_threshold,
+        "executor": args.executor, "reach_mm": args.reach_mm,
         "checkpoint": str(inference.checkpoint), "hashes": inference.hashes, "config": cfg,
         "head_rotation": args.head_rotation, "publish": args.publish, "calib_mode": "raw",
         "decision_readout": {

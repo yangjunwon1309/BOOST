@@ -40,6 +40,7 @@ from boost.perception.policy_learning.v2_dataset import NORM_PATH, ROWS_PATH
 from boost.perception.policy_learning.gc_v2_inference import PolicyInference, project_camera
 from boost.perception.policy_learning.v2_runtime import transform_pooled
 from boost.perception.policy_learning.decision_readout import DecisionReadout
+from boost.perception.policy_learning.chunk_executor import ChunkExecutor
 from boost.perception.policy_learning.v3_common import BUNDLE_ROOT as V3_BUNDLE_ROOT, V3_ROOT as V3_POLICY_ROOT
 from boost.perception.policy_learning.v3_head import head_view, head_view_from_rgb
 from boost.perception.policy_learning.gray_real_bundle_v3 import verify_bundle
@@ -1368,7 +1369,8 @@ class GrayClient:
                  calib: str, v3_bundle_path: Path = V3_BUNDLE_ROOT,
                  output_root: Path = OUTPUT_ROOT, head_cam_calib: str = "auto",
                  record_shadow: bool = False, readout_every: int = 1,
-                 readout_noise: bool = True, flow_noise: str = "zero", flow_seed: int = 0):
+                 readout_noise: bool = True, flow_noise: str = "zero", flow_seed: int = 0,
+                 executor_mode: str = "wp0", reach_mm: float = 15.):
         if policy not in ("bc", "gc_abs", "bc_v3", "gc_v3"):
             raise ValueError("gray policy must be bc, gc_abs, bc_v3, or gc_v3")
         if record_shadow and policy != "bc_v3":
@@ -1391,6 +1393,12 @@ class GrayClient:
         self.flow_seed = int(flow_seed)
         self.head_cam_calib_request = head_cam_calib
         self.is_v3 = policy in ("bc_v3", "gc_v3")
+        self.executor_mode = executor_mode
+        self.reach_mm = reach_mm
+        self.pad_offset = np.zeros(3)
+        if self.is_v3 and executor_mode == "track":
+            with np.load(V3_POLICY_ROOT / "readout/common.npz", allow_pickle=False) as pack:
+                self.pad_offset = pack["o_f_tip"]
         self.calib = calib
         self.decision_interval = DECISION_CYCLES if policy in ("gc_abs", "gc_v3") else 1
         self.checkpoint = checkpoint_path.expanduser().resolve()
@@ -1490,6 +1498,7 @@ class GrayClient:
             "scene": "gray", "policy": policy, "checkpoint": str(self.checkpoint),
             "checkpoint_sha256": _sha256(self.checkpoint), "checkpoint_step": self._checkpoint_step(),
             "calib": calib, "seed": self.seed, "endpoint": endpoint,
+            "executor": self.executor_mode, "reach_mm": self.reach_mm, "start_root_qpos7": hello.get("start_root_qpos7"),
             "table_dz_m": self.table_dz_m,
             "grasp_assist": hello.get("grasp_assist", {"enabled": False}),
             "finger_center_def": "pad_geom_mid",
@@ -1739,9 +1748,18 @@ class GrayClient:
                              policy_name=self.policy_name, client=self,
                              head_cam_calib=self.head_cam_calib_request)
 
-    def _run_episode(self, yes: bool, max_cycles: int | None) -> None:
+    def _chunk_command(self, target):
+        arm = np.clip(target.ik_solution.q_arm7, self.kinematics.arm_lower,
+                      self.kinematics.arm_upper).astype(np.float64)
+        grip = float(np.clip(target.grip_rad, min(self.stroke.closed_rad, self.stroke.open_rad),
+                             max(self.stroke.closed_rad, self.stroke.open_rad)))
+        return arm, grip
+
+    def _run_episode(self, yes: bool, max_cycles: int | None, *, full_duration=False) -> None:
         before, arrays = self.request("snapshot")
         if not before.get("ok"):
+            if full_duration:
+                raise RuntimeError(before.get("reason", "snapshot failed"))
             print(before.get("reason", "snapshot failed"), flush=True)
             return
         penetrating = [item for item in _contact_names(before, arrays) if item["distance_mm"] < 0.0]
@@ -1754,6 +1772,8 @@ class GrayClient:
                 return
         begun, _ = self.request("begin")
         if not begun.get("ok"):
+            if full_duration:
+                raise RuntimeError(f"begin rejected: {begun.get('reason')}")
             print(f"begin rejected: {begun.get('reason')}", flush=True)
             return
         self.run_index += 1
@@ -1802,7 +1822,7 @@ class GrayClient:
         cycle_values: dict[str, list[Any]] = {key: [] for key in (
             "sim_time", "root_qpos7", "q29", "right_arm_command7", "grip_command",
             "right_jaw_q", "gray_center_xyz", "step_stats", "parcel_place_seq",
-            "assist_attached", "assist_attach_seq",
+            "assist_attached", "assist_attach_seq", "pad_xyz", "box_xy_inside", "executor_k",
         )}
         grip_values: list[float] = []
         ik_failed_count = 0
@@ -1817,6 +1837,9 @@ class GrayClient:
         shadow_records: list[dict[str, Any]] = []
         shadow_previous = None
         active_arm_command = None
+        executor = ChunkExecutor(self.executor_mode, self.pad_offset, self.reach_mm / 1000.) if self.is_v3 else None
+        executor_ticks = []
+        active_k = None
         cycle = 0
         stop_status = "complete"
         failure = None
@@ -1873,51 +1896,58 @@ class GrayClient:
                             chunk = self.v3_policy.predict_v3(base, zhat, mprev)
                         if chunk.shape != (5, 10) or not np.all(np.isfinite(chunk)):
                             raise RuntimeError(f"gray v3 action chunk is invalid: {chunk.shape}")
-                        wp1 = chunk[0]
-                        target = transform_from_absolute(wp1)
-                        solution = self.kinematics.ik_right_arm(q29, target)
+                        current_transform = self.kinematics.forward(q29)
+                        selected = executor.new_plan(
+                            chunk, q29, self.kinematics.ik_right_arm, T_hand_now=current_transform,
+                        )
                         latency = float((time.perf_counter() - decision_started) * 1000.0)
                         decision_latency_ms.append(latency)
-                        active_arm_command = np.clip(
-                            solution.q_arm7, self.kinematics.arm_lower, self.kinematics.arm_upper,
-                        ).astype(np.float64)
-                        grip_raw = float(wp1[9])
-                        grip_command = float(np.clip(
-                            grip_raw, min(self.stroke.closed_rad, self.stroke.open_rad),
-                            max(self.stroke.closed_rad, self.stroke.open_rad),
-                        ))
-                        grip_raw_values.append(grip_raw)
-                        grip_sent_values.append(grip_command)
-                        grip_values.append(grip_raw)
-                        current_transform = self.kinematics.forward(q29)
-                        movement_mm = float(np.linalg.norm(
-                            target[:3, 3] - current_transform[:3, 3],
-                        ) * 1000.0)
-                        movement_deg = float(np.degrees(Rotation.from_matrix(
-                            current_transform[:3, :3].T @ target[:3, :3],
-                        ).magnitude()))
-                        target_movement_mm.append(movement_mm)
-                        target_movement_deg.append(movement_deg)
-                        ik_errors_mm.append(float(solution.position_error_m * 1000.0))
-                        ik_errors_deg.append(float(np.degrees(solution.rotation_error_rad)))
-                        ik_failed_count += int(bool(solution.failed))
-                        decisions.append({
-                            "time_s": float(self.data.time - started),
+                        wp1 = chunk[selected.k] if selected is not None else chunk[0]
+                        decision = {
+                            "cycle": cycle, "time_s": float(self.data.time - started),
                             "chunk_50": chunk.astype(float).tolist(),
-                            "waypoint1": wp1.astype(float).tolist(),
-                            "T_goal": target.astype(float).tolist(),
-                            "ik_failed": bool(solution.failed),
-                            "ik_iterations": int(solution.iterations),
-                            "ik_position_error_mm": float(solution.position_error_m * 1000.0),
-                            "ik_rotation_error_deg": float(np.degrees(solution.rotation_error_rad)),
-                            "target_movement_mm": movement_mm,
-                            "target_movement_deg": movement_deg,
-                            "grip_raw_rad": grip_raw,
-                            "grip_command_sent_rad": grip_command,
-                            "diagnostic_closed": grip_raw < float(self.v3_bundle_grip_threshold),
+                            "q29_before": q29.tolist(), "waypoint1": wp1.astype(float).tolist(),
+                            "executor_k": selected.k if selected is not None else None,
+                            "skipped_ks": executor.skipped_ks,
                             "zhat": zhat.astype(float).tolist(), "mprev": mprev,
                             "decision_latency_ms": latency,
-                        })
+                        }
+                        if selected is not None:
+                            active_arm_command, grip_command = self._chunk_command(selected)
+                            active_k = selected.k
+                            target = selected.T_goal
+                            solution = selected.ik_solution
+                            grip_raw = selected.grip_rad
+                            grip_raw_values.append(grip_raw)
+                            grip_sent_values.append(grip_command)
+                            grip_values.append(grip_raw)
+                            movement_mm = float(np.linalg.norm(
+                                target[:3, 3] - current_transform[:3, 3],
+                            ) * 1000.0)
+                            movement_deg = float(np.degrees(Rotation.from_matrix(
+                                current_transform[:3, :3].T @ target[:3, :3],
+                            ).magnitude()))
+                            target_movement_mm.append(movement_mm)
+                            target_movement_deg.append(movement_deg)
+                            ik_errors_mm.append(float(solution.position_error_m * 1000.0))
+                            ik_errors_deg.append(float(np.degrees(solution.rotation_error_rad)))
+                            decision.update({
+                                "T_goal": target.tolist(), "ik_failed": bool(solution.failed),
+                                "ik_iterations": int(solution.iterations),
+                                "ik_position_error_mm": ik_errors_mm[-1],
+                                "ik_rotation_error_deg": ik_errors_deg[-1],
+                                "target_movement_mm": movement_mm, "target_movement_deg": movement_deg,
+                                "grip_raw_rad": grip_raw,
+                                "diagnostic_closed": grip_raw < float(self.v3_bundle_grip_threshold),
+                            })
+                        else:
+                            decision["ik_failed"] = True
+                            if active_arm_command is None:
+                                active_arm_command = q29[self.kinematics.arm_positions].copy()
+                        ik_failed_count += int(decision["ik_failed"])
+                        decision["right_arm_command7"] = active_arm_command.tolist()
+                        decision["grip_command_sent_rad"] = grip_command
+                        decisions.append(decision)
                         readout_boundary = (self.policy_name == "gc_v3" or cycle % 5 == 0)
                         if self.decision_readout is not None and readout_boundary:
                             schedule_index = readout_schedule_count
@@ -2002,6 +2032,22 @@ class GrayClient:
                         prior_hand_pose = self._hand_pose_pelvis()
                     if active_arm_command is None:
                         raise RuntimeError("gray policy did not produce the initial arm command")
+
+                elif executor is not None and executor.mode == "track":
+                    q29 = _q29_from_sim(self.model, self.data).astype(np.float64)
+                    hand_pose = self.kinematics.forward(q29)
+                    selected = executor.tick(q29, hand_pose, self.kinematics.ik_right_arm)
+                    if selected is not None:
+                        active_arm_command, grip_command = self._chunk_command(selected)
+                        active_k = selected.k
+                    if selected is not None or executor.skipped_ks:
+                        executor_ticks.append({
+                            "cycle": cycle, "executor_k": selected.k if selected else None,
+                            "skipped_ks": executor.skipped_ks, "ik_failed": selected is None,
+                            "distance_mm": (float(np.linalg.norm(executor.pad(selected.T_goal) -
+                                                                 executor.pad(hand_pose)) * 1000.)
+                                            if selected else None),
+                        })
 
                 if cycle % self.decision_interval == 0 and decisions:
                     decisions[-1].setdefault("parcel_replaced", False)
@@ -2111,6 +2157,9 @@ class GrayClient:
                             f"Δz={readout_value['d_parcel']['height_delta_mm']:+.1f}mm "
                             f"assist={'on' if assist_attached_current else 'off'} geo_close={geo_text}"
                         )
+                        selected_k = decisions[readout_pending["decision_index"]]["executor_k"]
+                        readout_line += f" | exec=k{selected_k}({self.executor_mode})" if selected_k is not None else " | exec=hold"
+                        readout_value["executor_k"] = selected_k
                         readout_value["console_line"] = readout_line
                         readout_value["decision_number"] = readout_pending["decision_number"]
                         decisions[readout_pending["decision_index"]]["readout"] = readout_value
@@ -2153,7 +2202,7 @@ class GrayClient:
                 if closed and float(parcel_center[2] - center0[2]) >= LIFT_THRESHOLD_M:
                     if events["grasp"] is None:
                         events["grasp"] = float(reply["sim_time"] - started)
-                above, inside, _ = _box_classification_v2(self.model, self.data, parcel_center)
+                above, inside, local_box = _box_classification_v2(self.model, self.data, parcel_center)
                 if above and events["transport"] is None:
                     events["transport"] = float(reply["sim_time"] - started)
                 if inside and not closed:
@@ -2172,6 +2221,9 @@ class GrayClient:
                 cycle_values["sim_time"].append(float(reply["sim_time"]))
                 cycle_values["root_qpos7"].append(self.data.qpos[:7].copy())
                 cycle_values["q29"].append(q29_after.copy())
+                cycle_values["pad_xyz"].append(_finger_pad_center_world(self.model, self.data))
+                cycle_values["box_xy_inside"].append(abs(local_box[0]) <= 0.096 and abs(local_box[1]) <= 0.1145)
+                cycle_values["executor_k"].append(active_k if active_k is not None else -1)
                 cycle_values["right_arm_command7"].append(np.asarray(active_arm_command).copy())
                 cycle_values["grip_command"].append(grip_command)
                 cycle_values["right_jaw_q"].append(jaw_q)
@@ -2188,7 +2240,7 @@ class GrayClient:
                     float(stats.get("grasp_assist_tracking_error_max_mm", 0.0)),
                 ])
                 cycle += 1
-                if events["success"] is not None:
+                if events["success"] is not None and not full_duration:
                     break
         except KeyboardInterrupt:
             stop_status, failure = "operator_stopped", "operator_stopped"
@@ -2363,11 +2415,12 @@ class GrayClient:
             "head_calib": "none" if self.is_v3 else None,
             "head_cam_calib": self.head_camera_renderer.metadata,
             "v3_bundle": str(self.v3_bundle) if self.is_v3 else None,
-            "decisions": decisions,
+            "executor": self.executor_mode, "decisions": decisions, "executor_ticks": executor_ticks,
         })
-        _atomic_npz(self.run_dir / f"{stem}_cycles.npz", **{
-            key: np.asarray(value) for key, value in cycle_values.items()
-        })
+        arrays = {key: np.asarray(value) for key, value in cycle_values.items()}
+        arrays["grip_min"] = np.asarray(min(self.stroke.closed_rad, self.stroke.open_rad))
+        arrays["grip_max"] = np.asarray(max(self.stroke.closed_rad, self.stroke.open_rad))
+        _atomic_npz(self.run_dir / f"{stem}_cycles.npz", **arrays)
         write_json_atomic(self.run_dir / f"{stem}.json", result)
         print(
             f"gray seed={self.seed} policy={self.policy_name} status={stop_status} "
@@ -2612,12 +2665,27 @@ def main(args) -> int:
         args.endpoint, policy=args.policy, checkpoint_path=checkpoint,
         calib=args.calib, v3_bundle_path=getattr(args, "v3_bundle", None) or V3_BUNDLE_ROOT,
         head_cam_calib=getattr(args, "head_cam_calib", "auto"),
+        output_root=Path(args.output_root) if args.output_root is not None else OUTPUT_ROOT,
         record_shadow=record_shadow,
         readout_every=(args.readout_every if args.policy in ("bc_v3", "gc_v3") else 0),
         readout_noise=(args.readout_noise == "on"),
         flow_noise=args.flow_noise, flow_seed=args.flow_seed,
+        executor_mode=args.executor, reach_mm=args.reach_mm,
     )
     try:
+        if args.auto_run:
+            deadline = time.monotonic() + 30.
+            while True:
+                hello, _ = client.request("hello")
+                if hello.get("placed"):
+                    break
+                if hello.get("placement_error"):
+                    raise RuntimeError(hello["placement_error"])
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Gray simulator did not complete automatic parcel placement")
+                time.sleep(.1)
+            client._run_episode(True, args.max_cycles, full_duration=True)
+            return 0
         commands = "check | run [--yes] [--max-cycles N] | release | quit"
         if client.is_v3:
             commands = ("check | diag [--label NAME] [--k 20] | diag-phase [--label NAME] | "

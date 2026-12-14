@@ -266,6 +266,16 @@ def run(args, repo_root: Path) -> int:
     model.opt.timestep = PHYSICS_DT
     data = mujoco.MjData(model)
     data.qpos[:7] = [0.0, 0.0, float(args.initial_height or sim_config.get("initial_height", .793)), 1, 0, 0, 0]
+    root_argument = getattr(args, "start_root_qpos7", None)
+    auto_place_after = getattr(args, "auto_place_after", None)
+    if root_argument is not None:
+        root = np.asarray([float(value) for value in root_argument.split(",")], dtype=np.float64)
+        if root.shape != (7,) or not np.isfinite(root).all() or not np.isclose(np.linalg.norm(root[3:]), 1., atol=1e-6):
+            raise ValueError("--start-root-qpos7 requires seven finite values and a unit quaternion")
+        data.qpos[:7] = root
+        if auto_place_after is None:
+            auto_place_after = 2.
+    initial_root = data.qpos[:7].tolist()
     _, body_qpos, body_dof = _joint_addresses(model, BODY_JOINTS)
     data.qpos[body_qpos] = default_q
     hand_backend_config = sim_config["dex1_stroke"]
@@ -354,7 +364,9 @@ def run(args, repo_root: Path) -> int:
     endpoint = args.gc_endpoint or DEFAULT_ENDPOINT
     socket.bind(endpoint)
 
-    mode = "HOLD"
+    mode = "NORMAL" if auto_place_after is not None else "HOLD"
+    automatic_placement_requested = False
+    automatic_placement_error = None
     nonnormal_warning = False
     release_f5_warned = False
     reset_objects = False
@@ -573,6 +585,9 @@ def run(args, repo_root: Path) -> int:
                 reply.update({
                     "parcel_place_seq": parcel_placement.sequence,
                     "parcel_place_time": parcel_placement.time_s,
+                    "placed": parcel_placement.sequence > 0,
+                    "placement_error": automatic_placement_error,
+                    "start_root_qpos7": initial_root,
                     **grasp_assist.snapshot(),
                 })
             return encode_message(reply)
@@ -675,6 +690,7 @@ def run(args, repo_root: Path) -> int:
             )
             print(f"[GC walk sim] W/S/A/D/Q/R move; Space stops; {f5_message}", flush=True)
         def process_gray_parcel_placement() -> None:
+            nonlocal mode, automatic_placement_error
             pelvis_position = np.asarray(data.xpos[pelvis_id], dtype=np.float64).copy()
             pelvis_rotation = np.asarray(data.xmat[pelvis_id], dtype=np.float64).reshape(3, 3).copy()
             target_world = pelvis_position + pelvis_rotation @ np.asarray(
@@ -700,6 +716,11 @@ def run(args, repo_root: Path) -> int:
             )
             if placement is None:
                 return
+            if automatic_placement_requested and auto_place_after is not None:
+                if placement.get("placed"):
+                    mode = "HOLD"
+                else:
+                    automatic_placement_error = placement.get("reason", "parcel placement failed")
             vertex_start = int(model.flex_vertadr[gray_flex_id])
             vertex_stop = vertex_start + int(model.flex_vertnum[gray_flex_id])
             parcel_center_world = np.asarray(
@@ -742,6 +763,9 @@ def run(args, repo_root: Path) -> int:
                 reset_objects = False
                 scene_objects.reset(model, data)
                 print("[GC walk sim] F5 restored the parcel and object state.", flush=True)
+            if auto_place_after is not None and not automatic_placement_requested and mode == "NORMAL":
+                if float(data.time) + 1.e-9 >= auto_place_after:
+                    automatic_placement_requested = parcel_placement.request(mode)
             if scene == "gray" and parcel_placement.pending and mode in ("NORMAL", "HOLD", "EPISODE"):
                 process_gray_parcel_placement()
             if scene == "gray" and viewer is not None and gray_parcel_y_moves:
@@ -789,7 +813,9 @@ def run(args, repo_root: Path) -> int:
                 if fraction >= 1.0:
                     mode = "NORMAL"
                     keyboard.on_key(ord(" "))
-            if mode != "EPISODE":
+            frozen_after_placement = (auto_place_after is not None and mode == "HOLD"
+                                      and parcel_placement.sequence > 0)
+            if mode != "EPISODE" and not frozen_after_placement:
                 advance_one()
                 if not np.all(np.isfinite(data.qpos)) or not np.all(np.isfinite(data.qvel)):
                     raise RuntimeError("NaN in simulator state")

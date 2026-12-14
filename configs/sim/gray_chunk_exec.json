@@ -1,0 +1,154 @@
+[
+  {
+    "name": "S1_gc_v3_wp0",
+    "policy": "gc_v3",
+    "executor": "wp0",
+    "checkpoint": "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/policy_v3_gc_obj/gc_obj/ema_100000.pt",
+    "start_root_qpos7": [
+      0.3397222872517218,
+      0.018453704686975117,
+      0.774524509910516,
+      0.9988405537225609,
+      -0.00024625270358291396,
+      0.007573553094306261,
+      -0.04754081291207419
+    ],
+    "start_source": "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/gc_walk_gray/20261213_234310_724139/episode_0_r01_cycles.npz",
+    "v3_bundle": "/media/yjw/Extreme SSD/boost_eval_in_gray_v3",
+    "table_dz": 0.00997,
+    "max_cycles": 750
+  },
+  {
+    "name": "S1_gc_v3_lead",
+    "policy": "gc_v3",
+    "executor": "lead",
+    "checkpoint": "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/policy_v3_gc_obj/gc_obj/ema_100000.pt",
+    "start_root_qpos7": [
+      0.3397222872517218,
+      0.018453704686975117,
+      0.774524509910516,
+      0.9988405537225609,
+      -0.00024625270358291396,
+      0.007573553094306261,
+      -0.04754081291207419
+    ],
+    "start_source": "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/gc_walk_gray/20261213_234310_724139/episode_0_r01_cycles.npz",
+    "v3_bundle": "/media/yjw/Extreme SSD/boost_eval_in_gray_v3",
+    "table_dz": 0.00997,
+    "max_cycles": 750
+  },
+  {
+    "name": "S1_gc_v3_track",
+    "policy": "gc_v3",
+    "executor": "track",
+    "checkpoint": "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/policy_v3_gc_obj/gc_obj/ema_100000.pt",
+    "start_root_qpos7": [
+      0.3397222872517218,
+      0.018453704686975117,
+      0.774524509910516,
+      0.9988405537225609,
+      -0.00024625270358291396,
+      0.007573553094306261,
+      -0.04754081291207419
+    ],
+    "start_source": "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/gc_walk_gray/20261213_234310_724139/episode_0_r01_cycles.npz",
+    "v3_bundle": "/media/yjw/Extreme SSD/boost_eval_in_gray_v3",
+    "table_dz": 0.00997,
+    "max_cycles": 750
+  },
+  {
+    "name": "S1_bc_v3_wp0",
+    "policy": "bc_v3",
+    "executor": "wp0",
+    "checkpoint": "/media/yjw/Extreme SSD/boost_eval_in_gray_v3/policy_v3/bc/ema_100000.pt",
+    "start_root_qpos7": [
+      0.3397222872517218,
+      0.018453704686975117,
+      0.774524509910516,
+      0.9988405537225609,
+      -0.00024625270358291396,
+      0.007573553094306261,
+      -0.04754081291207419
+    ],
+    "start_source": "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/gc_walk_gray/20261213_234310_724139/episode_0_r01_cycles.npz",
+    "v3_bundle": "/media/yjw/Extreme SSD/boost_eval_in_gray_v3",
+    "table_dz": 0.00997,
+    "max_cycles": 750
+  },
+  {
+    "name": "S2_gc_v3_wp0",
+    "policy": "gc_v3",
+    "executor": "wp0",
+    "checkpoint": "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/policy_v3_gc_obj/gc_obj/ema_100000.pt",
+    "start_root_qpos7": [
+      0.2705861598523879,
+      -0.21129690236998286,
+      0.772244697916436,
+      0.9715344176145343,
+      -0.005775310510033696,
+      0.01351815729549564,
+      0.23644191803111747
+    ],
+    "start_source": "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/gc_walk_gray/20261214_004727_013763/episode_0_r02_cycles.npz",
+    "v3_bundle": "/media/yjw/Extreme SSD/boost_eval_in_gray_v3",
+    "table_dz": 0.00997,
+    "max_cycles": 750
+  },
+  {
+    "name": "S2_gc_v3_lead",
+    "policy": "gc_v3",
+    "executor": "lead",
+    "checkpoint": "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/policy_v3_gc_obj/gc_obj/ema_100000.pt",
+    "start_root_qpos7": [
+      0.2705861598523879,
+      -0.21129690236998286,
+      0.772244697916436,
+      0.9715344176145343,
+      -0.005775310510033696,
+      0.01351815729549564,
+      0.23644191803111747
+    ],
+    "start_source": "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/gc_walk_gray/20261214_004727_013763/episode_0_r02_cycles.npz",
+    "v3_bundle": "/media/yjw/Extreme SSD/boost_eval_in_gray_v3",
+    "table_dz": 0.00997,
+    "max_cycles": 750
+  },
+  {
+    "name": "S2_gc_v3_track",
+    "policy": "gc_v3",
+    "executor": "track",
+    "checkpoint": "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/policy_v3_gc_obj/gc_obj/ema_100000.pt",
+    "start_root_qpos7": [
+      0.2705861598523879,
+      -0.21129690236998286,
+      0.772244697916436,
+      0.9715344176145343,
+      -0.005775310510033696,
+      0.01351815729549564,
+      0.23644191803111747
+    ],
+    "start_source": "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/gc_walk_gray/20261214_004727_013763/episode_0_r02_cycles.npz",
+    "v3_bundle": "/media/yjw/Extreme SSD/boost_eval_in_gray_v3",
+    "table_dz": 0.00997,
+    "max_cycles": 750
+  },
+  {
+    "name": "S2_bc_v3_wp0",
+    "policy": "bc_v3",
+    "executor": "wp0",
+    "checkpoint": "/media/yjw/Extreme SSD/boost_eval_in_gray_v3/policy_v3/bc/ema_100000.pt",
+    "start_root_qpos7": [
+      0.2705861598523879,
+      -0.21129690236998286,
+      0.772244697916436,
+      0.9715344176145343,
+      -0.005775310510033696,
+      0.01351815729549564,
+      0.23644191803111747
+    ],
+    "start_source": "/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_v1/gc_walk_gray/20261214_004727_013763/episode_0_r02_cycles.npz",
+    "v3_bundle": "/media/yjw/Extreme SSD/boost_eval_in_gray_v3",
+    "table_dz": 0.00997,
+    "max_cycles": 750
+  }
+]

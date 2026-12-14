@@ -336,6 +336,8 @@ def parse_args() -> argparse.Namespace:
         help="bind a local ZMQ endpoint for contact-guided hand retargeting",
     )
     parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--start-root-qpos7", help="Gray headless base as x,y,z,qw,qx,qy,qz")
+    parser.add_argument("--auto-place-after", type=float, help="Gray headless F5 delay in sim seconds (default: 2)")
     parser.add_argument(
         "--viewer-keyboard", action="store_true",
         help="Enable the full MuJoCo UI and its visual shortcuts.",
@@ -352,6 +354,11 @@ def parse_args() -> argparse.Namespace:
         help="hold initial physics for a delay, or until external rt/lowcmd is fresh",
     )
     args = parser.parse_args()
+    if args.start_root_qpos7 is not None or args.auto_place_after is not None:
+        if args.gc_eval_scene != "gray" or not args.headless:
+            parser.error("automatic placement and root pose require headless gray sim")
+        if args.auto_place_after is not None and (not np.isfinite(args.auto_place_after) or args.auto_place_after < 0):
+            parser.error("--auto-place-after must be finite and non-negative")
     if args.camera_preview and (args.headless or args.viewer_keyboard):
         parser.error("--camera-preview requires the default viewer")
     return args

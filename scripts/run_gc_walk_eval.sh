@@ -7,7 +7,7 @@ EXTRA_PYTHON="/home/yjw/.cache/boost-sim-eval-v3/site-packages"
 PIXI_ENV="/home/yjw/.cache/boost-sim-eval-v3/.pixi/envs/default/bin"
 
 if [[ $# -lt 1 ]]; then
-  echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--parcel-ref median|TRIAL] [--table-dz M] [--grasp-assist on|off] [--grasp-assist-radius M] [--grasp-assist-window S] [--camera-preview]|align-ref|align-ref-v2|align-check|table-dz-check|client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D] [--diag-only [--diag-kind phase|region] --label NAME --k 20] [--record-shadow]|report-gray|report-gap|shadow-report --run-dir DIR}" >&2
+  echo "usage: $0 {sim-batch --config FILE [--out DIR]|sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--parcel-ref median|TRIAL] [--table-dz M] [--grasp-assist on|off] [--grasp-assist-radius M] [--grasp-assist-window S] [--camera-preview]|align-ref|align-ref-v2|align-check|table-dz-check|client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D] [--diag-only [--diag-kind phase|region] --label NAME --k 20] [--record-shadow]|report-gray|report-gap|shadow-report --run-dir DIR}" >&2
   exit 2
 fi
 action="$1"
@@ -29,6 +29,11 @@ export PYTHONPATH="${EXTRA_PYTHON}:${REPO}${PYTHONPATH:+:${PYTHONPATH}}"
 export PATH="${PIXI_ENV}:${REPO}/.pixi/envs/sim/bin:${PATH}"
 
 case "${action}" in
+  sim-batch)
+    export BOOST_DATASET=gray
+    export BOOST_SIM_EVAL_MEMORY_MAX_BYTES="$((available_kib * 1024 * 80 / 100))"
+    exec "${PYTHON}" -m boost.sim.mujoco.gc_walk_batch "$@"
+    ;;
   sim)
     if [[ $# -lt 1 || $# -gt 2 || ! "$1" =~ ^([0-9]|1[0-5])$ ]]; then
       echo "usage: $0 sim K [--camera-preview]  (K is 0..15)" >&2
@@ -138,6 +143,18 @@ case "${action}" in
           grasp_assist_window="$2"
           shift 2
           ;;
+        --headless)
+          sim_args+=(--headless)
+          shift
+          ;;
+        --start-root-qpos7|--auto-place-after)
+          if [[ $# -lt 2 ]]; then
+            echo "$1 requires a value" >&2
+            exit 2
+          fi
+          sim_args+=("$1=$2")
+          shift 2
+          ;;
         --camera-preview)
           sim_args+=(--camera-preview)
           shift
@@ -231,7 +248,7 @@ case "${action}" in
     exec env BOOST_DATASET=gray "${PYTHON}" -m boost.sim.mujoco.gc_walk_client report-gray "$@"
     ;;
   *)
-    echo "usage: $0 {sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--parcel-ref median|TRIAL] [--table-dz M] [--camera-preview]|align-ref|align-ref-v2|align-check|table-dz-check|client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D] [--diag-only [--diag-kind phase|region] --label NAME --k 20] [--record-shadow]|report-gray|report-gap|shadow-report --run-dir DIR}" >&2
+    echo "usage: $0 {sim-batch --config FILE [--out DIR]|sim K [--camera-preview]|client [options]|report [--root PATH] [--out PATH]|sim-gray [--seed N] [--parcel-ref median|TRIAL] [--table-dz M] [--camera-preview]|align-ref|align-ref-v2|align-check|table-dz-check|client-gray --policy {bc,gc_abs,bc_v3,gc_v3} [--checkpoint P] [--calib M] [--v3-bundle D] [--diag-only [--diag-kind phase|region] --label NAME --k 20] [--record-shadow]|report-gray|report-gap|shadow-report --run-dir DIR}" >&2
     exit 2
     ;;
 esac

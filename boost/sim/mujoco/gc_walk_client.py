@@ -917,6 +917,11 @@ def main() -> int:
     )
     parser.add_argument("--v3-bundle", type=Path, default=None,
                         help="gray v3 input bundle (defaults to the attached SSD bundle)")
+    parser.add_argument("--executor", choices=("wp0", "lead", "track"), default="wp0")
+    parser.add_argument("--reach-mm", type=float, default=15.)
+    parser.add_argument("--auto-run", action="store_true")
+    parser.add_argument("--max-cycles", type=int)
+    parser.add_argument("--output-root", type=Path)
     parser.add_argument("--head-cam-calib", default="auto",
                         help="gray head-camera calibration: auto, none, or a calibration JSON path")
     parser.add_argument("--record-shadow", action="store_true",
@@ -936,6 +941,12 @@ def main() -> int:
     parser.add_argument("--label", default=None, help="diagnostic sample label")
     parser.add_argument("--k", type=int, default=20, help="diagnostic real support trial count")
     args = parser.parse_args()
+    if (args.executor != "wp0" or args.reach_mm != 15.) and (args.scene != "gray" or args.policy not in ("bc_v3", "gc_v3")):
+        parser.error("chunk execution options require a gray v3 policy")
+    if not np.isfinite(args.reach_mm) or args.reach_mm <= 0:
+        parser.error("--reach-mm must be finite and positive")
+    if args.auto_run and (args.scene != "gray" or not args.max_cycles or args.max_cycles <= 0 or args.diag_only):
+        parser.error("--auto-run needs a gray policy run and positive --max-cycles")
     if args.record_shadow and (args.scene != "gray" or args.policy != "bc_v3"):
         parser.error("--record-shadow requires --scene gray --policy bc_v3")
     if args.readout_every < 0:

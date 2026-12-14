@@ -33,7 +33,7 @@ THETA_SUMMARY = ANALYSIS_ROOT / "grasp_rule/summary.json"
 SSD_ROOT = Path("/media/yjw/Extreme SSD")
 OUTPUT_ROOT = ANALYSIS_ROOT / "policy_v3_gc_obj"
 LABEL_OBJ_DIR = OUTPUT_ROOT / "labels_cmd_obj"
-GC_OBJ_DIR = OUTPUT_ROOT / "gc_obj"
+GC_OBJ_DIR = V3_ROOT / "gc_obj" if GC_OBJ_ONLY else OUTPUT_ROOT / "gc_obj"
 CHECK_DIR = OUTPUT_ROOT / "check_gc_obj"
 DIAG_REAL_REF = V3_ROOT / "diag/real_ref.npz"
 FIGURE_DIR = ANALYSIS_ROOT / "parcel_follow_obj"
@@ -454,7 +454,8 @@ def run_gc_obj() -> dict:
     return stages._train_v3("gc", label_dir=LABEL_OBJ_DIR, output_dir=GC_OBJ_DIR,
                             stage_name="gc_obj",
                             label_done_marker=OUTPUT_ROOT / "labels_cmd_obj.done.json",
-                            marker_root=OUTPUT_ROOT)
+                            marker_root=OUTPUT_ROOT,
+                            checkpoint_write_each=GC_OBJ_ONLY)
 
 
 def _check_window_entries(rows: dict, split: dict, align: dict) -> tuple[dict, dict]:

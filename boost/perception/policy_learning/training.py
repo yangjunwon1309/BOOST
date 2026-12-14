@@ -85,6 +85,42 @@ def _write_checkpoint_once(path: Path, state: dict[str, torch.Tensor]) -> str:
     return sha256_file(path)
 
 
+def _checkpoint_trees_equal(expected, actual) -> bool:
+    if isinstance(expected, dict):
+        return (isinstance(actual, dict) and expected.keys() == actual.keys()
+                and all(_checkpoint_trees_equal(expected[key], actual[key]) for key in expected))
+    if torch.is_tensor(expected):
+        return (torch.is_tensor(actual) and expected.dtype == actual.dtype
+                and expected.shape == actual.shape and torch.equal(expected, actual))
+    return expected == actual
+
+
+def _write_checkpoint_verified(path: Path, state: dict[str, torch.Tensor]) -> str:
+    digest = _write_checkpoint_once(path, state)
+    try:
+        saved = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        raise PolicyLearningError(f"checkpoint read-back failed: {path}") from exc
+    if not _checkpoint_trees_equal(state, saved):
+        raise PolicyLearningError(f"checkpoint read-back differs from saved state: {path}")
+    return digest
+
+
+def _checkpoint_write_preflight(directory: Path) -> dict:
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    probe = directory / f".checkpoint_write_probe_{os.getpid()}_{time.time_ns()}.pt"
+    if probe.exists() or probe.with_suffix(probe.suffix + ".tmp").exists():
+        raise PolicyLearningError(f"checkpoint preflight path already exists: {probe}")
+    state = {"probe": torch.tensor([1.0, -1.0], dtype=torch.float32)}
+    try:
+        digest = _write_checkpoint_verified(probe, state)
+        return {"passed": True, "bytes": probe.stat().st_size, "sha256": digest}
+    finally:
+        probe.unlink(missing_ok=True)
+        probe.with_suffix(probe.suffix + ".tmp").unlink(missing_ok=True)
+
+
 def _train_config(policy: str, condition_dim: int, action_dim: int) -> dict:
     return {
         "policy": policy, "condition_dim": condition_dim, "action_dim": action_dim,

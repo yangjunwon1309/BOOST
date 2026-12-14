@@ -26,7 +26,8 @@ ALIGN_REF = V3_ROOT / "align_ref_v2.json"
 CHECK_V3 = V3_ROOT / "check_v3/summary.json"
 CHECK_GC_OBJ = ANALYSIS_ROOT / "policy_v3_gc_obj/check_gc_obj/summary.json"
 V3_REAL_REF = V3_ROOT / "diag/real_ref.npz"
-GC_OBJ_ROOT = ANALYSIS_ROOT / "policy_v3_gc_obj/gc_obj"
+GC_OBJ_ROOT = (V3_ROOT / "gc_obj" if GC_OBJ_ONLY
+               else ANALYSIS_ROOT / "policy_v3_gc_obj/gc_obj")
 GC_OBJ_H = GC_OBJ_ROOT / "real_ref_h_gc_100000.npz"
 CHECKPOINTS = ({"gc_obj": GC_OBJ_ROOT / "ema_100000.pt"} if GC_OBJ_ONLY else {
     "bc_v3": V3_ROOT / "bc/ema_100000.pt",

@@ -13,7 +13,11 @@ import torch
 
 from boost.perception.policy_learning.gray_real_bundle_v3 import verify_bundle, write_manifest
 from boost.perception.policy_learning.common import PolicyLearningError
-from boost.perception.policy_learning.training import _write_checkpoint_once
+from boost.perception.policy_learning.training import (
+    _checkpoint_write_preflight,
+    _write_checkpoint_once,
+    _write_checkpoint_verified,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,7 +63,7 @@ class GcObjOnlyTests(unittest.TestCase):
             state = {"step": torch.tensor([100_000])}
             with patch("boost.perception.policy_learning.training.os.link",
                        side_effect=PermissionError(errno.EPERM, "Operation not permitted")):
-                digest = _write_checkpoint_once(path, state)
+                digest = _write_checkpoint_verified(path, state)
 
             self.assertTrue(path.is_file())
             self.assertFalse(path.with_suffix(".pt.tmp").exists())
@@ -78,6 +82,16 @@ class GcObjOnlyTests(unittest.TestCase):
 
             self.assertEqual(path.read_bytes(), b"existing checkpoint")
             self.assertFalse(path.with_suffix(".pt.tmp").exists())
+
+    def test_checkpoint_write_preflight_writes_reads_and_cleans_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            result = _checkpoint_write_preflight(directory)
+
+            self.assertTrue(result["passed"])
+            self.assertGreater(result["bytes"], 0)
+            self.assertEqual(len(result["sha256"]), 64)
+            self.assertEqual(list(directory.iterdir()), [])
 
     def test_gc_only_bundle_is_accepted_without_bc_checkpoints(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -173,6 +187,7 @@ from boost.perception.policy_learning.readout_pack import (
     CHECKPOINTS, CHECK_GC_OBJ, GC_OBJ_H, V3_REAL_REF, CHECK_V3, _readout_stage_spec,
 )
 assert GC_OBJ_ONLY
+assert GC_OBJ_DIR == V3_ROOT / "gc_obj"
 token = Path("/fixed/head/tokens.npy")
 inputs, outputs = _check_inputs(token, gc_obj_only=True)
 assert THETA_SUMMARY in inputs

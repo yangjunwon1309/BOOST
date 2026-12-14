@@ -454,8 +454,7 @@ def run_gc_obj() -> dict:
     return stages._train_v3("gc", label_dir=LABEL_OBJ_DIR, output_dir=GC_OBJ_DIR,
                             stage_name="gc_obj",
                             label_done_marker=OUTPUT_ROOT / "labels_cmd_obj.done.json",
-                            marker_root=OUTPUT_ROOT,
-                            checkpoint_write_each=GC_OBJ_ONLY)
+                            marker_root=OUTPUT_ROOT)
 
 
 def _check_window_entries(rows: dict, split: dict, align: dict) -> tuple[dict, dict]:

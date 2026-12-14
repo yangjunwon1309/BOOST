@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import errno
 import os
 import subprocess
 import sys
@@ -16,7 +15,6 @@ from boost.perception.policy_learning.common import PolicyLearningError
 from boost.perception.policy_learning.training import (
     _checkpoint_write_preflight,
     _write_checkpoint_once,
-    _write_checkpoint_verified,
 )
 
 
@@ -57,13 +55,13 @@ def _make_gc_bundle(root: Path, *, policies: list[str] | None) -> None:
 
 
 class GcObjOnlyTests(unittest.TestCase):
-    def test_checkpoint_writer_uses_atomic_fallback_without_hardlink_support(self) -> None:
+    def test_checkpoint_writer_flushes_and_reads_back_without_hardlinks(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "ema_100000.pt"
             state = {"step": torch.tensor([100_000])}
             with patch("boost.perception.policy_learning.training.os.link",
-                       side_effect=PermissionError(errno.EPERM, "Operation not permitted")):
-                digest = _write_checkpoint_verified(path, state)
+                       side_effect=AssertionError("hard links must not be used")):
+                digest = _write_checkpoint_once(path, state)
 
             self.assertTrue(path.is_file())
             self.assertFalse(path.with_suffix(".pt.tmp").exists())
@@ -75,10 +73,8 @@ class GcObjOnlyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "ema_100000.pt"
             path.write_bytes(b"existing checkpoint")
-            with patch("boost.perception.policy_learning.training.os.link",
-                       side_effect=PermissionError(errno.EPERM, "Operation not permitted")):
-                with self.assertRaises(PolicyLearningError):
-                    _write_checkpoint_once(path, {"step": torch.tensor([100_000])})
+            with self.assertRaises(PolicyLearningError):
+                _write_checkpoint_once(path, {"step": torch.tensor([100_000])})
 
             self.assertEqual(path.read_bytes(), b"existing checkpoint")
             self.assertFalse(path.with_suffix(".pt.tmp").exists())
@@ -92,6 +88,43 @@ class GcObjOnlyTests(unittest.TestCase):
             self.assertGreater(result["bytes"], 0)
             self.assertEqual(len(result["sha256"]), 64)
             self.assertEqual(list(directory.iterdir()), [])
+
+    def test_checkpoint_write_preflight_failure_stops_training_stage(self) -> None:
+        from boost.perception.policy_learning import v3_stages
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "gc_obj"
+            marker_root = Path(temporary) / "markers"
+            with patch.object(v3_stages, "stage_start", return_value=(0.0, "input", "config", None)), \
+                    patch.object(v3_stages, "_head_tokens_path", return_value=Path(temporary) / "tokens.npy"), \
+                    patch.object(v3_stages, "_checkpoint_write_preflight",
+                                 side_effect=PolicyLearningError("probe write failed")), \
+                    patch("torch.cuda.is_available") as cuda_available:
+                with self.assertRaisesRegex(PolicyLearningError, "probe write failed"):
+                    v3_stages._train_v3("gc", label_dir=Path(temporary) / "labels",
+                                        output_dir=output, stage_name="gc_obj",
+                                        marker_root=marker_root)
+                cuda_available.assert_not_called()
+
+    def test_fake_short_training_saves_each_checkpoint_at_its_step(self) -> None:
+        from boost.perception.policy_learning import v3_stages
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "gc_obj"
+            output.mkdir()
+            with patch.object(v3_stages, "FLOW_CHECKPOINTS", (2, 4)):
+                for completed in range(1, 5):
+                    state = {"pool": {"step": torch.tensor([completed])}}
+                    digest = v3_stages._save_checkpoint_at_step("gc_obj", output, completed, state)
+                    checkpoint = output / f"ema_{completed}.pt"
+                    if completed in (2, 4):
+                        self.assertTrue(checkpoint.is_file())
+                        self.assertEqual(len(digest), 64)
+                        saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
+                        self.assertTrue(torch.equal(saved["pool"]["step"], state["pool"]["step"]))
+                    else:
+                        self.assertIsNone(digest)
+                        self.assertFalse(checkpoint.exists())
 
     def test_gc_only_bundle_is_accepted_without_bc_checkpoints(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

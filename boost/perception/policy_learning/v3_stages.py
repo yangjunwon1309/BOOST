@@ -23,8 +23,7 @@ from .common import PolicyLearningError, read_json, sha256_file, sha256_json
 from .flow_model import ConditionalFlowVectorField, flow_sample
 from .ik import G1Dex1Model
 from .training import (FLOW_BATCH, FLOW_CHECKPOINTS, FLOW_STEPS, _checkpoint_write_preflight,
-                       _ema_decay, _learning_rate, _write_checkpoint_once,
-                       _write_checkpoint_verified)
+                       _ema_decay, _learning_rate, _write_checkpoint_once)
 from .v2_absolute import absolute_pose_errors, matrix_to_rotation6, percentile_summary, transform_from_absolute
 from .v2_dataset import NORM_PATH as V2_NORM, ROWS_PATH as V2_ROWS
 from .v2_labels_abs_fullE import (
@@ -765,11 +764,21 @@ def _load_base_model(*, device: torch.device = DEVICE):
     return model
 
 
+def _save_checkpoint_at_step(stage: str, output_dir: Path, step: int,
+                             checkpoint_state: dict[str, dict[str, torch.Tensor]]) -> str | None:
+    if step not in FLOW_CHECKPOINTS:
+        return None
+    path = output_dir / f"ema_{step}.pt"
+    digest = _write_checkpoint_once(path, checkpoint_state)
+    print(f"{stage} checkpoint step={step} path={path} bytes={path.stat().st_size} "
+          f"sha256={digest} readback=pass", flush=True)
+    return digest
+
+
 def _train_v3(policy: str, *, label_dir: Path | None = None,
               output_dir: Path | None = None, stage_name: str | None = None,
               label_done_marker: Path | None = None,
-              marker_root: Path | None = None,
-              checkpoint_write_each: bool = False) -> dict:
+              marker_root: Path | None = None) -> dict:
     if policy not in ("bc", "gc"):
         raise PolicyLearningError(f"unknown v3 policy {policy}")
     custom_stage = stage_name is not None or output_dir is not None or marker_root is not None
@@ -789,8 +798,6 @@ def _train_v3(policy: str, *, label_dir: Path | None = None,
               "head_input": "cached Theia-base tokens (full view)",
               "augmentation": "token-grid affine crop s~U(0.85,1), uniform offset, bilinear, border",
               "flow": "same as v2; EMA applies to pool and flow"}
-    if checkpoint_write_each:
-        config["checkpoint_write_each"] = "save immediately and verify by reloading each checkpoint"
     if custom_stage:
         config["output_dir"] = str(output_dir)
         config["marker_root"] = str(marker_root)
@@ -799,12 +806,11 @@ def _train_v3(policy: str, *, label_dir: Path | None = None,
                                                        marker_root=marker_root)
     if done is not None:
         return {"stage": stage, "skipped": True, **done["result"]}
+    checkpoint_preflight = _checkpoint_write_preflight(output_dir)
+    print(f"{stage} checkpoint_write_test=pass path={output_dir / '.write_test.pt'} "
+          f"bytes={checkpoint_preflight['bytes']} sha256={checkpoint_preflight['sha256']}", flush=True)
     if not torch.cuda.is_available():
         raise PolicyLearningError("v3 flow training requires CUDA")
-    checkpoint_preflight = None
-    if checkpoint_write_each:
-        checkpoint_preflight = _checkpoint_write_preflight(output_dir.parent)
-        output_dir.mkdir(parents=True, exist_ok=False)
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
     torch.manual_seed(0)
@@ -825,7 +831,9 @@ def _train_v3(policy: str, *, label_dir: Path | None = None,
     cmd_norm = _load_npz(CMD_MEAN_STD)
     row_frame = np.load(HEAD_ROW_FRAME, mmap_mode="r", allow_pickle=False)
     token_store, token_storage_mode, token_storage_info = _preload_head_tokens(token_path, device)
-    print(f"{stage} token_storage={token_storage_mode} bytes={token_storage_info['token_bytes']} "
+    print(f"{stage} token_storage={token_storage_mode} token_bytes={token_storage_info['token_bytes']} "
+          f"mem_available_bytes={token_storage_info['mem_available_bytes_before']} "
+          f"fallback_reason={token_storage_info.get('fallback_reason', 'none')} "
           f"load_seconds={token_storage_info['load_seconds']:.2f}", flush=True)
     if len(row_frame) != len(rows["states"]) or np.max(row_frame, initial=-1) >= token_store.shape[0]:
         raise PolicyLearningError("row_frame contains an invalid head token frame index")
@@ -859,7 +867,6 @@ def _train_v3(policy: str, *, label_dir: Path | None = None,
     if count == 0:
         raise PolicyLearningError(f"{policy} v3 training has no valid rows")
     loss_curve = []
-    checkpoints = {}
     checkpoint_hashes = {}
     sampled_map = torch.zeros((), dtype=torch.long, device=device)
     sampled_rows = 0
@@ -953,18 +960,9 @@ def _train_v3(policy: str, *, label_dir: Path | None = None,
                 "pool": {name: value.detach().cpu().clone() for name, value in ema_pool.items()},
                 "flow": {name: value.detach().cpu().clone() for name, value in ema_flow.items()},
             }
-            if checkpoint_write_each:
-                checkpoint_path = output_dir / f"ema_{completed}.pt"
-                checkpoint_hashes[str(completed)] = _write_checkpoint_verified(checkpoint_path, checkpoint_state)
-                del checkpoint_state
-            else:
-                checkpoints[completed] = checkpoint_state
-    if not checkpoint_write_each:
-        output_dir.mkdir(parents=True, exist_ok=False)
-        checkpoint_hashes = {
-            str(step): _write_checkpoint_once(output_dir / f"ema_{step}.pt", checkpoints[step])
-            for step in FLOW_CHECKPOINTS
-        }
+            checkpoint_hashes[str(completed)] = _save_checkpoint_at_step(
+                stage, output_dir, completed, checkpoint_state)
+            del checkpoint_state
     summary = {
         "stage": stage, "policy": policy, "training_rows": int(count), "condition_dim": 220 if policy == "bc" else 228,
         "action_dim": 50, "steps": FLOW_STEPS, "loss_and_timing": loss_curve,
@@ -975,8 +973,7 @@ def _train_v3(policy: str, *, label_dir: Path | None = None,
         "token_storage": token_storage_info,
         "config": config,
     }
-    if checkpoint_write_each:
-        summary["checkpoint_write_preflight"] = checkpoint_preflight
+    summary["checkpoint_write_preflight"] = checkpoint_preflight
     json_once(output_dir / "summary.json", summary)
     if token_copy_event is not None:
         token_copy_event.synchronize()

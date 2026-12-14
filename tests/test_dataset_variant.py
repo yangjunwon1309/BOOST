@@ -71,7 +71,7 @@ assert BUNDLE_ROOT == gray_bundle_root()
 assert report_path("boost_gray_v3.md") == Path("/home/yjw/BOOST/docs/reports/gray_combined/boost_gray_v3.md")
 assert REPORT_PATH == report_path("boost_gray_v3.md")
 assert HEAD_TOKENS_FALLBACK == ANALYSIS_ROOT / "v3_head_tokens/tokens.npy"
-assert GC_OBJ_ROOT == ANALYSIS_ROOT / "policy_v3_gc_obj/gc_obj"
+assert GC_OBJ_ROOT == DERIVED_ROOT / "policy_v3/gc_obj"
 '''
         result = _run(code, variant="combined")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

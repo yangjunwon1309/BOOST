@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import errno
 import math
 import os
 import time
@@ -64,25 +63,30 @@ def _ema_decay(step: int) -> float:
 
 def _write_checkpoint_once(path: Path, state: dict[str, torch.Tensor]) -> str:
     temporary = path.with_suffix(path.suffix + ".tmp")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        raise PolicyLearningError(f"refusing to overwrite checkpoint: {path}")
     if temporary.exists():
         raise PolicyLearningError(f"stale checkpoint temporary exists: {temporary}")
-    torch.save(state, temporary)
     try:
-        os.link(temporary, path)
-    except FileExistsError as exc:
-        raise PolicyLearningError(f"refusing to overwrite checkpoint: {path}") from exc
-    except OSError as exc:
-        # exFAT does not support hard links. The temporary file is a sibling,
-        # so rename remains an atomic same-filesystem publish operation.
-        unsupported_link = {errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP}
-        if exc.errno not in unsupported_link:
-            raise
         if path.exists():
-            raise PolicyLearningError(f"refusing to overwrite checkpoint: {path}") from exc
+            raise PolicyLearningError(f"refusing to overwrite checkpoint: {path}")
+        with temporary.open("xb") as stream:
+            torch.save(state, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists():
+            raise PolicyLearningError(f"refusing to overwrite checkpoint: {path}")
         os.replace(temporary, path)
+        try:
+            saved = torch.load(path, map_location="cpu", weights_only=True)
+        except Exception as exc:
+            raise PolicyLearningError(f"checkpoint read-back failed: {path}") from exc
+        if not _checkpoint_trees_equal(state, saved):
+            raise PolicyLearningError(f"checkpoint read-back differs from saved state: {path}")
+        return sha256_file(path)
     finally:
         temporary.unlink(missing_ok=True)
-    return sha256_file(path)
 
 
 def _checkpoint_trees_equal(expected, actual) -> bool:
@@ -95,26 +99,15 @@ def _checkpoint_trees_equal(expected, actual) -> bool:
     return expected == actual
 
 
-def _write_checkpoint_verified(path: Path, state: dict[str, torch.Tensor]) -> str:
-    digest = _write_checkpoint_once(path, state)
-    try:
-        saved = torch.load(path, map_location="cpu", weights_only=True)
-    except Exception as exc:
-        raise PolicyLearningError(f"checkpoint read-back failed: {path}") from exc
-    if not _checkpoint_trees_equal(state, saved):
-        raise PolicyLearningError(f"checkpoint read-back differs from saved state: {path}")
-    return digest
-
-
 def _checkpoint_write_preflight(directory: Path) -> dict:
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    probe = directory / f".checkpoint_write_probe_{os.getpid()}_{time.time_ns()}.pt"
+    probe = directory / ".write_test.pt"
     if probe.exists() or probe.with_suffix(probe.suffix + ".tmp").exists():
         raise PolicyLearningError(f"checkpoint preflight path already exists: {probe}")
     state = {"probe": torch.tensor([1.0, -1.0], dtype=torch.float32)}
     try:
-        digest = _write_checkpoint_verified(probe, state)
+        digest = _write_checkpoint_once(probe, state)
         return {"passed": True, "bytes": probe.stat().st_size, "sha256": digest}
     finally:
         probe.unlink(missing_ok=True)

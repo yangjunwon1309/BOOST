@@ -471,7 +471,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         **{kind: recovery.support.evaluate(align, q_s, kind) for kind in ("hold", "approach")}}
 
             guard_capture = GraspGuardCapture(log_dir / "guard_frames", guard_view, log)
-            stack.callback(guard_capture.update, (), 0, flush=True)
+            stack.callback(guard_capture.update, (), flush=True)
         readout_every = int(args.readout_every) if readout_engine is not None else 0
         readout_slow_count = 0
         next_readout_ns = 0
@@ -903,7 +903,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         elif event["type"] == "grasp_guard_back":
                             print(f"[GUARD] BACK {event.get('decision_index', 'none')} "
                                   f"approach={event.get('approach_support')} T={event.get('duration_s')}", flush=True)
-                    guard_capture.update(history, time.monotonic_ns())
+                    guard_capture.update(history)
             if now - last_status >= 1_000_000_000:
                 print(f"[{inference.policy.upper()}] decisions={attempts} session={session or '-'} "
                       f"status={latest_error or 'observing'}{dex1_summary if feedback and not latest_error else ''}",

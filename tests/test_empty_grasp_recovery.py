@@ -192,7 +192,7 @@ def test_capture_fills_delayed_view_and_saves_closest_held_pair(recovery, tmp_pa
     start(recovery)
     event = finish_close(recovery, 3.61)
     capture.add("0123456789", event)
-    capture.update((), event["obs_ns"])
+    capture.update(())
     assert not records and recovery.state == "RUN"
 
     def observation(ns):
@@ -200,12 +200,12 @@ def test_capture_fills_delayed_view_and_saves_closest_held_pair(recovery, tmp_pa
                   SimpleNamespace(bgr=np.zeros((48, 24, 3), dtype=np.uint8))]
         return (ns, None, None, None, frames, [0., 0.], None, None)
 
-    stamp = event["obs_ns"] + 20_000_000
-    capture.update([observation(stamp)], stamp)
+    stamp = event["obs_ns"] + 550_000_000
+    capture.update([observation(stamp)])
     close_to_target = event["obs_ns"] + 980_000_000
-    capture.update([observation(close_to_target)], close_to_target)
+    capture.update([observation(close_to_target)])
     past_target = event["obs_ns"] + 1_030_000_000
-    capture.update([observation(past_target)], past_target)
+    capture.update([observation(past_target)])
     assert len(records) == 1
     assert records[0]["view"]["hold"]["d_min"] == .5
     assert records[0]["guard_frame_ns"] == {"classify": stamp, "held1s": close_to_target}

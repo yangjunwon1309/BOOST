@@ -4,7 +4,6 @@ import cv2
 
 
 HELD_OFFSET_NS = 1_000_000_000
-CAPTURE_TOLERANCE_NS = 400_000_000
 
 
 class GraspGuardCapture:
@@ -30,7 +29,8 @@ class GraspGuardCapture:
                     raise OSError(f"could not write {path}")
                 paths[name] = str(path)
         except (OSError, cv2.error) as exc:
-            print(f"[GUARD] frame save warning for {prefix}: {exc}", flush=True)
+            message = " ".join(str(exc).split())
+            print(f"[GUARD] frame save warning for {prefix}: {message}", flush=True)
         event["guard_frames"][kind] = paths
 
     def _finish(self, event):
@@ -43,7 +43,7 @@ class GraspGuardCapture:
               f"(retry {event['retries_used']}/{limit if limit is not None else 'unlimited'}) "
               f"| view {view_text} (diagnostic)", flush=True)
 
-    def update(self, history, now_ns, *, flush=False):
+    def update(self, history, *, flush=False):
         if not self.pending:
             return
         pairs = sorted(((obs - int(max(ages) * 1e6), frames)
@@ -53,26 +53,25 @@ class GraspGuardCapture:
         waiting = []
         for event in self.pending:
             settle_ns = event["settle_ns"]
-            classify_deadline = settle_ns + CAPTURE_TOLERANCE_NS
             saved = event["guard_frames"]
             if "classify" not in saved:
-                pair = next((pair for pair in pairs if event["view_floor_ns"] <= pair[0] <= classify_deadline), None)
+                pair = next((pair for pair in pairs if event["view_floor_ns"] <= pair[0]), None)
                 if pair is not None:
                     self._save(event, "classify", pair)
                     try:
                         event["view"] = self.read_view(pair[1], event["q_s"], pair[0])
                     except Exception as exc:
                         print(f"[GUARD] view warning for d{event['decision_index']}: {exc}", flush=True)
-                elif now_ns >= classify_deadline or flush:
+                elif flush:
                     saved["classify"] = {}
             if event["held"] and "held1s" not in saved:
                 target = settle_ns + HELD_OFFSET_NS
-                candidates = [pair for pair in pairs if abs(pair[0] - target) <= CAPTURE_TOLERANCE_NS]
+                candidates = [pair for pair in pairs if pair[0] >= settle_ns]
                 best = event.pop("held_candidate", None)
                 if best is not None:
                     candidates.append(best)
                 best = min(candidates, key=lambda pair: abs(pair[0] - target), default=None)
-                if flush or now_ns >= target + CAPTURE_TOLERANCE_NS or any(p[0] >= target for p in candidates):
+                if flush or any(pair[0] >= target for pair in candidates):
                     if best is not None:
                         self._save(event, "held1s", best)
                     else:

@@ -29,6 +29,7 @@ from boost.io.teleimager_config import load_teleimager_config
 from boost.perception.image_graph_theia_t.embedding import _forward_batch, _prepare_image, _read_image_index, _safe_image_path
 from boost.perception.policy_learning.gc_v2_inference import PolicyInference
 from boost.perception.policy_learning.chunk_executor import ChunkExecutor, EXECUTOR_MODES, TrackTuning
+from boost.perception.policy_learning.chunk_select import select_continuous
 from boost.perception.policy_learning.decision_readout import DecisionReadout
 from boost.perception.policy_learning.gray_real_bundle import verify_bundle
 from boost.perception.policy_learning.gray_real_bundle_v3 import verify_bundle as verify_bundle_v3
@@ -346,15 +347,34 @@ def readout_pooled_pair(frames, rotation, encoder):
     return _forward_batch(encoder, [head_tiny, wrist_tiny])
 
 
+def predict_continuous_chunk(inference, state, previous, valid, select_input, noise):
+    eps, prev, source_ns, pad_offset = select_input
+    initial = np.concatenate((np.zeros((1, 50), dtype=np.float32), noise * eps))
+    condition = np.repeat(state[None], len(initial), axis=0)
+
+    started = time.perf_counter()
+    batch = inference.sample_v3(condition, previous, valid, initial=initial)
+    zero_chunk, samples = batch[0], batch[1:]
+    prev_chunk, dt_s = (None, 0.) if prev is None else (prev[0], (source_ns - prev[1]) / 1e9)
+    info = select_continuous(samples, zero_chunk, prev_chunk, dt_s, pad_offset)
+    info["select_ms"] = (time.perf_counter() - started) * 1000.
+    index = info["index"]
+    info["J_sel_mm"] = info["score_mm"][index] if info["mode"] == "continuity" else None
+    info["score_mm"] = [round(score, 3) for score in info["score_mm"]]
+    info["zero_chunk"] = zero_chunk.tolist()
+    return samples[index], info
+
+
 class LivePolicyVision:
-    def __init__(self, inference, rotation, preview_path):
+    def __init__(self, inference, rotation, preview_path, chunk_select_noise=1.0):
         self.inference = inference
         self.rotation = rotation
         self.preview_path = preview_path
+        self.chunk_select_noise = chunk_select_noise
         self.key = None
         self.encoded = None
 
-    def predict(self, frames, measured, previous, valid, vision_epoch, readout_engine=None):
+    def predict(self, frames, measured, previous, valid, vision_epoch, readout_engine=None, select_input=None):
         started = time.monotonic_ns()
         key = (vision_epoch, tuple((frame.sequence, frame.capture_monotonic_time_ns) for frame in frames))
         if key != self.key:
@@ -382,7 +402,13 @@ class LivePolicyVision:
             self.key = key
         encode_ms = (time.monotonic_ns() - started) / 1e6
         state = self.inference.state(self.encoded, measured)
-        action = self.inference.predict(state, previous, valid)
+        select_info = None
+        if select_input is None:
+            action = self.inference.predict(state, previous, valid)
+        else:
+            action, select_info = predict_continuous_chunk(
+                self.inference, state, previous, valid, select_input, self.chunk_select_noise,
+            )
         pooled = align = error = None
         readout_prep_ms = 0.
         if readout_engine is not None:
@@ -393,7 +419,7 @@ class LivePolicyVision:
             except Exception as exc:
                 error = str(exc)
             readout_prep_ms = (time.perf_counter() - started) * 1000.
-        return state, action, encode_ms, pooled, align, error, readout_prep_ms
+        return state, action, encode_ms, pooled, align, error, readout_prep_ms, select_info
 
 
 def policy_history(kin, history, history_floor, gc, ee, applied_grip):
@@ -647,7 +673,9 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         else:
             inference.encode([np.zeros((224, 224, 3), np.uint8)] * 2)
             inference.predict(np.zeros(156, np.float32), np.zeros(7, np.float32), False)
-        vision = LivePolicyVision(inference, args.head_rotation, log_dir / "policy_input_head_right_wrist.png")
+        vision = LivePolicyVision(inference, args.head_rotation, log_dir / "policy_input_head_right_wrist.png",
+                                  args.chunk_select_noise)
+        select_rng = np.random.default_rng(args.chunk_select_seed) if args.chunk_select == "continuity" else None
         worker = stack.enter_context(ThreadPoolExecutor(max_workers=1)) if fast_track else None
         flow_job = None
         readout_job = None
@@ -705,6 +733,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         readout_slow_count = 0
         next_readout_ns = 0
         executor = None
+        active_chunk_ns = None
         active_decision_index = None
         recovery_session = None
         rate_ns = time.monotonic_ns()
@@ -753,6 +782,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                 smoothing.approaching = session is None or not feedback["grip"][1]
                 next_decision_ns = 0
                 executor = None
+                active_chunk_ns = None
                 policy_epoch += 1
                 last_track_sequence = None
             if recovery is not None:
@@ -847,6 +877,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     recovery_command = recovery.step(guard_sample, pad_error_mm=pad_error)
                     if recovery.resume_ns != resume_before:
                         executor = None
+                        active_chunk_ns = None
                         smoothing.approaching = True
                         policy_epoch += 1
                         vision_epoch += 1
@@ -867,6 +898,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                        and (not session or obs >= session_began_ns))
                 flow_source_ns = obs
                 pooled_pair = align_feature = readout_error = None
+                select_fields = {}
                 readout_prep_ms = 0.
                 if fast_track:
                     due = False
@@ -876,7 +908,10 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         if job_epoch == policy_epoch and flow_allowed and not proprio_only:
                             flow_source_ns, _, _, _, flow_frames, flow_ages, flow_skew, _ = job_vision
                             check_collector_age(now, flow_source_ns, raw)
-                            state, action, encode_ms, pooled_pair, align_feature, readout_error, readout_prep_ms = future.result()
+                            (state, action, encode_ms, pooled_pair, align_feature, readout_error,
+                             readout_prep_ms, select_info) = future.result()
+                            if select_info is not None:
+                                select_fields = {"chunk_select": select_info}
                             due = True
                     if (not due and flow_job is None and flow_allowed and not proprio_only
                             and history[-1][0] >= max(next_decision_ns, session_began_ns,
@@ -889,10 +924,18 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                             history_floor = max(history_floor, recovery.resume_ns)
                         previous, valid = policy_history(kin, history, history_floor, gc, source_ee, source_grip)
                         need_readout = recovery_enabled or (readout_every > 0 and source_ns >= next_readout_ns)
+                        select_input = None
+                        if select_rng is not None:
+                            eps = select_rng.standard_normal((args.chunk_select_n, 50)).astype(np.float32)
+                            prev = None
+                            if executor is not None and executor.chunk is not None:
+                                prev = executor.chunk.copy(), active_chunk_ns
+                            select_input = eps, prev, source_ns, args.pad_offset
                         future = worker.submit(
                             vision.predict, source_frames, proprio(source_robot, source_hand, source_ee),
                             previous, valid, vision_epoch,
                             readout_engine if need_readout and not drag_wait else None,
+                            select_input,
                         )
                         flow_job = future, policy_epoch, history[-1], previous, valid
                         next_decision_ns = source_ns + decision_period_ns - 2_000_000
@@ -942,11 +985,12 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                                      "ik_failed": executor.replan_status == "ik_failed",
                                      "skipped_ks": executor.skipped_ks, "retained_executor_k": executor.k,
                                      "vision_obs_ns": flow_source_ns, "g1_q": robot.q.tolist(),
-                                     "chunk": action.tolist()})
+                                     "chunk": action.tolist(), **select_fields})
                                 attempts += 1
                                 if args.max_decisions and attempts >= args.max_decisions:
                                     return
                                 continue
+                            active_chunk_ns = flow_source_ns
                             active_decision_index = attempts
                     solution = None
                     if selected is not None:
@@ -1010,6 +1054,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     decision_record = {
                         "type": "decision" if due else "executor_tick",
                         "decision_index": attempts if due else active_decision_index,
+                        **(select_fields if due else {}),
                         **({"vision_obs_ns": flow_source_ns} if fast_track and due else {}),
                         **({"published": False, "guard_state": recovery.state} if recovery_enabled else {}),
                         "obs_ns": obs, "session": session, "policy": inference.policy,
@@ -1154,6 +1199,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     recovery.stop(now, str(exc))
                     send(publisher, {"session": session, "fault": recovery.fault})
                 executor = None
+                active_chunk_ns = None
                 ready_until_ns = 0
                 if raw:
                     guard_fault = recovery.fault if session and recovery is not None else None
@@ -1170,6 +1216,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     recovery.stop(now, str(exc))
                     send(publisher, {"session": session, "fault": recovery.fault})
                 executor = None
+                active_chunk_ns = None
                 ready_until_ns = 0
                 if raw:
                     guard_fault = recovery.fault if session and recovery is not None else None
@@ -1545,7 +1592,31 @@ def run_readout_selftest(args, inference, readout: DecisionReadout) -> dict:
     return summary
 
 
-def main():
+def check_chunk_selection(args, inference, state):
+    rng = np.random.default_rng(args.chunk_select_seed)
+    previous = np.zeros(7, dtype=np.float32)
+
+    def sample(prev, source_ns):
+        eps = rng.standard_normal((args.chunk_select_n, 50)).astype(np.float32)
+        return predict_continuous_chunk(inference, state, previous, False,
+                                        (eps, prev, source_ns, args.pad_offset), args.chunk_select_noise)
+
+    first, first_info = sample(None, 0)
+    prev = first, 0
+    second, second_info = sample(prev, 160_000_000)
+    batch_shape = (args.chunk_select_n + 1, *first.shape)
+    for chunk, info, mode in ((first, first_info, "first"), (second, second_info, "continuity")):
+        finite = bool(np.isfinite(chunk).all())
+        if chunk.shape != (5, 10) or not finite or info["mode"] != mode:
+            raise ValueError("chunk selection artifact check failed")
+        print(f"[chunk-select] batch={batch_shape}, output={chunk.shape}, finite={finite}, mode={info['mode']}, "
+              f"overlap_k={info['overlap_k']}")
+    timings = [sample(prev, 160_000_000)[1]["select_ms"] for _ in range(100)]
+    p50, p95 = np.percentile(timings, [50, 95])
+    print(f"[chunk-select] 100 batches and selections: p50={p50:.3f} ms, p95={p95:.3f} ms")
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", choices=("gc", "bc", "gc_abs", "bc_v3", "gc_v3"), default="gc")
     parser.add_argument("--dataset", choices=("orange", "gray"), default="orange")
@@ -1570,6 +1641,14 @@ def main():
                         help="GC v3 raw track waypoint check rate (default: 50)")
     parser.add_argument("--flow-hz", type=float, choices=tuple(RAW_GC_TRACK_FLOW_TICKS),
                         help=f"GC v3 raw track chunk inference rate (default: {RAW_GC_TRACK_FLOW_HZ:g}; 8.33 is 120 ms)")
+    parser.add_argument("--chunk-select", choices=("off", "continuity"), default="off",
+                        help="Select the sampled GC chunk that continues the accepted chunk")
+    parser.add_argument("--chunk-select-n", type=int, default=16,
+                        help="Number of Gaussian samples for chunk selection (default: 16)")
+    parser.add_argument("--chunk-select-noise", type=float, default=1.0,
+                        help="Scale of the Gaussian initial Flow noise (default: 1.0)")
+    parser.add_argument("--chunk-select-seed", type=int, default=0,
+                        help="Random seed for the chunk selection samples (default: 0)")
     parser.add_argument("--reach-mm", type=float, default=None,
                         help="Waypoint reach distance in mm (default: 17 at 50 Hz raw track, otherwise 15)")
     parser.add_argument("--empty-grasp-recovery", action="store_true",
@@ -1603,7 +1682,7 @@ def main():
     offline = parser.add_mutually_exclusive_group()
     offline.add_argument("--check-artifacts", action="store_true", help="Load and run the checkpoint without live subscriptions")
     offline.add_argument("--verify-recorded", type=Path, help="Recompute archived observations listed in identity.json")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if (args.executor is not None or args.reach_mm is not None) and args.policy not in ("bc_v3", "gc_v3"):
         parser.error("--executor and --reach-mm require bc_v3 or gc_v3")
     args.executor = args.executor or "wp0"
@@ -1611,6 +1690,16 @@ def main():
             and (args.policy, args.executor, args.motion_profile) != RAW_GC_TRACK):
         parser.error("--track-hz and --flow-hz require --policy gc_v3 --executor track --motion-profile raw")
     poll_ns = waypoint_poll_ns(args.policy, args.executor, args.motion_profile, args.track_hz)
+    if args.chunk_select == "continuity" and (
+        (args.policy, args.executor, args.motion_profile) != RAW_GC_TRACK or poll_ns != FAST_TRACK_TICK_NS
+    ):
+        parser.error("--chunk-select continuity requires --policy gc_v3 --executor track --motion-profile raw at 50 Hz")
+    if args.chunk_select_n < 1:
+        parser.error("--chunk-select-n must be positive")
+    if not np.isfinite(args.chunk_select_noise) or args.chunk_select_noise < 0:
+        parser.error("--chunk-select-noise must be finite and non-negative")
+    if args.chunk_select_seed < 0:
+        parser.error("--chunk-select-seed must be non-negative")
     if args.reach_mm is None:
         args.reach_mm = FAST_TRACK_REACH_MM if poll_ns == FAST_TRACK_TICK_NS else 15.
     if not np.isfinite(args.reach_mm) or args.reach_mm <= 0:
@@ -1664,6 +1753,13 @@ def main():
         parser.error("set --head-rotation 0 for already upright TIM2 or 180 for the original orientation")
     if args.publish and (offline_mode or args.max_decisions):
         parser.error("--publish is for continuous live operation")
+    return args
+
+
+def main():
+    args = parse_args()
+    poll_ns = waypoint_poll_ns(args.policy, args.executor, args.motion_profile, args.track_hz)
+    offline_mode = args.check_artifacts or args.verify_recorded is not None or args.readout_selftest
     cfg = load_config(args.config, args.motion_profile)
     if args.dataset == "gray" and args.policy in ("bc_v3", "gc_v3"):
         args.grip_threshold = verify_bundle_v3(args.input)
@@ -1731,6 +1827,8 @@ def main():
         "executor": args.executor, "reach_mm": args.reach_mm,
         "flow_hz": policy_flow_hz(args.policy, args.executor, args.motion_profile, args.flow_hz),
         "waypoint_poll_hz": 1e9 / poll_ns,
+        "chunk_select": ({"mode": args.chunk_select, "n": args.chunk_select_n, "noise": args.chunk_select_noise,
+                          "seed": args.chunk_select_seed} if args.chunk_select == "continuity" else {"mode": "off"}),
         "track_tuning": asdict(TrackTuning(args.grip_threshold)) if poll_ns == FAST_TRACK_TICK_NS else None,
         "checkpoint": str(inference.checkpoint), "hashes": inference.hashes, "config": cfg,
         "head_rotation": args.head_rotation, "publish": args.publish, "calib_mode": "raw",
@@ -1751,11 +1849,14 @@ def main():
     if args.check_artifacts:
         if inference.is_v3:
             features = inference.encode_v3(np.zeros((192, 256, 3), np.uint8), np.zeros((224, 224, 3), np.uint8))
-            result = inference.predict(inference.state(features, np.zeros(28)), np.zeros(7), False)
+            state = inference.state(features, np.zeros(28))
+            result = inference.predict(state, np.zeros(7), False)
         else:
             features = inference.encode([np.zeros((224, 224, 3), np.uint8)] * 2)
             result = inference.predict(inference.state(features, np.zeros(28)), np.zeros(7), False)
         print(f"[{args.policy.upper()}] features={features.shape}, output={result.shape}, finite={np.isfinite(result).all()}")
+        if args.chunk_select == "continuity":
+            check_chunk_selection(args, inference, state)
         return
     with (log_dir / "decisions.jsonl").open("w", buffering=1) as out:
         log_lock = threading.Lock()

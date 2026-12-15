@@ -11,7 +11,8 @@ from boost.teleop.path_streaming.empty_grasp_recovery import HoldBand, RecoveryC
 
 
 @pytest.mark.parametrize(("preemption", "flow_hz"), [(None, None), (None, 5.), (None, 8.33), ("session", None),
-                                                      ("grasp", None), ("ik", None), ("drag", None)])
+                                                      ("grasp", None), ("ik", None), ("drag", None),
+                                                      ("selection", None), ("selection_ik", None)])
 def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, preemption, flow_hz):
     frames = [SimpleNamespace(sequence=1, capture_monotonic_time_ns=1, bgr=None)] * 2
     blocked = threading.Event()
@@ -24,6 +25,8 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
     guard_fault = None
     began_test = time.monotonic()
     lpf_enabled = preemption in ("grasp", "drag") or flow_hz == 5.
+    continuity = preemption in ("selection", "selection_ik")
+    snapshots, selected_samples, executor_chunks = [], [], []
 
     def robot(x=0.):
         q = np.zeros(29)
@@ -56,13 +59,27 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
         def __init__(self, *_):
             pass
 
-        def predict(self, *_):
+        def predict(self, *inputs):
             nonlocal calls
             calls += 1
+            if continuity:
+                select_input = inputs[-1]
+                snapshots.append(select_input)
+                batch = np.tile([0., 0., 0., 1., 0., 0., 0., 1., 0., 5.4], (3, 5, 1))
+                batch[:, :, 0] = np.arange(5) * .02 + np.array([0., .005, .035])[:, None]
+                if preemption == "selection_ik" and calls == 2:
+                    batch[:, :, 0] += .25
+                inference = SimpleNamespace(sample_v3=lambda *_, **__: batch)
+                state = np.zeros(220)
+                action, info = source.predict_continuous_chunk(
+                    inference, state, np.zeros(7), False, select_input, 1.,
+                )
+                selected_samples.append(batch[1 + info["index"]].copy())
+                return state, action, 0., None, None, None, 0., info
             if preemption == "drag":
                 chunk = np.tile([0., 0., 0., 1., 0., 0., 0., 1., 0., .62], (5, 1))
                 chunk[:, 0] = np.arange(5) * .015
-                return np.zeros(156), chunk, 0., None, None, None, 0.
+                return np.zeros(156), chunk, 0., None, None, None, 0., None
             if calls == 2:
                 blocked.set()
                 assert release.wait(1.0), "control loop stopped polling during Flow"
@@ -72,7 +89,7 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
                 chunk[:, 0] += .12
             if preemption == "grasp":
                 chunk[2:, 9] = 0.
-            return np.zeros(156), chunk, 0., None, None, None, 0.
+            return np.zeros(156), chunk, 0., None, None, None, 0., None
 
     class Kin:
         def forward(self, q):
@@ -83,7 +100,7 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
         def ik_right_arm(self, q, goal):
             target = q[22:29].copy()
             target[0] = goal[0, 3]
-            failed = preemption == "ik" and target[0] > .12
+            failed = preemption in ("ik", "selection_ik") and target[0] > .12
             return SimpleNamespace(q_arm7=target, failed=failed, position_error_m=0., rotation_error_rad=0.)
 
     def receive(_):
@@ -101,6 +118,9 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
             session = "second"
             began = now
             release.set()
+        if preemption == "selection" and session == "first" and sum(r["type"] == "decision" for r in records) == 2:
+            session = "second"
+            began = now
         return {"session": session, "mode": "policy", "fault": None, "time_ns": now,
                 "episode_start_ns": began, "policy": "gc_v3", "grip": [False, sent_close],
                 "arm_lpf_override_supported": lpf_enabled}
@@ -138,13 +158,22 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
     monkeypatch.setattr(source, "socket_latest", Resource)
     monkeypatch.setattr(source, "receive", receive)
     monkeypatch.setattr(source, "send", send)
+    if continuity:
+        class ObservedExecutor(source.ChunkExecutor):
+            def new_plan(self, chunk, *args, **kwargs):
+                executor_chunks.append(chunk.copy())
+                return super().new_plan(chunk, *args, **kwargs)
+
+        monkeypatch.setattr(source, "ChunkExecutor", ObservedExecutor)
     args = SimpleNamespace(grasp_support=None, publish=True, relay_config=None, lcm_url=None, state_channel=None,
                            dds_interface=None, arm_smoothing_tau=.12 if preemption in ("grasp", "drag") else None,
                            approach_arm_smoothing_tau=.18 if lpf_enabled else None,
                            head_rotation=0, readout_every=0,
                            executor="track", pad_offset=np.zeros(3), reach_mm=17.,
-                           max_decisions=3 if preemption == "ik" else 2,
-                           grip_threshold=4.6, motion_profile="raw", track_hz=50, flow_hz=flow_hz)
+                           max_decisions=3 if preemption == "ik" or continuity else 2,
+                           grip_threshold=4.6, motion_profile="raw", track_hz=50, flow_hz=flow_hz,
+                           chunk_select="continuity" if continuity else "off", chunk_select_noise=1.,
+                           chunk_select_n=2, chunk_select_seed=4)
     model = SimpleNamespace(policy="gc_v3", checkpoint="mock", is_v3=True, encode_v3=lambda *_: None,
                             state=lambda *_: None, predict=lambda *_: None)
     cfg = source.load_config(source.CONFIG, "raw")
@@ -175,6 +204,32 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
     else:
         source.run_live(args, cfg, model, Kin(), None, records.append, tmp_path)
 
+    if continuity:
+        assert calls == 3
+        np.testing.assert_array_equal(executor_chunks, selected_samples)
+        expected_rng = np.random.default_rng(4)
+        for eps, _, _, _ in snapshots:
+            np.testing.assert_array_equal(eps, expected_rng.standard_normal((2, 50)).astype(np.float32))
+        assert snapshots[0][1] is None
+        previous_chunk, previous_ns = snapshots[1][1]
+        np.testing.assert_array_equal(previous_chunk, selected_samples[0])
+        assert previous_ns == snapshots[0][2]
+        logged = [r for r in records if r["type"] in {"decision", "executor_hold"}]
+        assert logged[0]["chunk_select"]["mode"] == "first"
+        assert logged[1]["chunk_select"]["mode"] == "continuity"
+        np.testing.assert_array_equal([r["chunk"] for r in logged], selected_samples)
+        if preemption == "selection":
+            assert [r["session"] for r in logged] == ["first", "first", "second"]
+            assert snapshots[2][1] is None and logged[2]["chunk_select"]["mode"] == "first"
+        else:
+            assert logged[1]["type"] == "executor_hold" and logged[1]["ik_failed"]
+            assert logged[2]["chunk_select"]["mode"] == "continuity"
+            assert logged[2]["chunk_select"]["dt_ms"] == 320
+            retained_chunk, retained_ns = snapshots[2][1]
+            np.testing.assert_array_equal(retained_chunk, selected_samples[0])
+            assert retained_ns == snapshots[0][2]
+        return
+
     if preemption == "drag":
         result = next(r for r in records if r["type"] == "grasp_guard_drag")
         assert result["accepted"] and result["retries_used"] == 0
@@ -186,6 +241,7 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
     assert blocked.is_set() and release.is_set()
     assert [p["sequence"] for p in packets] == list(range(1, len(packets) + 1))
     decisions = [r for r in records if r["type"] == "decision"]
+    assert all("chunk_select" not in r for r in records)
     if preemption == "grasp":
         assert calls == 2 and len(decisions) == 1
         assert guard_fault == "grasp_guard: close not delivered"

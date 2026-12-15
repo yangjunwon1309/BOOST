@@ -20,9 +20,11 @@ def main() -> int:
                                            "sim_views", "sim_tokens", "gc_align", "check_gc_align",
                                            "sim_views_v2", "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2",
                                            "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj",
-                                           "bundle_gc_obj", "readout_pack"))
+                                           "bundle_gc_obj", "readout_pack", "diag_chunk_tempo"))
     args = parser.parse_args()
-    from boost.perception.dataset_config import BOOST_DATASET
+    from boost.perception.dataset_config import BOOST_DATASET, GC_OBJ_ONLY
+    if GC_OBJ_ONLY and args.stage in ("gc_v3", "check_v3", "bundle_v3", "diag_ref"):
+        parser.error(f"stage {args.stage!r} is not enabled for the combined GC-obj campaign")
     if BOOST_DATASET == "gray" and args.stage in ("labels", "gc", "sim_eval"):
         parser.error(f"stage {args.stage!r} is not part of the gray absolute campaign")
     if BOOST_DATASET != "gray" and args.stage in ("labels_abs_fullE", "gc_abs_fullE", "fullE_check"):
@@ -32,7 +34,7 @@ def main() -> int:
                                                   "sim_views", "sim_tokens", "gc_align", "check_gc_align",
                                                   "sim_views_v2", "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2",
                                                   "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj",
-                                                  "bundle_gc_obj", "readout_pack"):
+                                                  "bundle_gc_obj", "readout_pack", "diag_chunk_tempo"):
         parser.error(f"stage {args.stage!r} is only available for BOOST_DATASET=gray")
     if args.stage == "state":
         from boost.perception.policy_learning.v2_dataset import run_v2_state
@@ -85,7 +87,8 @@ def main() -> int:
                         "head_tokens", "bc_v3", "gc_v3", "check_v3", "bundle_v3",
                         "sim_views", "sim_tokens", "gc_align", "check_gc_align",
                         "sim_views_v2", "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2",
-                        "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj", "bundle_gc_obj"):
+                        "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj", "bundle_gc_obj",
+                        "diag_chunk_tempo"):
         import os
         os.environ.setdefault("HF_HUB_CACHE", "/home/yjw/data/boost/models/theia-base_hf_cache")
         os.environ.setdefault("HF_MODULES_CACHE", "/home/yjw/data/boost/models/theia-base_hf_modules")
@@ -103,6 +106,9 @@ def main() -> int:
                 "check_v3": v3_stages.run_check_v3,
                 "bundle_v3": v3_stages.run_bundle_v3,
             }
+        elif args.stage == "diag_chunk_tempo":
+            from boost.perception.policy_learning.diag_chunk_tempo import run_diag_chunk_tempo
+            stage_functions = {"diag_chunk_tempo": run_diag_chunk_tempo}
         elif args.stage in ("sim_views", "sim_tokens", "gc_align", "check_gc_align",
                             "sim_views_v2", "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2"):
             from boost.perception.policy_learning import v3_gc_align

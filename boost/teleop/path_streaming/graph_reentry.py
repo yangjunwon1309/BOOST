@@ -247,15 +247,18 @@ class GraphReentry:
         if not len(neighbors):
             return None, {"reason": "no_q_nodes", "elapsed_ms": (time.perf_counter() - started) * 1000.}
         ranked = self.candidates(a, neighbors)
+        return self.solve_ranked(ranked, q29_now, T_hand_now, started)
+
+    def solve_ranked(self, ranked, q29_now, T_hand_now, started, *, timeout_s=PLAN_TIMEOUT_S):
         for candidate in ranked[:IK_LIMIT]:
-            if time.perf_counter() - started >= PLAN_TIMEOUT_S:
+            if timeout_s is not None and time.perf_counter() - started >= timeout_s:
                 return None, {"reason": "plan_timeout", "elapsed_ms": (time.perf_counter() - started) * 1000.}
             pose = self.target_pose(T_hand_now, candidate)
             solution = self.kin.ik_right_arm(q29_now, pose)
             q = solution.q_arm7
             if not solution.failed and np.all((self.lo <= q) & (q <= self.hi)):
                 elapsed = (time.perf_counter() - started) * 1000.
-                if elapsed >= PLAN_TIMEOUT_S * 1000.:
+                if timeout_s is not None and elapsed >= timeout_s * 1000.:
                     return None, {"reason": "plan_timeout", "elapsed_ms": elapsed}
                 return Plan(q, pose, candidate, tuple(ranked[:5]), elapsed), {"reason": "graph_target"}
         return None, {"reason": "ik_failed_all", "elapsed_ms": (time.perf_counter() - started) * 1000.}
@@ -273,15 +276,21 @@ def main():
     build.add_argument("--out", type=Path, required=True)
     offline = commands.add_parser("offline-check")
     offline.add_argument("--graph-pack", type=Path, required=True)
+    diagnose = commands.add_parser("reentry-diag")
+    diagnose.add_argument("--graph-pack", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "build-stability":
         started = time.perf_counter()
         built = build_stability(args.graph_pack, args.out)
         print(f"{'Saved' if built else 'Reused'} {args.out} in {time.perf_counter() - started:.2f} s")
-    else:
+    elif args.command == "offline-check":
         from .graph_reentry_offline import offline_check
 
         offline_check(args.graph_pack)
+    else:
+        from .graph_reentry_diag import run_diagnostics
+
+        run_diagnostics(args.graph_pack)
 
 
 if __name__ == "__main__":

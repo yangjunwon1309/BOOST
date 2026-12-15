@@ -377,7 +377,11 @@ def _label_l1_metrics(labels: dict[str, np.ndarray], rows: dict[str, np.ndarray]
         selected_phases = phases[valid_future] if source == "bc_goal" else phases
         phase_result[source] = {key: _phase_stats(np.asarray(value), selected_phases)
                                 for key, value in metrics.items() if key != "demo_below_10mm_count"}
-        phase_result[source]["demo_below_10mm_count"] = int(metrics["demo_below_10mm_count"])
+        if "demo_below_10mm_count" in metrics:
+            excluded_count = int(metrics["demo_below_10mm_count"])
+        else:
+            excluded_count = int(np.count_nonzero(np.isfinite(demo_length) & (demo_length < 10.0)))
+        phase_result[source]["demo_below_10mm_count"] = excluded_count
     plot_lengths = {source: {"length_mm": np.asarray(metrics["length_mm"], dtype=np.float64),
                              "phase": (phases[valid_future] if source == "bc_goal" else phases)}
                     for source, metrics in packed.items()}
@@ -1421,6 +1425,7 @@ def run_diag_chunk_tempo() -> dict:
                     "The first GPU-free unit run exposed an axis-indexing error in the interpolated jump helper; it was corrected to select valid waypoints within each chunk. The hand-computed regression test passes.",
                     "The runner environment has no pytest or matplotlib; tests use Python unittest and figures use the existing OpenCV runtime, without adding dependencies.",
                     "The first Part L attempt incorrectly required GC-obj translated goal tensors to equal the source GC goals. The check now requires only shared row/weight/energy/candidate arrays to match; a regression test covers translated goals.",
+                    "The second Part L attempt expected the same per-row metrics dictionary shape for label sources and computed labels. Label-source excluded-row counts now derive from the corresponding demo-chunk lengths.",
                 ],
                 "figures": [str(FIGURE_DIR / path.name) for path in figure_paths],
                 "hard_checks": {

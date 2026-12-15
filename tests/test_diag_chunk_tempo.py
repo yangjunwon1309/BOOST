@@ -1,7 +1,9 @@
 import numpy as np
 import unittest
 
+from boost.perception.policy_learning.common import PolicyLearningError
 from boost.perception.policy_learning.diag_chunk_tempo import (
+    _assert_shared_label_structure,
     _jump_values,
     _metrics_from_pads,
     _reversal_flags,
@@ -70,6 +72,19 @@ class DiagChunkTempoTests(unittest.TestCase):
                            np.zeros((2, 1, 49), dtype=np.float32))
         with self.assertRaisesRegex(ValueError, "non-finite"):
             _validate_initial(np.full((1, 1, 50), np.nan), 1, 1)
+
+    def test_gc_obj_may_translate_goals_but_preserves_shared_label_weights(self):
+        common = {
+            "row_index": np.asarray([3]), "weights": np.asarray([[1., 0.]]),
+            "energy": np.asarray([[0., np.inf]]), "candidate_ids": np.asarray([[5]]),
+            "map_weights": np.asarray([[1.]]), "map_slot": np.asarray([False]),
+        }
+        labels = common | {"goals": np.zeros((1, 2, 50), dtype=np.float32)}
+        labels_obj = common | {"goals": np.ones((1, 2, 50), dtype=np.float32)}
+        _assert_shared_label_structure(labels, labels_obj)
+        bad_obj = labels_obj | {"weights": np.asarray([[0., 1.]])}
+        with self.assertRaisesRegex(PolicyLearningError, "shared weights"):
+            _assert_shared_label_structure(labels, bad_obj)
 
 
 if __name__ == "__main__":

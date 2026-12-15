@@ -317,6 +317,20 @@ def _label_temperature_metrics(labels: dict[str, np.ndarray], rows: dict[str, np
             "row_count": int(len(row_index)), "phase_counts": {str(p): int(np.count_nonzero(phases == p)) for p in (0, 1, 2)}}
 
 
+def _assert_shared_label_structure(labels: dict[str, np.ndarray], labels_obj: dict[str, np.ndarray]) -> None:
+    shared = ("row_index", "weights", "energy", "candidate_ids", "map_weights", "map_slot")
+    for key in shared:
+        left, right = np.asarray(labels[key]), np.asarray(labels_obj[key])
+        if left.shape != right.shape:
+            raise PolicyLearningError(f"GC and GC-obj {key} shapes differ: {left.shape} vs {right.shape}")
+        for lo in range(0, len(left), 4096):
+            hi = min(len(left), lo + 4096)
+            if not np.array_equal(left[lo:hi], right[lo:hi]):
+                raise PolicyLearningError(f"GC and GC-obj shared {key} differs in rows {lo}:{hi}")
+    if np.asarray(labels["goals"]).shape != np.asarray(labels_obj["goals"]).shape:
+        raise PolicyLearningError("GC and GC-obj goal tensor shapes differ")
+
+
 def _label_l1_metrics(labels: dict[str, np.ndarray], rows: dict[str, np.ndarray],
                       cmd: dict[str, np.ndarray], cmd_norm: dict[str, np.ndarray],
                       offset_m: np.ndarray) -> tuple[dict[str, dict], dict[str, np.ndarray]]:
@@ -485,16 +499,7 @@ def _part_l(rows: dict[str, np.ndarray], cmd: dict[str, np.ndarray], cmd_norm: d
             nodes: dict[str, np.ndarray], node_cost: np.ndarray, offset_m: np.ndarray) -> dict:
     labels = _load_labels(LABELS)
     labels_obj = _load_labels(LABEL_OBJ)
-    if not np.array_equal(labels["row_index"], labels_obj["row_index"]):
-        raise PolicyLearningError("GC and GC-obj label row_index arrays differ")
-    for key in LABEL_FILES:
-        left, right = labels[key.removesuffix(".npy")], labels_obj[key.removesuffix(".npy")]
-        if left.shape != right.shape:
-            raise PolicyLearningError(f"GC and GC-obj {key} shapes differ: {left.shape} vs {right.shape}")
-        for lo in range(0, len(left), 4096):
-            hi = min(len(left), lo + 4096)
-            if not np.array_equal(left[lo:hi], right[lo:hi]):
-                raise PolicyLearningError(f"GC and GC-obj {key} differ in rows {lo}:{hi}")
+    _assert_shared_label_structure(labels, labels_obj)
     print("diag_chunk_tempo Part L: verified GC-obj rows/weights/energy/candidates match labels_cmd", flush=True)
     gc_l1, gc_lengths = _label_l1_metrics(labels, rows, cmd, cmd_norm, offset_m)
     gc_obj_l1, gc_obj_lengths = _label_l1_metrics(labels_obj, rows, cmd, cmd_norm, offset_m)
@@ -1415,6 +1420,7 @@ def run_diag_chunk_tempo() -> dict:
                 "implementation_fixes": [
                     "The first GPU-free unit run exposed an axis-indexing error in the interpolated jump helper; it was corrected to select valid waypoints within each chunk. The hand-computed regression test passes.",
                     "The runner environment has no pytest or matplotlib; tests use Python unittest and figures use the existing OpenCV runtime, without adding dependencies.",
+                    "The first Part L attempt incorrectly required GC-obj translated goal tensors to equal the source GC goals. The check now requires only shared row/weight/energy/candidate arrays to match; a regression test covers translated goals.",
                 ],
                 "figures": [str(FIGURE_DIR / path.name) for path in figure_paths],
                 "hard_checks": {

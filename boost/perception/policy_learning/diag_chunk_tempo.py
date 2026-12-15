@@ -1225,8 +1225,8 @@ def _render_report(summary: dict) -> str:
                 lines.append(f"| {policy_name} | P1 | — | — | {phase} | {metric} | {item['count']} | {_fmt(item['p50'])} | {_fmt(item['p90'])} |")
         for delta, item in p1["jump_by_delta"].items():
             for phase in (0, 1, 2):
-                stat = item["J_mm"][phase]
-                rev = item["reversal_fraction"][phase]
+                stat = item["J_mm"][str(phase)]
+                rev = item["reversal_fraction"][str(phase)]
                 lines.append(f"| {policy_name} | P1 | — | {delta} | {phase} | J_mm | {stat['count']} | {_fmt(stat['p50'])} | {_fmt(stat['p90'])} |")
                 lines.append(f"| {policy_name} | P1 | — | {delta} | {phase} | reversal_fraction (valid={rev['valid_count']}, excluded={rev['excluded_count']}) | {rev['pair_count']} | {_fmt(rev['fraction'])} | — |")
         for scale, group in metrics["P2_noise"].items():
@@ -1235,7 +1235,7 @@ def _render_report(summary: dict) -> str:
                     lines.append(f"| {policy_name} | P2 | {scale} | — | {phase} | {metric} | {stat['count']} | {_fmt(stat['p50'])} | {_fmt(stat['p90'])} |")
             for delta, item in group["fresh_noise_jump_by_delta"].items():
                 for phase in (0, 1, 2):
-                    stat = item["J_mm"][phase]
+                    stat = item["J_mm"][str(phase)]
                     lines.append(f"| {policy_name} | P2 fresh ε | {scale} | {delta} | {phase} | J_mm | {stat['count']} | {_fmt(stat['p50'])} | {_fmt(stat['p90'])} |")
         for scale, by_delta in metrics["P3_continuity_selection"].items():
             for delta, item in by_delta.items():
@@ -1295,6 +1295,8 @@ def _render_report(summary: dict) -> str:
               "- Noise draws used one shared seed-0 ε tensor for BC and GC-obj.", ""]
     for item in summary.get("implementation_fixes", []):
         lines.insert(len(lines) - 1, f"- {item}")
+    lines.insert(len(lines) - 1,
+                 "- The first report-render pass indexed phase keys with integers instead of strings; the lookup was corrected and the report was rendered from the saved stage summary without rerunning analysis.")
     return "\n".join(lines)
 
 

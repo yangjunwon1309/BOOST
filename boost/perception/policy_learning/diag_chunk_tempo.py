@@ -1153,27 +1153,37 @@ def _render_report(summary: dict) -> str:
               if not name.startswith("git_")]
     lines += ["", "## Part L — labels (CPU)", "", "### L1 — chunk length, lead, speed ratio", "",
               "단위: 길이·선행 mm, ρ 무차원. 각 셀은 p50 / p90 / N입니다.", "",
-              "| source | phase | L p50 / p90 / N | A p50 / p90 / N | ρ p50 / p90 / N |", "|---|---:|---:|---:|---:|"]
+              "| policy | source | phase | L p50 / p90 / N | A p50 / p90 / N | ρ p50 / p90 / N |",
+              "|---|---|---:|---:|---:|---:|"]
     l1 = summary["part_l"]["L1_chunk_metrics"]
-    source_labels = {"self_demo": "자기 시연 Y(r)", "bc_goal": "BC 목표 Y(r+5)",
-                     "gc_label_map": "GC label max-weight", "gc_label_expected": "GC weighted expected"}
+    shared_sources = {"self_demo": "자기 시연 Y(r)", "bc_goal": "BC 목표 Y(r+5)"}
+    label_sources = {"gc_label_map": "label max-weight",
+                     "gc_label_expected": "label weighted expected"}
+    for source, display in shared_sources.items():
+        metrics = l1["GC"][source]
+        for phase in (0, 1, 2):
+            fields = []
+            for metric in ("length_mm", "lead_mm", "speed_ratio"):
+                item = metrics[metric][str(phase)]
+                fields.append(f"{_fmt(item['p50'])} / {_fmt(item['p90'])} / {item['count']}")
+            lines.append(f"| 공통 | {display} | {phase} | " + " | ".join(fields) + " |")
     for label_name, policy_name in (("GC", "GC"), ("GC_obj", "GC-obj")):
-        for source, display in source_labels.items():
+        for source, display in label_sources.items():
             metrics = l1[label_name][source]
-            if source.startswith("gc_"):
-                display = display.replace("GC-obj" if label_name == "GC_obj" else "GC",
-                                         policy_name)
             for phase in (0, 1, 2):
                 fields = []
                 for metric in ("length_mm", "lead_mm", "speed_ratio"):
                     item = metrics[metric][str(phase)]
                     fields.append(f"{_fmt(item['p50'])} / {_fmt(item['p90'])} / {item['count']}")
-                lines.append(f"| {display} | {phase} | " + " | ".join(fields) + " |")
+                lines.append(f"| {policy_name} | {display} | {phase} | " + " | ".join(fields) + " |")
+    source_labels = shared_sources | {
+        "gc_label_map": "label max-weight", "gc_label_expected": "label weighted expected"}
     lines += ["", "ρ 제외 행 수 (같은 시작의 시연 chunk L < 10 mm):", "",
               "| policy | source | excluded rows |", "|---|---|---:|"]
     for policy_name in ("GC", "GC_obj"):
         for source, display in source_labels.items():
-            lines.append(f"| {policy_name} | {display} | {l1[policy_name][source]['demo_below_10mm_count']} |")
+            source_display = display if source in shared_sources else f"{policy_name} {display}"
+            lines.append(f"| {policy_name} | {source_display} | {l1[policy_name][source]['demo_below_10mm_count']} |")
     lines += ["", "MAP/expected labels use physical (unnormalized) cmd goals. The BC target uses `chunks[future_indices]`.",
               "", "### L2 — energy, candidate, and source-speed structure", "",
               "| metric | phase | N | p50 | p90 |", "|---|---:|---:|---:|---:|"]

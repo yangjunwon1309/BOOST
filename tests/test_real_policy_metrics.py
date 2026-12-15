@@ -7,6 +7,7 @@ from boost.teleop.path_streaming.real_policy_metrics import (
     policy_windows,
     read_trials,
     session_metrics,
+    summarize,
 )
 
 
@@ -69,3 +70,16 @@ def test_formal_metrics_require_adjudication_and_use_success_times_only(tmp_path
     path.write_text(header + completed + f"r,s,c,{14 * NS},{25 * NS},unknown\n", encoding="utf-8")
     with pytest.raises(ValueError, match="overlapping"):
         read_trials(path, runs)
+
+
+def test_drag_checks_count_independently_from_held_grasps():
+    rows = [
+        {"type": "grasp_guard_drag", "accepted": True, "reason": "parcel_motion_confirmed"},
+        {"type": "grasp_guard_drag", "accepted": False, "reason": "parcel_motion_unconfirmed"},
+        {"type": "grasp_guard_transition", "from": "REGRASP_OPEN", "state": "RUN"},
+    ]
+    metrics, series, attempts = session_metrics(rows, 4.6, 50, None, True)
+    result = summarize([(metrics, series)], attempts, None, False)
+    assert result["drag_checks"] == 2
+    assert result["drag_motion_confirmed"] == result["drag_regrasp_resumed"] == 1
+    assert result["guard_held"] == 0

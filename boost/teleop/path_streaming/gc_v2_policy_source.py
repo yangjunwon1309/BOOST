@@ -42,8 +42,11 @@ from .gc_v2_control import (
     make_points, max_direct_move, max_move, receive, right_limits, send, socket_latest,
 )
 from .gc_v2_workspace import Workspace
-from .empty_grasp_recovery import EmptyGraspRecovery, GraspSupport, HoldBand, RecoveryConfig, Sample
+from .empty_grasp_recovery import (
+    DRAG_MAX_M, DRAG_MIN_M, DRAG_STATES, DragPlan, EmptyGraspRecovery, GraspSupport, HoldBand, RecoveryConfig, Sample,
+)
 from .grasp_guard_capture import GraspGuardCapture
+from .parcel_drag_vision import HeadProjection, ParcelDragObserver
 from .real_policy_episodes import PolicyEpisodeRecorder
 
 CAMERAS = ("head_camera", "right_wrist_camera")
@@ -463,6 +466,30 @@ def raw_target(target_q, lo, hi, elapsed_ms, deadline_ms):
     return np.clip(target_q, lo, hi), elapsed_ms <= deadline_ms
 
 
+class PolicyArmSmoothing:
+    """Select the G1 LPF on open-hand approaches and keep it out of release/return."""
+
+    def __init__(self, base_tau, approach_tau):
+        self.base_tau = base_tau
+        self.approach_tau = approach_tau
+        self.approaching = True
+
+    def select(self, *, closing, hand_open, close_ahead=False, recovery=False, grip_override=None):
+        if self.approach_tau is None or recovery:
+            return "base", self.base_tau
+        if grip_override is not None:
+            if grip_override:
+                self.approaching = False
+            return "base", self.base_tau
+        if closing:
+            self.approaching = False
+        elif hand_open and close_ahead:
+            self.approaching = True
+        if self.approaching and hand_open:
+            return "approach", self.approach_tau
+        return "base", self.base_tau
+
+
 def guard_tick_record(recovery, sample, session, seq, published, pad_error):
     return {
         "type": "grasp_guard", "session": session, "state": recovery.state, "obs_ns": sample.t,
@@ -475,6 +502,55 @@ def guard_tick_record(recovery, sample, session, seq, published, pad_error):
                             if recovery.target is not None else None),
         "pad_error_mm": pad_error, "camera_ns": sample.camera_ns,
     }
+
+
+def planar_drag_plan(action, threshold, kin, q, hand_pose, offset, lo, hi, recovery_config):
+    poses = transform_from_absolute(action)
+    pads = poses[:, :3, 3] + poses[:, :3, :3] @ offset
+    hand_pad = hand_pose[:3, 3] + hand_pose[:3, :3] @ offset
+    start = q[RIGHT].copy()
+    if not np.all((start >= lo) & (start <= hi)):
+        return None, "start_outside_joint_margin"
+    nearest = int(np.argmin(np.linalg.norm(pads - hand_pad, axis=1)))
+    if action[nearest, 9] >= threshold:
+        return None, "nearest_waypoint_open"
+    if np.linalg.norm(pads[nearest] - hand_pad) > .045:
+        return None, "nearest_waypoint_over_45_mm"
+    candidates = []
+    reason = "insufficient_planar_travel"
+    for k in range(nearest + 1, len(action)):
+        delta = pads[k] - hand_pad
+        if action[k, 9] >= threshold:
+            reason = "plan_opens_before_planar_travel"
+            break
+        if abs(delta[2]) > .028:
+            reason = "plan_lifts_over_28_mm"
+            break
+        distance = float(np.linalg.norm(delta[:2]))
+        if distance < recovery_config.drag_min_plan_m:
+            continue
+        direction = delta[:2] / distance
+        if candidates and np.dot(direction, candidates[0][1]) < .8:
+            break
+        candidates.append((distance, direction))
+    if not candidates:
+        return None, reason
+    if recovery_config.drag_release_fraction > 0.:
+        candidates.sort(key=lambda candidate: candidate[0], reverse=True)
+    for distance, direction in candidates:
+        move = min(distance, DRAG_MAX_M)
+        target = hand_pose.copy()
+        target[:2, 3] += direction * move
+        solution = kin.ik_right_arm(q, target)
+        end = np.asarray(solution.q_arm7, dtype=float)
+        span = float(np.max(np.abs(end - start)))
+        if (solution.failed or not np.isfinite(end).all() or not np.all((end >= lo) & (end <= hi))
+                or span > .28):
+            continue
+        # Quintic peak velocity and acceleration bounds for the probe.
+        duration = max(1.875 * move / .06, 1.875 * span / .35, np.sqrt(5.774 * span / 2.), .40)
+        return DragPlan(start, end.copy(), move, duration), None
+    return None, "probe_ik_or_joint_limit"
 
 
 def log_policy_readout(engine, inference, noise, record, t_s, pose, state, previous, valid, action, pooled, align,
@@ -560,6 +636,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                   f"waypoint checks {1e9 / poll_ns:g} Hz", flush=True)
         if args.arm_smoothing_tau is not None:
             print(f"[GC] Requested G1 arm LPF tau={args.arm_smoothing_tau:g}s", flush=True)
+        if args.approach_arm_smoothing_tau is not None:
+            print(f"[GC] Requested approach G1 arm LPF tau={args.approach_arm_smoothing_tau:g}s", flush=True)
         # Warm CUDA before collecting deadlines.
         if inference.is_v3:
             warm_features = inference.encode_v3(np.zeros((192, 256, 3), np.uint8),
@@ -576,7 +654,10 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         policy_epoch = vision_epoch = 0
         last_track_sequence = None
         latest_feedback = None
-        use_arm_lpf_override = args.publish and args.arm_smoothing_tau is not None
+        smoothing = PolicyArmSmoothing(args.arm_smoothing_tau, args.approach_arm_smoothing_tau)
+        use_arm_lpf_override = args.publish and (
+            smoothing.base_tau is not None or smoothing.approach_tau is not None
+        )
         last_path_status = None
         last_session = None
         session_began_ns = 0
@@ -628,6 +709,12 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         recovery_session = None
         rate_ns = time.monotonic_ns()
         loop_ticks = track_checks = policy_requests = 0
+        drag_observer = None
+        if recovery is not None and recovery.config.parcel_drag:
+            projectors = [HeadProjection(kin, ROOT / "configs/perception", args.head_rotation, args.pad_offset, eye)
+                          for eye in ("head_camera", "head_camera_right")]
+            drag_observer = ParcelDragObserver(projectors)
+            stack.callback(drag_observer.close)
         if args.publish:
             episodes = PolicyEpisodeRecorder(log_dir, CAMERAS, camera_buffer.snapshot,
                                              clocks.map, args.head_rotation)
@@ -663,6 +750,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
             if session != last_session:
                 last_session = session
                 session_began_ns = now
+                smoothing.approaching = session is None or not feedback["grip"][1]
                 next_decision_ns = 0
                 executor = None
                 policy_epoch += 1
@@ -733,9 +821,33 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     resume_before = recovery.resume_ns
                     if feedback.get("grip_override") is not None and recovery.state != "RUN":
                         recovery.stop(obs, "operator grip override during recovery")
+                    if drag_observer is not None:
+                        drag_key = (session, recovery.close_ns)
+                        head_sample = None
+                        if recovery.state in DRAG_STATES:
+                            if max(state_ages["G1"], state_ages["G1 bridge"], state_ages["right Dex1 command"]) > 100.:
+                                recovery.stop(obs, "G1/Dex1 state stale during parcel drag")
+                            if history:
+                                image_obs, image_robot, _, _, image_frames, image_ages, *_ = history[-1]
+                                stamp = image_obs - round(image_ages[0] * 1e6)
+                                head_sample = (image_frames[0], stamp, image_robot.q)
+                            else:
+                                head_frames = camera_buffer.snapshot()[0]
+                                if head_frames:
+                                    frame = head_frames[-1]
+                                    try:
+                                        stamp, _ = clocks.map(CAMERAS[0], frame, now)
+                                        if 0 <= obs - stamp <= 60_000_000:
+                                            head_sample = (frame, stamp, robot.q)
+                                    except ValueError:
+                                        pass
+                        evidence = drag_observer.poll(drag_key, recovery.state, head_sample, now)
+                        if evidence is not None:
+                            recovery.observe_drag(evidence)
                     recovery_command = recovery.step(guard_sample, pad_error_mm=pad_error)
                     if recovery.resume_ns != resume_before:
                         executor = None
+                        smoothing.approaching = True
                         policy_epoch += 1
                         vision_epoch += 1
                         next_decision_ns = 0
@@ -748,6 +860,9 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         log(record)
                 guard_stop = recovery_enabled and recovery.state == "STOP"
                 policy_allowed = not recovery_enabled or recovery.state == "RUN"
+                drag_wait = (recovery_enabled and recovery.state == "DRAG_WAIT"
+                             and drag_observer is not None and drag_observer.reference is not None)
+                flow_allowed = policy_allowed or drag_wait
                 due = (policy_allowed and not proprio_only and obs >= next_decision_ns
                        and (not session or obs >= session_began_ns))
                 flow_source_ns = obs
@@ -758,13 +873,14 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     if flow_job is not None and flow_job[0].done():
                         future, job_epoch, job_vision, previous, valid = flow_job
                         flow_job = None
-                        if job_epoch == policy_epoch and policy_allowed and not proprio_only:
+                        if job_epoch == policy_epoch and flow_allowed and not proprio_only:
                             flow_source_ns, _, _, _, flow_frames, flow_ages, flow_skew, _ = job_vision
                             check_collector_age(now, flow_source_ns, raw)
                             state, action, encode_ms, pooled_pair, align_feature, readout_error, readout_prep_ms = future.result()
                             due = True
-                    if (not due and flow_job is None and policy_allowed and not proprio_only
+                    if (not due and flow_job is None and flow_allowed and not proprio_only
                             and history[-1][0] >= max(next_decision_ns, session_began_ns,
+                                                     recovery.since if drag_wait else 0,
                                                      (recovery.resume_ns or 0) if recovery_enabled else 0)):
                         source_ns, source_robot, source_hand, source_grip, source_frames, *_ = history[-1]
                         source_ee = kin.forward(source_robot.q)
@@ -772,15 +888,27 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         if recovery_enabled and recovery.resume_ns is not None:
                             history_floor = max(history_floor, recovery.resume_ns)
                         previous, valid = policy_history(kin, history, history_floor, gc, source_ee, source_grip)
+                        need_readout = recovery_enabled or (readout_every > 0 and source_ns >= next_readout_ns)
                         future = worker.submit(
                             vision.predict, source_frames, proprio(source_robot, source_hand, source_ee),
                             previous, valid, vision_epoch,
-                            readout_engine if recovery_enabled or (readout_every > 0 and source_ns >= next_readout_ns)
-                            else None,
+                            readout_engine if need_readout and not drag_wait else None,
                         )
                         flow_job = future, policy_epoch, history[-1], previous, valid
                         next_decision_ns = source_ns + decision_period_ns - 2_000_000
                         policy_requests += 1
+                if due and drag_wait:
+                    due = False
+                    if flow_source_ns >= recovery.since:
+                        plan, reason = planar_drag_plan(
+                            action, args.grip_threshold, kin, robot.q, ee, args.pad_offset, lo, hi, recovery.config,
+                        )
+                        if plan is None:
+                            recovery.finish_drag(guard_sample, "no_safe_planar_waypoint", plan_detail=reason)
+                        else:
+                            recovery.begin_drag(guard_sample, plan)
+                        recovery_command = recovery.command()
+                        guard_stop = recovery.state == "STOP"
                 selected = None
                 if not recovery_enabled and (due or (executor is not None and args.executor == "track")):
                     ee = kin.forward(robot.q)
@@ -920,6 +1048,19 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         if sensor_error and not proprio_only:
                             log(decision_record)
                             raise sensor_error
+                        lpf_record = {}
+                        tau = None
+                        if use_arm_lpf_override:
+                            close_ahead = (selected is not None and executor is not None
+                                           and bool(np.any(executor.chunk[selected.k + 1:, 9] < args.grip_threshold)))
+                            phase, tau = smoothing.select(
+                                closing=grip_fields["right_grip"],
+                                hand_open=not feedback["grip"][1] and hand[0] >= args.grip_threshold,
+                                close_ahead=close_ahead, recovery=recovery_command is not None,
+                                grip_override=feedback.get("grip_override"),
+                            )
+                            lpf_record = {"arm_lpf_phase": phase, "arm_smoothing_tau": tau}
+                            decision_record.update(lpf_record)
                         seq += 1
                         send(publisher, {
                             "schema": PLAN_SCHEMA, "session": session, "sequence": seq, "policy": inference.policy,
@@ -927,7 +1068,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                             "obs_ns": obs, "expires_ns": ready_until_ns, "start_q": start.tolist(),
                             **({"target_q": end.tolist()} if direct else {"q_right_rad": points.tolist()}),
                             **grip_fields,
-                            **({"arm_smoothing_tau": args.arm_smoothing_tau} if args.arm_smoothing_tau is not None else {}),
+                            **({"arm_smoothing_tau": tau} if tau is not None else {}),
                             **ik_fields, **executor_fields,
                             **({"guard_state": recovery.state} if recovery_enabled else {}),
                         })
@@ -955,7 +1096,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                             guard_log = guard_tick_record(recovery, guard_sample, session, seq, True, guard_error)
                             guard_log.update({"g1_q": robot.q.tolist(), "limited_q": end.tolist(),
                                               "right_grip": recovery_command.close,
-                                              "grip_rad": grip_fields["grip_rad"]})
+                                              "grip_rad": grip_fields["grip_rad"], **lpf_record})
                             log(guard_log)
                     # The fast path prepares pooled features on the worker. The legacy path does it here.
                     readout_due = (due and readout_engine is not None and readout_every > 0
@@ -1060,6 +1201,10 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         elif event["type"] == "grasp_guard_back":
                             print(f"[GUARD] BACK {event.get('decision_index', 'none')} "
                                   f"approach={event.get('approach_support')} T={event.get('duration_s')}", flush=True)
+                        elif event["type"] == "grasp_guard_drag":
+                            detail = event["plan_detail"]
+                            print(f"[GUARD] drag {event['reason']}{' (' + detail + ')' if detail else ''}",
+                                  flush=True)
                     if fast_track:
                         if capture_job is not None and capture_job.done():
                             capture_pending = capture_job.result()
@@ -1409,6 +1554,8 @@ def main():
                         help="Real motion limits. Must match PATH when publishing.")
     parser.add_argument("--arm-smoothing-tau", type=validate_arm_smoothing_tau, metavar="SECONDS",
                         help="Override G1 DreamWaQ arm LPF during raw policy control (0 disables it)")
+    parser.add_argument("--approach-arm-smoothing-tau", type=validate_arm_smoothing_tau, metavar="SECONDS",
+                        help="G1 arm LPF for open-hand approaches, in seconds (default: use the base LPF)")
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--input", type=Path, default=DATA_ROOT / "boost_eval_in")
     parser.add_argument("--encoder", type=Path, default=DATA_ROOT / "theia_sim_real_check/model")
@@ -1427,6 +1574,12 @@ def main():
                         help="Waypoint reach distance in mm (default: 17 at 50 Hz raw track, otherwise 15)")
     parser.add_argument("--empty-grasp-recovery", action="store_true",
                         help="Enable grasp verification against the demo hold q band and recovery")
+    parser.add_argument("--parcel-drag-recovery", action="store_true",
+                        help="Verify short gray-parcel movements with the head camera before regrasping")
+    parser.add_argument("--parcel-drag-min-planar-mm", type=float,
+                        help="Minimum planned horizontal travel for a drag probe (18–40 mm, default 25)")
+    parser.add_argument("--parcel-drag-release-fraction", type=float,
+                        help="Wait for this fraction of the bounded probe before opening (0–1, default 0; 18 mm floor)")
     parser.add_argument("--grasp-retries", type=int, metavar="N",
                         help=f"Retry limit per PATH session (default: {RecoveryConfig.retries}, "
                              "0: no retries, -1: unlimited); requires --empty-grasp-recovery")
@@ -1468,6 +1621,21 @@ def main():
     if args.empty_grasp_recovery and (args.dataset != "gray" or args.policy not in ("bc_v3", "gc_v3")
                                       or (not offline_mode and args.motion_profile != "raw")):
         parser.error("--empty-grasp-recovery requires gray v3 and, for live operation, --motion-profile raw")
+    if args.parcel_drag_recovery and (
+        not args.empty_grasp_recovery or (args.policy, args.executor, args.motion_profile) != RAW_GC_TRACK
+        or poll_ns != FAST_TRACK_TICK_NS
+    ):
+        parser.error("--parcel-drag-recovery requires gray gc_v3 raw track at 50 Hz with --empty-grasp-recovery")
+    if not args.parcel_drag_recovery and (
+        args.parcel_drag_min_planar_mm is not None or args.parcel_drag_release_fraction is not None
+    ):
+        parser.error("parcel drag thresholds require --parcel-drag-recovery")
+    if args.parcel_drag_min_planar_mm is not None and not (
+        DRAG_MIN_M * 1000 <= args.parcel_drag_min_planar_mm <= DRAG_MAX_M * 1000
+    ):
+        parser.error("--parcel-drag-min-planar-mm must be in [18, 40]")
+    if args.parcel_drag_release_fraction is not None and not 0 <= args.parcel_drag_release_fraction <= 1:
+        parser.error("--parcel-drag-release-fraction must be in [0, 1]")
     if not args.empty_grasp_recovery and (args.grasp_retries is not None or args.grasp_hold_q_pct is not None):
         parser.error("--grasp-retries and --grasp-hold-q-pct require --empty-grasp-recovery")
     if args.grasp_retries is not None and args.grasp_retries < -1:
@@ -1478,6 +1646,11 @@ def main():
         retries=RecoveryConfig.retries if args.grasp_retries is None else
         (None if args.grasp_retries == -1 else args.grasp_retries),
         hold_q_pct=RecoveryConfig.hold_q_pct if args.grasp_hold_q_pct is None else args.grasp_hold_q_pct,
+        parcel_drag=args.parcel_drag_recovery,
+        drag_min_plan_m=RecoveryConfig.drag_min_plan_m if args.parcel_drag_min_planar_mm is None
+        else args.parcel_drag_min_planar_mm / 1000,
+        drag_release_fraction=RecoveryConfig.drag_release_fraction if args.parcel_drag_release_fraction is None
+        else args.parcel_drag_release_fraction,
     )
     if args.readout_selftest and (args.dataset != "gray" or args.policy not in ("bc_v3", "gc_v3")):
         parser.error("--readout-selftest requires --dataset gray and a v3 policy")
@@ -1485,6 +1658,8 @@ def main():
         parser.error("--readout-selftest cannot be combined with another offline check")
     if args.arm_smoothing_tau is not None and (args.motion_profile != "raw" or offline_mode):
         parser.error("--arm-smoothing-tau requires live or shadow --motion-profile raw")
+    if args.approach_arm_smoothing_tau is not None and (args.motion_profile != "raw" or offline_mode):
+        parser.error("--approach-arm-smoothing-tau requires live or shadow --motion-profile raw")
     if not offline_mode and args.head_rotation is None:
         parser.error("set --head-rotation 0 for already upright TIM2 or 180 for the original orientation")
     if args.publish and (offline_mode or args.max_decisions):
@@ -1547,6 +1722,7 @@ def main():
     (log_dir / "run.json").write_text(json.dumps({
         "policy": args.policy, "dataset": args.dataset, "motion_profile": args.motion_profile,
         "arm_smoothing_tau": args.arm_smoothing_tau,
+        "approach_arm_smoothing_tau": args.approach_arm_smoothing_tau,
         "empty_grasp_recovery": args.empty_grasp_recovery,
         "grasp_support": ({"runtime_config": asdict(args.recovery_config), "hold_band": asdict(args.hold_band),
                            "config": args.grasp_support.config,

@@ -11,7 +11,7 @@ from boost.teleop.path_streaming.empty_grasp_recovery import HoldBand, RecoveryC
 
 
 @pytest.mark.parametrize(("preemption", "flow_hz"), [(None, None), (None, 5.), (None, 8.33), ("session", None),
-                                                      ("grasp", None), ("ik", None)])
+                                                      ("grasp", None), ("ik", None), ("drag", None)])
 def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, preemption, flow_hz):
     frames = [SimpleNamespace(sequence=1, capture_monotonic_time_ns=1, bgr=None)] * 2
     blocked = threading.Event()
@@ -22,11 +22,14 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
     calls = 0
     sent_close = False
     guard_fault = None
+    began_test = time.monotonic()
+    lpf_enabled = preemption in ("grasp", "drag") or flow_hz == 5.
 
     def robot(x=0.):
         q = np.zeros(29)
         q[22] = x
-        return SimpleNamespace(q=q, dq=np.zeros(29), lowstate_sequence=time.monotonic_ns())
+        return SimpleNamespace(q=q, dq=np.zeros(29), lowstate_sequence=time.monotonic_ns(),
+                               arm_lpf_override_supported=lpf_enabled)
 
     def observation(*_):
         now = time.monotonic_ns()
@@ -39,6 +42,11 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
     def measured(*_):
         # A subsequent hardware state reaches k1 while another chunk is computing.
         ages = {"right Dex1": 0.}
+        if preemption == "drag":
+            ages.update({"G1": 0., "G1 bridge": 0., "right Dex1 command": 0.})
+            q = float(packets[-1]["target_q"][0]) if packets else 0.
+            return time.monotonic_ns(), robot(q), (.62 if sent_close else 5.3, 0.), (
+                0. if sent_close else 5.4), ages, None
         x = .03 if blocked.is_set() else 0.
         if preemption == "ik" and any(r["type"] == "executor_hold" for r in records):
             x = .06
@@ -51,6 +59,10 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
         def predict(self, *_):
             nonlocal calls
             calls += 1
+            if preemption == "drag":
+                chunk = np.tile([0., 0., 0., 1., 0., 0., 0., 1., 0., .62], (5, 1))
+                chunk[:, 0] = np.arange(5) * .015
+                return np.zeros(156), chunk, 0., None, None, None, 0.
             if calls == 2:
                 blocked.set()
                 assert release.wait(1.0), "control loop stopped polling during Flow"
@@ -76,6 +88,10 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
 
     def receive(_):
         nonlocal session, began
+        if preemption == "drag":
+            assert time.monotonic() - began_test < 5., "parcel regrasp did not complete"
+            if any(row.get("from") == "REGRASP_OPEN" and row.get("state") == "RUN" for row in records):
+                raise StopIteration
         if guard_fault is not None:
             raise StopIteration
         now = time.monotonic_ns()
@@ -86,7 +102,8 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
             began = now
             release.set()
         return {"session": session, "mode": "policy", "fault": None, "time_ns": now,
-                "episode_start_ns": began, "policy": "gc_v3", "grip": [False, sent_close]}
+                "episode_start_ns": began, "policy": "gc_v3", "grip": [False, sent_close],
+                "arm_lpf_override_supported": lpf_enabled}
 
     def send(_, packet):
         nonlocal sent_close, guard_fault
@@ -122,24 +139,50 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
     monkeypatch.setattr(source, "receive", receive)
     monkeypatch.setattr(source, "send", send)
     args = SimpleNamespace(grasp_support=None, publish=True, relay_config=None, lcm_url=None, state_channel=None,
-                           dds_interface=None, arm_smoothing_tau=None, head_rotation=0, readout_every=0,
+                           dds_interface=None, arm_smoothing_tau=.12 if preemption in ("grasp", "drag") else None,
+                           approach_arm_smoothing_tau=.18 if lpf_enabled else None,
+                           head_rotation=0, readout_every=0,
                            executor="track", pad_offset=np.zeros(3), reach_mm=17.,
                            max_decisions=3 if preemption == "ik" else 2,
                            grip_threshold=4.6, motion_profile="raw", track_hz=50, flow_hz=flow_hz)
     model = SimpleNamespace(policy="gc_v3", checkpoint="mock", is_v3=True, encode_v3=lambda *_: None,
                             state=lambda *_: None, predict=lambda *_: None)
     cfg = source.load_config(source.CONFIG, "raw")
-    if preemption == "grasp":
+    if preemption in ("grasp", "drag"):
         args.grasp_support = SimpleNamespace(
             config={"q_open_ok": 5.}, evaluate=lambda *_: {"rows": 0},
         )
-        args.recovery_config = RecoveryConfig()
+        args.recovery_config = RecoveryConfig(parcel_drag=preemption == "drag")
         args.hold_band = HoldBand(5., 3.37, 3.13, 4.47)
+        if preemption == "drag":
+            class Observer:
+                reference = object()
+
+                def __init__(self, _):
+                    pass
+
+                def poll(self, _key, state, _head_sample, stamp):
+                    if state == "DRAG_MOVE":
+                        return {"confirmed": True, "capture_ns": stamp - 20_000_000, "sequence": stamp}
+
+                def close(self):
+                    pass
+
+            monkeypatch.setattr(source, "HeadProjection", lambda *args: None)
+            monkeypatch.setattr(source, "ParcelDragObserver", Observer)
         with pytest.raises(StopIteration):
             source.run_live(args, cfg, model, Kin(), None, records.append, tmp_path)
     else:
         source.run_live(args, cfg, model, Kin(), None, records.append, tmp_path)
 
+    if preemption == "drag":
+        result = next(r for r in records if r["type"] == "grasp_guard_drag")
+        assert result["accepted"] and result["retries_used"] == 0
+        close = [p for p in packets if p.get("guard_state") == "DRAG_MOVE"]
+        assert close and all(p["right_grip"] for p in close)
+        assert all(p["arm_smoothing_tau"] == .12 for p in close)
+        assert any(p.get("guard_state") == "REGRASP_OPEN" and not p["right_grip"] for p in packets)
+        return
     assert blocked.is_set() and release.is_set()
     assert [p["sequence"] for p in packets] == list(range(1, len(packets) + 1))
     decisions = [r for r in records if r["type"] == "decision"]
@@ -147,6 +190,8 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
         assert calls == 2 and len(decisions) == 1
         assert guard_fault == "grasp_guard: close not delivered"
         assert max(p["target_q"][0] for p in packets) <= .06
+        assert any(not p["right_grip"] and p["arm_smoothing_tau"] == .18 for p in packets)
+        assert all(p["arm_smoothing_tau"] == .12 for p in packets if p["right_grip"])
     elif preemption == "session":
         assert len(decisions) == 2
         assert calls == 3
@@ -165,6 +210,27 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
         assert any(r["type"] == "executor_tick" for r in records)
         expected_period_ns = {None: 160_000_000, 5.: 200_000_000, 8.33: 120_000_000}[flow_hz]
         assert decisions[1]["vision_obs_ns"] - decisions[0]["vision_obs_ns"] == expected_period_ns
+        if flow_hz == 5.:
+            assert all(p["arm_smoothing_tau"] == .18 for p in packets)
+            assert all(r["arm_lpf_phase"] == "approach" for r in decisions)
+
+
+def test_approach_lpf_returns_to_base_for_carry_and_release():
+    lpf = source.PolicyArmSmoothing(.12, .18)
+    assert lpf.select(closing=False, hand_open=True) == ("approach", .18)
+    assert lpf.select(closing=True, hand_open=True) == ("base", .12)
+    assert lpf.select(closing=True, hand_open=False) == ("base", .12)
+    assert lpf.select(closing=False, hand_open=True) == ("base", .12)
+    assert lpf.select(closing=False, hand_open=True, close_ahead=True, recovery=True) == ("base", .12)
+    assert lpf.select(closing=False, hand_open=True, close_ahead=True) == ("approach", .18)
+    assert lpf.select(closing=False, hand_open=True, grip_override=False) == ("base", .12)
+
+
+def test_approach_lpf_can_fall_back_to_the_g1_setting_after_grasp():
+    lpf = source.PolicyArmSmoothing(None, .18)
+    assert lpf.select(closing=False, hand_open=True) == ("approach", .18)
+    assert lpf.select(closing=True, hand_open=True) == ("base", None)
+    assert lpf.select(closing=False, hand_open=True) == ("base", None)
 
 
 def test_thor_track_rate_leaves_other_modes_at_25_hz():

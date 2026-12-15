@@ -16,7 +16,7 @@ NS = 1_000_000_000
 MAX_SAMPLE_GAP_NS = 300_000_000
 PLAN_TYPES = ("decision", "executor_tick")
 RECORDED_TYPES = (*PLAN_TYPES, "executor_hold", "grasp_guard", "grasp_guard_classify",
-                  "grasp_guard_transition", "path_status", "reject", "track_rate")
+                  "grasp_guard_drag", "grasp_guard_transition", "path_status", "reject", "track_rate")
 ATTEMPT_FIELDS = (
     "run", "session", "close_proposal_ns", "classified_ns", "classification", "guard_held",
     "settle_timeout", "retries_used", "q_settled_rad", "close_to_classify_s", "dds_close_ns",
@@ -129,6 +129,7 @@ def session_metrics(rows, threshold, lift_threshold, pad_z, recovery_enabled):
     decisions = [r for r in plans if r["type"] == "decision"]
     outcomes = [r for r in rows if r["type"] == "grasp_guard_classify"]
     transitions = [r for r in rows if r["type"] == "grasp_guard_transition"]
+    drag_results = [r for r in rows if r["type"] == "grasp_guard_drag"]
     commands = {}
     for row in rows:
         q = row.get("applied_grip_rad")
@@ -180,6 +181,10 @@ def session_metrics(rows, threshold, lift_threshold, pad_z, recovery_enabled):
         "retry_back_starts": sum(r.get("state") == "BACK" for r in transitions),
         "guard_stop_events": sum(r.get("state") == "STOP" for r in transitions),
         "guard_drop_flags": sum(r.get("reason") == "drop" for r in transitions),
+        "drag_checks": len(drag_results),
+        "drag_motion_confirmed": sum(r.get("accepted") is True for r in drag_results),
+        "drag_regrasp_resumed": sum(r.get("from") == "REGRASP_OPEN" and r.get("state") == "RUN" for r in transitions),
+        "drag_check_reasons": dict(Counter(r["reason"] for r in drag_results)),
         "dds_closed_cycles": len(cycles), "policy_decisions": len(decisions),
         "waypoint_plan_updates": len(plans) - len(decisions),
         "plan_count_inferred": sum("published" not in r for r in plans),
@@ -200,9 +205,9 @@ def session_metrics(rows, threshold, lift_threshold, pad_z, recovery_enabled):
 def summarize(sessions, attempts, reference_s, fk_enabled):
     count_keys = ("classifications", "close_proposals", "retry_back_starts", "guard_stop_events",
                   "guard_drop_flags", "dds_closed_cycles", "policy_decisions", "waypoint_plan_updates",
-                  "plan_count_inferred")
+                  "plan_count_inferred", "drag_checks", "drag_motion_confirmed", "drag_regrasp_resumed")
     result = {key: sum(m[key] for m, _ in sessions) for key in count_keys}
-    for key in ("classification_counts", "executor_holds", "reject_rows"):
+    for key in ("classification_counts", "executor_holds", "reject_rows", "drag_check_reasons"):
         totals = Counter()
         for metrics, _ in sessions:
             totals.update(metrics[key])

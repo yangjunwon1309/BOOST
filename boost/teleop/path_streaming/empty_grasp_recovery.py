@@ -30,6 +30,17 @@ class RecoveryConfig:
     drop_s: float = .20
     hand_age_ms: float = 100.
     min_back_s: float = .20
+    parcel_drag: bool = False
+    drag_min_plan_m: float = .025
+    drag_release_fraction: float = 0.
+
+
+DRAG_STATES = ("DRAG_WAIT", "DRAG_MOVE")
+DRAG_MAX_M = .040
+DRAG_MIN_M = .018
+DRAG_MAX_Z_M = .015
+DRAG_WAIT_S = .65
+DRAG_MAX_EVIDENCE_AGE_NS = 150_000_000
 
 
 @dataclass(frozen=True)
@@ -78,6 +89,14 @@ class Override:
     arm: np.ndarray | None
     close: bool
     fault: str | None = None
+
+
+@dataclass(frozen=True)
+class DragPlan:
+    start_q: np.ndarray
+    end_q: np.ndarray
+    distance_m: float
+    duration_s: float
 
 
 class GraspSupport:
@@ -167,6 +186,12 @@ class EmptyGraspRecovery:
         self.back_duration = None
         self.close_pad_error_mm = None
         self.close_decision_index = None
+        self.drag_attempted = False
+        self.drag_plan = None
+        self.drag_pad_start = None
+        self.drag_evidence = None
+        self.drag_votes = 0
+        self.regrasp_anchor = None
 
     def _transition(self, state, t, reason):
         self.events.append({"type": "grasp_guard_transition", "obs_ns": t, "from": self.state,
@@ -189,13 +214,16 @@ class EmptyGraspRecovery:
         eligible = [row for row in self.decisions if not row["right_grip"] and row["q"] >= self.q_open_ok
                     and self.config.back_s <= seconds(t, row["t"]) <= self.config.back_window_s]
         supported = [row for row in eligible if row.get("approach_support") is True]
-        return (supported or eligible)[-1] if eligible else None
+        return (supported or eligible)[-1] if eligible else self.regrasp_anchor
 
     def on_published(self, t, right_grip, target_q7, decision_info):
         self.target = np.asarray(target_q7).copy()
         was_closed = self.last_grip
         self.last_grip = right_grip
         if not right_grip:
+            if self.holding:
+                self.drag_attempted = False
+                self.regrasp_anchor = None
             self.holding = False
             self.drop_ns = None
             return
@@ -240,9 +268,61 @@ class EmptyGraspRecovery:
         if held:
             self.holding = True
             self._transition("RUN", sample.t, reason)
+        elif (reason == "below_hold_band" and self.config.parcel_drag and not self.drag_attempted
+              and not self.settle_timeout and sample.path_close and self.settle_pad_error_mm is not None
+              and self.settle_pad_error_mm <= 35. and -.10 <= sample.pad[2] <= .075):
+            self.drag_attempted = True
+            self.drag_plan = None
+            self.drag_evidence = None
+            self.drag_votes = 0
+            self.target = sample.arm_q7.copy()
+            self._transition("DRAG_WAIT", sample.t, "check planar drag")
         else:
             self._failure(sample.t, reason, stop_reason="grasp not supported")
         event.update(state=self.state, retries_used=self.retries_used, retry_limit=self.config.retries)
+
+    def begin_drag(self, sample, plan):
+        if self.state != "DRAG_WAIT":
+            return
+        self.drag_pad_start = sample.pad.copy()
+        self.drag_plan = plan
+        self.target = plan.start_q.copy()
+        self._transition("DRAG_MOVE", sample.t, "bounded planar drag")
+
+    def drag_release_m(self):
+        return max(DRAG_MIN_M, self.drag_plan.distance_m * self.config.drag_release_fraction)
+
+    def observe_drag(self, evidence):
+        if self.state != "DRAG_MOVE" or evidence["capture_ns"] < self.since:
+            return
+        if self.drag_evidence is not None:
+            if evidence["sequence"] <= self.drag_evidence["sequence"]:
+                return
+            if evidence["capture_ns"] - self.drag_evidence["capture_ns"] > DRAG_MAX_EVIDENCE_AGE_NS:
+                self.drag_votes = 0
+        self.drag_evidence = evidence
+        self.drag_votes = self.drag_votes + 1 if evidence["confirmed"] else 0
+
+    def finish_drag(self, sample, reason, *, accepted=False, plan_detail=None):
+        if self.state not in DRAG_STATES:
+            return
+        delta = sample.pad - self.drag_pad_start if self.state == "DRAG_MOVE" else np.zeros(3)
+        self.events.append({
+            "type": "grasp_guard_drag", "obs_ns": sample.t, "t_close": self.close_ns,
+            "decision_index": self.close_decision_index, "accepted": accepted, "reason": reason,
+            "q_s": self.q_s, "pad_delta_mm": (delta * 1e3).tolist(),
+            "evidence": self.drag_evidence, "votes": self.drag_votes, "retries_used": self.retries_used,
+            "plan_detail": plan_detail,
+            "plan_distance_mm": self.drag_plan.distance_m * 1e3 if self.drag_plan is not None else None,
+            "release_distance_mm": self.drag_release_m() * 1e3 if self.drag_plan is not None else None,
+        })
+        self.target = sample.arm_q7.copy()
+        if accepted:
+            self.decisions.clear()
+            self.back_choice = None
+            self._transition("REGRASP_OPEN", sample.t, "parcel moved; open at new position")
+        else:
+            self._failure(sample.t, "below_hold_band", stop_reason="grasp not supported")
 
     def _enter_back(self, sample):
         row = self.back_choice
@@ -311,6 +391,40 @@ class EmptyGraspRecovery:
                 self._enter_back(sample)
             elif seconds(t, self.since) >= cfg.open_max_s:
                 self.stop(t, "reopen failed")
+        elif self.state == "DRAG_WAIT":
+            if not sample.path_close or not usable:
+                self.finish_drag(sample, "gripper_not_ready")
+            elif seconds(t, self.since) >= DRAG_WAIT_S:
+                self.finish_drag(sample, "no_fresh_plan_or_parcel_reference")
+        elif self.state == "DRAG_MOVE":
+            elapsed = seconds(t, self.since)
+            delta = sample.pad - self.drag_pad_start
+            xy = float(np.linalg.norm(delta[:2]))
+            evidence = self.drag_evidence
+            if (not usable or not sample.path_close or abs(delta[2]) > DRAG_MAX_Z_M
+                    or xy > DRAG_MAX_M + .012):
+                self.finish_drag(sample, "probe_bounds_or_gripper")
+            elif (xy >= self.drag_release_m() and self.drag_votes >= 2 and evidence is not None
+                  and 0 <= t - evidence["capture_ns"] <= DRAG_MAX_EVIDENCE_AGE_NS):
+                self.finish_drag(sample, "parcel_motion_confirmed", accepted=True)
+            elif elapsed >= self.drag_plan.duration_s + .45:
+                self.finish_drag(sample, "parcel_motion_unconfirmed")
+            elif seconds(t, evidence["capture_ns"] if evidence is not None else self.since) > .35:
+                self.finish_drag(sample, "head_evidence_stale")
+            else:
+                u = min(1., elapsed / self.drag_plan.duration_s)
+                fraction = u ** 3 * (10. + u * (-15. + 6. * u))
+                self.target = self.drag_plan.start_q + fraction * (self.drag_plan.end_q - self.drag_plan.start_q)
+        elif self.state == "REGRASP_OPEN":
+            if usable and not sample.path_close and sample.q >= self.q_open_ok:
+                self.regrasp_anchor = {"arm_q7": sample.arm_q7.copy(), "pad": sample.pad.copy(),
+                                       "decision_index": self.close_decision_index, "t": t,
+                                       "approach_support": False}
+                self.resume_ns = t
+                self.last_grip = False
+                self._transition("RUN", t, "regrasp at relocated parcel")
+            elif seconds(t, self.since) >= cfg.open_max_s:
+                self.stop(t, "reopen failed after parcel drag")
         if self.state == "BACK":
             elapsed = seconds(t, self.since)
             fraction = min(1., elapsed / self.back_duration)
@@ -318,8 +432,11 @@ class EmptyGraspRecovery:
             if fraction >= 1. and (np.max(np.abs(sample.arm_q7 - self.back_target)) <= cfg.reach_rad
                                    or elapsed >= self.back_duration + cfg.back_settle_s):
                 self._resume(t, "back complete; infer a fresh chunk")
+        return self.command()
+
+    def command(self):
         if self.state == "STOP":
             return Override("STOP", None, False, self.fault)
         if self.state == "RUN":
             return None
-        return Override(self.state, self.target, self.state == "CLOSE")
+        return Override(self.state, self.target, self.state == "CLOSE" or self.state in DRAG_STATES)

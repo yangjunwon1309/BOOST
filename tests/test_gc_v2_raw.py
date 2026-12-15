@@ -141,6 +141,10 @@ def test_raw_lpf_override_lasts_only_while_policy_target_is_active(gate):
     gate.inbox.incoming = {**plan(gate, gate.lo, 2, NOW + control.RAW_TIMEOUT_NS + 2), "arm_smoothing_tau": 0.02}
     tick(gate, q, NOW + control.RAW_TIMEOUT_NS + 2)
     assert gate.arm_smoothing_tau == 0.02
+    now = NOW + control.RAW_TIMEOUT_NS + 3
+    gate.inbox.incoming = plan(gate, gate.lo, 3, now)
+    tick(gate, q, now)
+    assert gate.sequence == 3 and gate.arm_smoothing_tau is None
     gate.stop("operator stop")
     assert gate.arm_smoothing_tau is None
 

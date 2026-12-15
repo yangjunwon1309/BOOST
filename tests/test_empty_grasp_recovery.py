@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from boost.teleop.path_streaming.empty_grasp_recovery import EmptyGraspRecovery, HoldBand, RecoveryConfig, Sample
+from boost.teleop.path_streaming.empty_grasp_recovery import DragPlan, EmptyGraspRecovery, HoldBand, RecoveryConfig, Sample
 from boost.teleop.path_streaming.grasp_guard_capture import GraspGuardCapture
 
 
@@ -173,6 +173,75 @@ def test_outside_hold_band(recovery, q, classification):
     start(recovery)
     assert finish_close(recovery, q)["classification"] == classification
     assert recovery.state == "OPEN"
+
+
+def start_drag(rec):
+    approach(rec, 2300, 1, True)
+    start(rec)
+    finish_close(rec, .62)
+    assert rec.state == "DRAG_WAIT" and rec.retries_used == 0
+    plan = DragPlan(np.full(7, .3), np.full(7, .34), .04, 1.)
+    rec.begin_drag(sample(4300, q=.62, arm=.30), plan)
+    assert rec.state == "DRAG_MOVE"
+
+
+def test_parcel_motion_regrasps_locally_without_using_a_retry():
+    rec = EmptyGraspRecovery(RecoveryConfig(parcel_drag=True), FakeSupport(), BAND)
+    start_drag(rec)
+    rec.observe_drag({"sequence": 1, "capture_ns": 4_490_000_000, "confirmed": True})
+    rec.observe_drag({"sequence": 1, "capture_ns": 4_500_000_000, "confirmed": True})
+    command = rec.step(sample(4520, q=.62, arm=.320))
+    assert command.state == "DRAG_MOVE" and command.close and rec.drag_votes == 1
+    rec.observe_drag({"sequence": 2, "capture_ns": 4_530_000_000, "confirmed": True})
+    command = rec.step(sample(4540, q=.62, arm=.325))
+    assert command.state == "REGRASP_OPEN" and not command.close
+    np.testing.assert_allclose(command.arm, .325)
+    assert rec.retries_used == 0 and not rec.decisions and not rec.holding
+    assert rec.step(sample(4800, q=5.3, close=False, arm=.326)) is None
+    assert rec.resume_ns == 4_800_000_000
+
+    start(rec, 5000, arm=.33)
+    assert rec.back_choice["t"] == rec.resume_ns
+    finish_close(rec, .02, 5000)
+    assert rec.state == "OPEN" and rec.retries_used == 0
+    rec.step(sample(5400, q=5.3, close=False, arm=.330))
+    assert rec.state == "BACK"
+    np.testing.assert_allclose(rec.back_target, .326)
+
+
+def test_absent_or_stale_parcel_evidence_keeps_empty_grasp_recovery():
+    rec = EmptyGraspRecovery(RecoveryConfig(parcel_drag=True), FakeSupport(), BAND)
+    start_drag(rec)
+    rec.observe_drag({"sequence": 1, "capture_ns": 4_400_000_000, "confirmed": True})
+    rec.observe_drag({"sequence": 2, "capture_ns": 4_580_000_000, "confirmed": True})
+    assert rec.drag_votes == 1
+    assert rec.step(sample(4960, q=.62, arm=.324)).state == "OPEN"
+    event = next(r for r in rec.events if r["type"] == "grasp_guard_drag")
+    assert event["reason"] == "head_evidence_stale" and not event["accepted"]
+    assert rec.back_choice["decision_index"] == 1
+
+
+def test_release_fraction_keeps_confirmed_drag_closed_until_enough_travel():
+    rec = EmptyGraspRecovery(RecoveryConfig(parcel_drag=True, drag_release_fraction=.85), FakeSupport(), BAND)
+    start_drag(rec)
+    rec.observe_drag({"sequence": 1, "capture_ns": 4_490_000_000, "confirmed": True})
+    rec.observe_drag({"sequence": 2, "capture_ns": 4_530_000_000, "confirmed": True})
+    command = rec.step(sample(4540, q=.62, arm=.325))
+    assert command.close and command.state == "DRAG_MOVE"
+    rec.observe_drag({"sequence": 3, "capture_ns": 4_650_000_000, "confirmed": True})
+    command = rec.step(sample(4660, q=.62, arm=.336))
+    assert not command.close and command.state == "REGRASP_OPEN"
+    event = next(r for r in rec.events if r["type"] == "grasp_guard_drag")
+    assert event["release_distance_mm"] == pytest.approx(34.)
+
+
+def test_no_head_reference_leaves_existing_recovery_path():
+    rec = EmptyGraspRecovery(RecoveryConfig(parcel_drag=True), FakeSupport(), BAND)
+    start(rec)
+    finish_close(rec, .62)
+    assert rec.state == "DRAG_WAIT"
+    assert rec.step(sample(5000, q=.62)).state == "OPEN"
+    assert not rec.holding and rec.retries_used == 0
 
 
 def test_hold_percentile_and_summary_gate():

@@ -277,3 +277,39 @@ combined C4 최대 오차: 위치 0.254072 mm, 회전 0.026442°, grip 0.000718 
 | GC-obj attempt4/5 | 수정 2 지시에 따라 실행 중인 시도 중단 | marker/완료된 상위 stage를 보존하고 attempt6 실행 |
 
 `labels_cmd_obj` 및 그 이전 stage는 다시 실행하지 않았다. `policy_v3_gc_obj` checkpoint 외 데이터 산출물은 repository에 커밋하지 않았다.
+
+## 6. BC v3 학습만
+
+| 항목 | 값 |
+|---|---|
+| 실행 명령 | `BOOST_DATASET=gray BOOST_GRAY_VARIANT=combined bash scripts/run_boost_bc_gc_v2.sh bc_v3` |
+| 설정 | condition 220, action 50 (5×10), batch 256, 100k step, seed 0; cached Theia-base tokens와 token-grid affine crop |
+| checkpoint write preflight | 통과 |
+| MemoryMax | 17,665,776,025 B (런처가 당시 MemAvailable의 80%로 계산) |
+| token 적재 | `memmap_fp16`, 10,487,887,872 B; cgroup headroom이 pinned CPU 기준 `2 × token bytes + 2 GiB`보다 낮아 선택 |
+| 평균 step 시간 | 전체 0.062070 s/step; 100k 기록 interval 0.061479 s/step |
+| training wall time | 6,206.97 s; monitor wrapper wall time 6,224.73 s |
+| 최대 PSS | 11,683,934,208 B; PSS limit 14,132,620,820 B, 초과 없음 |
+| GPU peak allocated/reserved | 1,077,950,976 / 1,402,994,688 B |
+| stage exit | 0; 100,000 step 완료 |
+
+### Training MSE
+
+| 지점 | MSE |
+|---|---:|
+| 1k | 0.2105588913 |
+| 최저: 90k | 0.0047891438 |
+| 100k | 0.0117728608 |
+
+### Checkpoints
+
+모든 파일은 checkpoint 저장 직후 `torch.load` readback에 통과했다. 독립 재검증에서도 각 checkpoint는 70 tensor 모두 유한값이었다.
+
+| step | 경로 | 크기 (B) | SHA-256 | readback |
+|---:|---|---:|---|---|
+| 25,000 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/bc/ema_25000.pt` | 19,992,401 | `51b52580a16078c614539302c36a373785b31c49238810160df1e93d3f1a220d` | 통과 |
+| 50,000 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/bc/ema_50000.pt` | 19,992,401 | `0a0b4f43574c83c50ac789875616dd2e69d3ce5bcae79c6dd010532852201883` | 통과 |
+| 75,000 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/bc/ema_75000.pt` | 19,992,401 | `2a425ecb1c45ec521b2c26d9e53be409b84e1e0f423aa4a6353a60f882d1a954` | 통과 |
+| 100,000 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/bc/ema_100000.pt` | 19,992,401 | `83247274c74165647c95de5b7459094e0d7fdace70fa2db0307b5c6b87ff8b4a` | 통과 |
+
+`bc_v3.done.json` 생성됨. 입력 marker의 hash와 BC config SHA-256은 완료 marker에 기록했다. 이번 실행은 `bc_v3` 학습과 산출물 기록만 수행했으며 check, 평가, simulation, bundle, readout 단계는 실행하지 않았다.

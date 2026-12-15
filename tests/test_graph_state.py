@@ -68,7 +68,7 @@ def test_state_record_pelvis_pose_order_precision_and_guard_nulls(tmp_path):
     assert all(guard[name] is None for name in ("dq", "g1_q", "pad", "hand_r6"))
 
 
-@pytest.mark.parametrize("mode", ["history", "graph"])
+@pytest.mark.parametrize("mode", ["history", "graph", "support"])
 def test_open_state_uses_post_open_pair_once(monkeypatch, tmp_path, mode):
     events = []
     support = SimpleNamespace(config={"q_open_ok": 5.})
@@ -91,12 +91,19 @@ def test_open_state_uses_post_open_pair_once(monkeypatch, tmp_path, mode):
     good = (1_150_000_000, None, None, None, ["fresh"], [30., 20.])
     stale = (1_120_000_000, None, None, None, ["stale"], [20., 30.])
     with PooledLog(tmp_path) as binary:
-        capture = source.OpenStateCapture(mode, None, binary, np.zeros(3), events.append)
+        transform = SimpleNamespace(project=lambda _: np.ones(128)) if mode == "support" else None
+        capture = source.OpenStateCapture(mode, transform, binary, np.zeros(3), events.append)
         capture.opened("session", sample.t)
-        planner = SimpleNamespace(plan=lambda *_: (None, {"reason": "mock graph fallback"}))
+        planned = []
+
+        def plan(*args):
+            planned.append(args)
+            return None, {"reason": "mock graph fallback"}
+
+        planner = SimpleNamespace(plan=plan)
         job = None
         for history in ([stale], [stale, good], [good], [good]):
-            if mode == "graph":
+            if mode in ("graph", "support"):
                 job = source.advance_graph_reentry(job, recovery, planner, worker, "session", sample,
                                                    history, np.zeros(29), np.eye(4), (), capture)
             capture.tick("session", sample, history, np.zeros(29), np.eye(4), worker, (),
@@ -104,3 +111,6 @@ def test_open_state_uses_post_open_pair_once(monkeypatch, tmp_path, mode):
     assert packets == [["fresh"]]
     assert len(events) == 1 and events[0]["mode"] == mode
     assert events[0]["graph_state"]["capture_ns"] == 1_120_000_000 > events[0]["t_open_done"]
+    if mode == "support":
+        assert planned[0][0] is events[0]["graph_state"]
+        assert planned[0][0]["p"] == [1.] * 128 and planned[0][0]["pooled_rec"] == 0

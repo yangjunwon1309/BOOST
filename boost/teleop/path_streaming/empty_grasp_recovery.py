@@ -350,23 +350,28 @@ class EmptyGraspRecovery:
                                  self.config.back_speed, self.config.min_back_s)
 
     def _log_reentry(self, sample, reason, info):
-        self.events.append({"type": "grasp_guard_reentry", "obs_ns": sample.t, "mode": "graph",
-                            "reason": reason, "vision_obs_ns": None, "a": None, **info})
+        self.events.append({"type": "grasp_guard_reentry", "obs_ns": sample.t, "mode": self.config.reentry,
+                            "reason": reason, "vision_obs_ns": None, "a": None, "graph_state": None, **info})
         self.plan_since = None
 
-    def enter_back_target(self, sample, target_q7, info):
+    def enter_back_target(self, sample, target_q7, info, *, reason=None):
         if self.state != "PLAN":
             raise ValueError("A graph target requires PLAN state")
         self._set_back_target(sample, target_q7)
         self.target = self.back_start.copy()
-        self._log_reentry(sample, "graph_target", info)
+        self._log_reentry(sample, reason or f"{self.config.reentry}_target", info)
         self._transition("BACK", sample.t, "returning to graph approach")
 
     def plan_failed(self, sample, reason, info=None):
         if self.state != "PLAN":
             raise ValueError("Graph fallback requires PLAN state")
-        self._log_reentry(sample, reason, info or {})
-        self._enter_back(sample)
+        if self.config.reentry == "support":
+            details = (info or {}) | {"in_place": True, "target_q7": sample.arm_q7.tolist(), "move_mm": 0.,
+                                      "move_deg": 0., "dz_mm": 0., "rewind_s": 0.}
+            self.enter_back_target(sample, sample.arm_q7, details, reason=reason)
+        else:
+            self._log_reentry(sample, reason, info or {})
+            self._enter_back(sample)
 
     def still_duration(self, t):
         return seconds(min(t, self.settle_ns) if self.settle_ns is not None else t, self.still_ns) if self.still_ns is not None else 0.
@@ -413,7 +418,7 @@ class EmptyGraspRecovery:
                     self._classify_settled(sample)
         elif self.state == "OPEN":
             if usable and sample.q >= self.q_open_ok:
-                if cfg.reentry == "graph":
+                if cfg.reentry in ("graph", "support"):
                     self.plan_since = t
                     self.target = sample.arm_q7.copy()
                     self._transition("PLAN", t, "find graph approach")

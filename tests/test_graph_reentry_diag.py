@@ -89,7 +89,8 @@ def test_no_inplace_selects_next_candidate_with_same_ik_solver():
     planner = GraphReentry.__new__(GraphReentry)
     planner.lo, planner.hi = -np.ones(7), np.ones(7)
     planner.kin = SimpleNamespace(ik_right_arm=lambda *_: SimpleNamespace(q_arm7=np.zeros(7), failed=False))
-    planner.target_pose = lambda *_: np.eye(4)
+    planner.graph = SimpleNamespace(rotation=np.repeat(np.eye(3)[None], 11, axis=0), pad=np.zeros((11, 3)))
+    planner.offset = np.zeros(3)
     first = candidate(10, 10, 1., 0., 2.)
     second = candidate(10, 9, 1., 2., 3.)
     planner.candidates = lambda *_: [first, second]

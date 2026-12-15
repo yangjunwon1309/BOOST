@@ -49,6 +49,7 @@ from .empty_grasp_recovery import (
 from .grasp_guard_capture import GraspGuardCapture
 from .graph_reentry import GraphReentry, PLAN_TIMEOUT_S, default_stability
 from .graph_state import POOLED_FILE, PooledLog, PTransform, state_record
+from .support_reentry import SupportReentry, default_support
 from .parcel_drag_vision import HeadProjection, ParcelDragObserver
 from .real_policy_episodes import PolicyEpisodeRecorder
 
@@ -418,21 +419,35 @@ def advance_graph_reentry(job, recovery, planner, worker, session, sample, histo
             evidence = {"vision_obs_ns": capture_ns}
             try:
                 features = future.result()
-                if open_capture is not None:
-                    open_capture.finish(key_sent, features, capture_ns, sample, q29, pose)
+                graph_state = (open_capture.finish(key_sent, features, capture_ns, sample, q29, pose)
+                               if open_capture is not None else None)
                 if not active:
                     return None
                 _, a = features
                 evidence["a"] = a.tolist()
-                plan, info = planner.plan(a, sample.q, q29, pose)
+                if graph_state is not None:
+                    evidence["graph_state"] = graph_state
+                if recovery.config.reentry == "support":
+                    if graph_state is None:
+                        recovery.plan_failed(sample, "no_graph_state", evidence)
+                        return None
+                    plan, info = planner.plan(graph_state, q29, pose)
+                else:
+                    plan, info = planner.plan(a, sample.q, q29, pose)
             except (ValueError, RuntimeError, ArithmeticError, OSError) as exc:
                 if active:
-                    recovery.plan_failed(sample, f"graph planning failed: {exc}", evidence)
+                    if recovery.config.reentry == "support":
+                        recovery.plan_failed(sample, "feature_or_plan_failed", evidence | {"error": str(exc)})
+                    else:
+                        recovery.plan_failed(sample, f"graph planning failed: {exc}", evidence)
                 return None
             if time.monotonic_ns() - recovery.plan_since >= PLAN_TIMEOUT_S * 1e9:
-                recovery.plan_failed(sample, "plan_timeout", evidence)
+                timeout_info = ({"live": plan.live if plan is not None else info.get("live")}
+                                if recovery.config.reentry == "support" else {})
+                recovery.plan_failed(sample, "plan_timeout", evidence | timeout_info)
             elif plan is None:
-                recovery.plan_failed(sample, info["reason"], evidence)
+                diagnostics = {k: v for k, v in info.items() if k != "reason"} if recovery.config.reentry == "support" else {}
+                recovery.plan_failed(sample, info["reason"], evidence | diagnostics)
             else:
                 recovery.enter_back_target(sample, plan.target_q7, evidence | plan.summary())
             return None
@@ -1805,7 +1820,7 @@ def parse_args(argv=None):
                         help=f"Demo hold q percentile for the lower bound (0–50; default: {RecoveryConfig.hold_q_pct:g}); "
                              "requires --empty-grasp-recovery")
     parser.add_argument("--grasp-support-dir", type=Path, help="defaults to grasp_support beside the readout pack")
-    parser.add_argument("--recovery-reentry", choices=("history", "graph"), default="history",
+    parser.add_argument("--recovery-reentry", choices=("history", "graph", "support"), default="history",
                         help="Choose the approach to revisit after a failed grasp")
     parser.add_argument("--graph-pack", type=Path, help="Verified demonstration graph for state logging and reentry")
     parser.add_argument("--head-rotation", type=int, choices=(0, 180),
@@ -1869,8 +1884,10 @@ def parse_args(argv=None):
         parser.error("--parcel-drag-release-fraction must be in [0, 1]")
     if not args.empty_grasp_recovery and (args.grasp_retries is not None or args.grasp_hold_q_pct is not None):
         parser.error("--grasp-retries and --grasp-hold-q-pct require --empty-grasp-recovery")
-    if args.recovery_reentry == "graph" and (not args.empty_grasp_recovery or args.graph_pack is None):
-        parser.error("--recovery-reentry graph requires --empty-grasp-recovery and --graph-pack")
+    if args.recovery_reentry in ("graph", "support") and (not args.empty_grasp_recovery or args.graph_pack is None):
+        parser.error(f"--recovery-reentry {args.recovery_reentry} requires --empty-grasp-recovery and --graph-pack")
+    if args.recovery_reentry == "support" and not default_support(args.graph_pack).is_file():
+        parser.error(f"support artifact is missing: {default_support(args.graph_pack)}")
     if args.grasp_retries is not None and args.grasp_retries < -1:
         parser.error("--grasp-retries must be -1 or a non-negative integer")
     if args.grasp_hold_q_pct is not None and not 0 <= args.grasp_hold_q_pct <= 50:
@@ -1958,14 +1975,19 @@ def main():
     kin = G1Dex1Model()
     args.graph_reentry = None
     reentry_config = {"mode": args.recovery_reentry}
-    if args.recovery_reentry == "graph":
+    if args.recovery_reentry in ("graph", "support"):
         lo, hi = right_limits()
         margin = cfg["joint_margin_rad"]
-        args.graph_reentry = GraphReentry(args.graph_pack, default_stability(args.graph_pack), kin,
-                                          args.pad_offset, lo + margin, hi - margin)
+        if args.recovery_reentry == "support":
+            args.graph_reentry = SupportReentry(args.graph_pack, default_support(args.graph_pack), kin,
+                                               args.pad_offset, lo + margin, hi - margin)
+            reentry_config["support_sha256"] = args.graph_reentry.support_sha256
+        else:
+            args.graph_reentry = GraphReentry(args.graph_pack, default_stability(args.graph_pack), kin,
+                                             args.pad_offset, lo + margin, hi - margin)
+            reentry_config["stability_sha256"] = args.graph_reentry.stability_sha256
         args.graph_reentry.graph.verify_readout(args.readout_dir)
-        reentry_config.update(graph_pack_manifest_sha256=args.graph_reentry.graph.manifest_sha256,
-                              stability_sha256=args.graph_reentry.stability_sha256)
+        reentry_config["graph_pack_manifest_sha256"] = args.graph_reentry.graph.manifest_sha256
     workspace = make_workspace(kin, cfg, args.publish)
     log_dir = args.log_dir or DATA_ROOT / "gc_v2_real" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     log_dir.mkdir(parents=True, exist_ok=False)

@@ -201,6 +201,35 @@ class Plan:
                 "top5": [candidate.summary() for candidate in self.top5], "elapsed_ms": self.elapsed_ms}
 
 
+def target_pose(graph, offset, current, node, target_node):
+    pose = np.eye(4)
+    pose[:3, :3] = current[:3, :3] @ (graph.rotation[node].T @ graph.rotation[target_node])
+    pad = current[:3, 3] + current[:3, :3] @ offset + (graph.pad[target_node] - graph.pad[node])
+    pose[:3, 3] = pad - pose[:3, :3] @ offset
+    return pose
+
+
+def relative_motion(graph, node, targets):
+    moves = np.linalg.norm(graph.pad[targets] - graph.pad[node], axis=-1) * 1000.
+    angles = rotation_distance_deg(graph.rotation[node], graph.rotation[targets])
+    return moves, angles, moves / graph.v_p + angles / graph.v_r
+
+
+def solve_ranked(kin, lo, hi, graph, offset, ranked, q29_now, T_hand_now, started, timeout_s):
+    for candidate in ranked[:IK_LIMIT]:
+        if timeout_s is not None and time.perf_counter() - started >= timeout_s:
+            return None, {"reason": "plan_timeout", "elapsed_ms": (time.perf_counter() - started) * 1000.}
+        pose = target_pose(graph, offset, T_hand_now, candidate.node, candidate.target_node)
+        solution = kin.ik_right_arm(q29_now, pose)
+        q = solution.q_arm7
+        if not solution.failed and np.all((lo <= q) & (q <= hi)):
+            elapsed = (time.perf_counter() - started) * 1000.
+            if timeout_s is not None and elapsed >= timeout_s * 1000.:
+                return None, {"reason": "plan_timeout", "elapsed_ms": elapsed}
+            return Plan(q, pose, candidate, tuple(ranked[:5]), elapsed), {"reason": "graph_target"}
+    return None, {"reason": "ik_failed_all", "elapsed_ms": (time.perf_counter() - started) * 1000.}
+
+
 class GraphReentry:
     def __init__(self, pack_dir, stability_path, kin, o_f_tip, joint_lo, joint_hi):
         self.graph = ReentryGraph(pack_dir)
@@ -218,10 +247,9 @@ class GraphReentry:
             match = graph.kappa * float(np.linalg.norm(a - graph.a[node]))
             targets = graph.preceding_open(node)
             targets = targets[np.isfinite(self.U[targets])]
-            moves = np.linalg.norm(graph.pad[targets] - graph.pad[node], axis=-1) * 1000.
-            angles = rotation_distance_deg(graph.rotation[node], graph.rotation[targets])
-            for target, mm, deg in zip(targets, moves, angles, strict=True):
-                move = float(mm / graph.v_p + deg / graph.v_r)
+            moves, angles, costs = relative_motion(graph, node, targets)
+            for target, mm, deg, cost in zip(targets, moves, angles, costs, strict=True):
+                move = float(cost)
                 unstable = float(self.U[target])
                 candidates.append(ReentryCandidate(
                     int(node), int(target), str(graph.names[graph.trial[node]]), int(graph.row[node]), int(graph.row[target]),
@@ -231,13 +259,7 @@ class GraphReentry:
         return sorted(candidates, key=lambda c: (c.score_rows, c.node, c.target_node))
 
     def target_pose(self, current, candidate):
-        start, end = candidate.node, candidate.target_node
-        graph = self.graph
-        pose = np.eye(4)
-        pose[:3, :3] = current[:3, :3] @ (graph.rotation[start].T @ graph.rotation[end])
-        pad = current[:3, 3] + current[:3, :3] @ self.offset + (graph.pad[end] - graph.pad[start])
-        pose[:3, 3] = pad - pose[:3, :3] @ self.offset
-        return pose
+        return target_pose(self.graph, self.offset, current, candidate.node, candidate.target_node)
 
     def plan(self, a_now, q_now, q29_now, T_hand_now):
         started = time.perf_counter()
@@ -250,18 +272,8 @@ class GraphReentry:
         return self.solve_ranked(ranked, q29_now, T_hand_now, started)
 
     def solve_ranked(self, ranked, q29_now, T_hand_now, started, *, timeout_s=PLAN_TIMEOUT_S):
-        for candidate in ranked[:IK_LIMIT]:
-            if timeout_s is not None and time.perf_counter() - started >= timeout_s:
-                return None, {"reason": "plan_timeout", "elapsed_ms": (time.perf_counter() - started) * 1000.}
-            pose = self.target_pose(T_hand_now, candidate)
-            solution = self.kin.ik_right_arm(q29_now, pose)
-            q = solution.q_arm7
-            if not solution.failed and np.all((self.lo <= q) & (q <= self.hi)):
-                elapsed = (time.perf_counter() - started) * 1000.
-                if timeout_s is not None and elapsed >= timeout_s * 1000.:
-                    return None, {"reason": "plan_timeout", "elapsed_ms": elapsed}
-                return Plan(q, pose, candidate, tuple(ranked[:5]), elapsed), {"reason": "graph_target"}
-        return None, {"reason": "ik_failed_all", "elapsed_ms": (time.perf_counter() - started) * 1000.}
+        return solve_ranked(self.kin, self.lo, self.hi, self.graph, self.offset, ranked, q29_now,
+                            T_hand_now, started, timeout_s)
 
 
 def default_stability(pack_dir):
@@ -280,6 +292,11 @@ def main():
     diagnose.add_argument("--graph-pack", type=Path, required=True)
     state = commands.add_parser("state-selftest")
     state.add_argument("--graph-pack", type=Path, required=True)
+    support = commands.add_parser("build-support")
+    support.add_argument("--graph-pack", type=Path, required=True)
+    support.add_argument("--out", type=Path)
+    check = commands.add_parser("support-check")
+    check.add_argument("--graph-pack", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "build-stability":
         started = time.perf_counter()
@@ -293,10 +310,18 @@ def main():
         from .graph_reentry_diag import run_diagnostics
 
         run_diagnostics(args.graph_pack)
-    else:
+    elif args.command == "state-selftest":
         from .graph_state import state_selftest
 
         state_selftest(args.graph_pack)
+    elif args.command == "build-support":
+        from .support_reentry import build_support, default_support
+
+        build_support(args.graph_pack, args.out or default_support(args.graph_pack))
+    else:
+        from .support_reentry_offline import support_check
+
+        support_check(args.graph_pack)
 
 
 if __name__ == "__main__":

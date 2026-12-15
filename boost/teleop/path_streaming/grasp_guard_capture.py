@@ -46,7 +46,7 @@ class GraspGuardCapture:
     def update(self, history, *, flush=False):
         if not self.pending:
             return
-        pairs = sorted(((obs - int(max(ages) * 1e6), frames)
+        pairs = sorted(((obs - round(max(ages) * 1e6), frames)
                         for obs, _, _, _, frames, ages, _, _ in history
                         if len(frames) == 2 and all(frame.bgr is not None for frame in frames)),
                        key=lambda pair: pair[0])

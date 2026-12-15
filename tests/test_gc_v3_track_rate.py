@@ -12,7 +12,8 @@ from boost.teleop.path_streaming.empty_grasp_recovery import HoldBand, RecoveryC
 
 @pytest.mark.parametrize(("preemption", "flow_hz"), [(None, None), (None, 5.), (None, 8.33), ("session", None),
                                                       ("grasp", None), ("ik", None), ("drag", None),
-                                                      ("selection", None), ("selection_ik", None)])
+                                                      ("selection", None), ("selection_ik", None),
+                                                      ("state_log", None), ("state_log_no_pack", None)])
 def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, preemption, flow_hz):
     frames = [SimpleNamespace(sequence=1, capture_monotonic_time_ns=1, bgr=None)] * 2
     blocked = threading.Event()
@@ -26,6 +27,7 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
     began_test = time.monotonic()
     lpf_enabled = preemption in ("grasp", "drag") or flow_hz == 5.
     continuity = preemption in ("selection", "selection_ik")
+    state_log = preemption in ("state_log", "state_log_no_pack")
     snapshots, selected_samples, executor_chunks = [], [], []
 
     def robot(x=0.):
@@ -85,10 +87,12 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
                 assert release.wait(1.0), "control loop stopped polling during Flow"
             chunk = np.tile([0., 0., 0., 1., 0., 0., 0., 1., 0., 5.4], (5, 1))
             chunk[:, 0] = np.arange(5) * .03
-            if calls == 2 and preemption is not None:
+            if calls == 2 and preemption is not None and not state_log:
                 chunk[:, 0] += .12
             if preemption == "grasp":
                 chunk[2:, 9] = 0.
+            if state_log and calls == 1:
+                return np.zeros(156), chunk, 0., np.ones((2, 768)), np.ones(128), None, 0., None
             return np.zeros(156), chunk, 0., None, None, None, 0., None
 
     class Kin:
@@ -176,6 +180,8 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
                            chunk_select_n=2, chunk_select_seed=4)
     model = SimpleNamespace(policy="gc_v3", checkpoint="mock", is_v3=True, encode_v3=lambda *_: None,
                             state=lambda *_: None, predict=lambda *_: None)
+    if preemption == "state_log":
+        args.ptransform = SimpleNamespace(project=lambda _: np.full(128, .1))
     cfg = source.load_config(source.CONFIG, "raw")
     if preemption in ("grasp", "drag"):
         args.grasp_support = SimpleNamespace(
@@ -242,6 +248,12 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
     assert [p["sequence"] for p in packets] == list(range(1, len(packets) + 1))
     decisions = [r for r in records if r["type"] == "decision"]
     assert all("chunk_select" not in r for r in records)
+    if state_log:
+        recorded = decisions[0]["graph_state"]
+        assert set(recorded) == {"a", "p", "q", "dq", "g1_q", "pad", "hand_r6", "capture_ns", "pooled_rec"}
+        assert recorded["p"] == ([.1] * 128 if preemption == "state_log" else None)
+        assert recorded["capture_ns"] == decisions[0]["vision_obs_ns"] - 10_000_000
+        assert "graph_state" not in decisions[1]
     if preemption == "grasp":
         assert calls == 2 and len(decisions) == 1
         assert guard_fault == "grasp_guard: close not delivered"

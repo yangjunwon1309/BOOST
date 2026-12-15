@@ -165,7 +165,7 @@ def test_runtime_waits_for_post_open_images_and_ignores_old_session(monkeypatch,
     def submit(*request):
         requests.append(request)
         future = Future()
-        future.set_result(np.zeros(128))
+        future.set_result((np.zeros((2, 768)), np.zeros(128)))
         return future
 
     worker = SimpleNamespace(submit=submit)

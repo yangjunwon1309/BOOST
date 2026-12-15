@@ -278,6 +278,8 @@ def main():
     offline.add_argument("--graph-pack", type=Path, required=True)
     diagnose = commands.add_parser("reentry-diag")
     diagnose.add_argument("--graph-pack", type=Path, required=True)
+    state = commands.add_parser("state-selftest")
+    state.add_argument("--graph-pack", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "build-stability":
         started = time.perf_counter()
@@ -287,10 +289,14 @@ def main():
         from .graph_reentry_offline import offline_check
 
         offline_check(args.graph_pack)
-    else:
+    elif args.command == "reentry-diag":
         from .graph_reentry_diag import run_diagnostics
 
         run_diagnostics(args.graph_pack)
+    else:
+        from .graph_state import state_selftest
+
+        state_selftest(args.graph_pack)
 
 
 if __name__ == "__main__":

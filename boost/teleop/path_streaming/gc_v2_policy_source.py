@@ -48,6 +48,7 @@ from .empty_grasp_recovery import (
 )
 from .grasp_guard_capture import GraspGuardCapture
 from .graph_reentry import GraphReentry, PLAN_TIMEOUT_S, default_stability
+from .graph_state import POOLED_FILE, PooledLog, PTransform, state_record
 from .parcel_drag_vision import HeadProjection, ParcelDragObserver
 from .real_policy_episodes import PolicyEpisodeRecorder
 
@@ -349,22 +350,84 @@ def readout_pooled_pair(frames, rotation, encoder):
 
 
 def reentry_feature(frames, rotation, encoder, readout):
-    return readout._align_feature(readout_pooled_pair(frames, rotation, encoder))
+    pooled = readout_pooled_pair(frames, rotation, encoder)
+    return pooled, readout._align_feature(pooled)
 
 
-def advance_graph_reentry(job, recovery, planner, worker, session, sample, history, q29, pose, feature_inputs):
+def paired_capture_ns(stamp, ages):
+    return stamp - round(max(ages) * 1e6)
+
+
+class OpenStateCapture:
+    def __init__(self, mode, ptransform, binary, pad_offset, log):
+        self.mode, self.ptransform, self.binary, self.pad_offset = mode, ptransform, binary, pad_offset
+        self.log = log
+        self.pending = self.job = None
+
+    def opened(self, session, stamp):
+        self.pending = (session, stamp)
+
+    def failed(self, key, sample, exc):
+        self.pending = None
+        self.log({"type": "grasp_guard_open_state_error", "session": key[0], "obs_ns": sample.t,
+                  "t_open_done": key[1], "error": str(exc)})
+
+    def finish(self, key, features, capture_ns, sample, q29, pose):
+        if self.pending != key:
+            return None
+        pooled, a = features
+        try:
+            record = state_record(pooled, a, self.ptransform, self.binary, sample.q, sample.dq, q29, pose,
+                                  self.pad_offset, capture_ns)
+        except (ValueError, RuntimeError, ArithmeticError, OSError) as exc:
+            self.failed(key, sample, exc)
+            return None
+        self.pending = None
+        self.log({"type": "grasp_guard_open_state", "session": key[0], "obs_ns": sample.t,
+                  "t_open_done": key[1], "mode": self.mode, "graph_state": record})
+        return record
+
+    def tick(self, session, sample, history, q29, pose, worker, feature_inputs, *, planning):
+        if self.pending is not None and self.pending[0] != session:
+            self.pending = None
+        if self.job is not None and self.job[1].done():
+            key, future, capture_ns = self.job
+            self.job = None
+            if self.pending == key:
+                try:
+                    self.finish(key, future.result(), capture_ns, sample, q29, pose)
+                except (ValueError, RuntimeError, ArithmeticError, OSError) as exc:
+                    self.failed(key, sample, exc)
+        if self.pending is None or self.job is not None or planning:
+            return
+        for stamp, _, _, _, frames, ages, *_ in history:
+            capture_ns = paired_capture_ns(stamp, ages)
+            if capture_ns > self.pending[1]:
+                self.job = self.pending, worker.submit(reentry_feature, frames, *feature_inputs), capture_ns
+                return
+
+
+def advance_graph_reentry(job, recovery, planner, worker, session, sample, history, q29, pose, feature_inputs,
+                          open_capture=None):
     key = session, recovery.plan_since
     if job is not None and job[1].done():
         key_sent, future, capture_ns = job
         job = None
-        if recovery.state == "PLAN" and key_sent == key:
+        active = recovery.state == "PLAN" and key_sent == key
+        if active or (open_capture is not None and key_sent[0] == session and open_capture.pending == key_sent):
             evidence = {"vision_obs_ns": capture_ns}
             try:
-                a = future.result()
+                features = future.result()
+                if open_capture is not None:
+                    open_capture.finish(key_sent, features, capture_ns, sample, q29, pose)
+                if not active:
+                    return None
+                _, a = features
                 evidence["a"] = a.tolist()
                 plan, info = planner.plan(a, sample.q, q29, pose)
-            except (ValueError, RuntimeError, ArithmeticError) as exc:
-                recovery.plan_failed(sample, f"graph planning failed: {exc}", evidence)
+            except (ValueError, RuntimeError, ArithmeticError, OSError) as exc:
+                if active:
+                    recovery.plan_failed(sample, f"graph planning failed: {exc}", evidence)
                 return None
             if time.monotonic_ns() - recovery.plan_since >= PLAN_TIMEOUT_S * 1e9:
                 recovery.plan_failed(sample, "plan_timeout", evidence)
@@ -376,7 +439,7 @@ def advance_graph_reentry(job, recovery, planner, worker, session, sample, histo
     if job is None and recovery.state == "PLAN" and history:
         stamp, _, _, _, frames, ages, *_ = history[-1]
         # Both images must have been captured after the gripper opened.
-        capture_ns = stamp - round(max(ages) * 1e6)
+        capture_ns = paired_capture_ns(stamp, ages)
         if capture_ns > recovery.plan_since:
             future = worker.submit(reentry_feature, frames, *feature_inputs)
             job = key, future, capture_ns
@@ -673,6 +736,8 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         if not camera_cfg.get(camera, {}).get("enable_recording_zmq"):
             raise ValueError(f"enable TIM2 recording frames for {camera}")
     with ExitStack() as stack:
+        binary = stack.enter_context(PooledLog(log_dir))
+        ptransform = getattr(args, "ptransform", None)
         camera_buffer = CameraFrameBuffer()
         cameras = RecordingImageClient(
             hosts, camera_cfg, cameras=CAMERAS, decode_cameras=CAMERAS,
@@ -713,7 +778,11 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                                   args.chunk_select_noise)
         select_rng = np.random.default_rng(args.chunk_select_seed) if args.chunk_select == "continuity" else None
         reentry = getattr(args, "graph_reentry", None)
-        worker = stack.enter_context(ThreadPoolExecutor(max_workers=1)) if fast_track or reentry is not None else None
+        readout_engine = getattr(args, "decision_readout", None)
+        open_capture = (OpenStateCapture(recovery.config.reentry, ptransform, binary, args.pad_offset, log)
+                        if recovery is not None and readout_engine is not None else None)
+        worker = (stack.enter_context(ThreadPoolExecutor(max_workers=1))
+                  if fast_track or reentry is not None or open_capture is not None else None)
         reentry_job = None
         flow_job = None
         readout_job = None
@@ -739,13 +808,14 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         ready_until_ns = 0
         last_sensor_fault_ns = 0
         dex1_summary = ""
-        readout_engine = getattr(args, "decision_readout", None)
         if recovery is not None:
             def guard_view(frames, q_s, camera_ns):
                 pooled = readout_pooled_pair(frames, args.head_rotation, inference.encoder)
                 align = readout_engine._align_feature(pooled)
                 return {"view_source": "align", "camera_ns": camera_ns, "a": np.round(align, 4).tolist(),
                         "tau": recovery.support.config["tau"], "tau_hold": recovery.support.config["tau_hold"],
+                        "graph_state": state_record(pooled, align, ptransform, binary, q_s, None, None, None,
+                                                    args.pad_offset, camera_ns),
                         **{kind: recovery.support.evaluate(align, q_s, kind) for kind in ("hold", "approach")}}
 
             guard_capture = GraspGuardCapture(log_dir / "guard_frames", guard_view, log)
@@ -912,14 +982,21 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         evidence = drag_observer.poll(drag_key, recovery.state, head_sample, now)
                         if evidence is not None:
                             recovery.observe_drag(evidence)
+                    was_opening = recovery.state == "OPEN"
                     recovery_command = recovery.step(guard_sample, pad_error_mm=pad_error)
+                    if open_capture is not None and was_opening and recovery.state in ("BACK", "PLAN", "RUN"):
+                        open_capture.opened(session, obs)
                     if reentry is not None:
                         reentry_job = advance_graph_reentry(
                             reentry_job, recovery, reentry, worker, session, guard_sample,
                             () if proprio_only else history, robot.q, ee,
-                            (args.head_rotation, inference.encoder, readout_engine),
+                            (args.head_rotation, inference.encoder, readout_engine), open_capture,
                         )
                         recovery_command = recovery.command()
+                    if open_capture is not None:
+                        open_capture.tick(session, guard_sample, () if proprio_only else history, robot.q, ee,
+                                          worker, (args.head_rotation, inference.encoder, readout_engine),
+                                          planning=recovery.state == "PLAN" or reentry_job is not None)
                     if recovery.resume_ns != resume_before:
                         executor = None
                         active_chunk_ns = None
@@ -1218,6 +1295,18 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                                     "decision_index": decision_record["decision_index"],
                                     "approach_support": approach["rows"] > 0 if align_feature is not None else None,
                                 })
+                    if due and pooled_pair is not None:
+                        try:
+                            a_for_log = align_feature
+                            if a_for_log is None and readout_engine is not None:
+                                a_for_log = readout_engine._align_feature(pooled_pair)
+                            capture_ns = (paired_capture_ns(flow_source_ns, flow_ages) if fast_track
+                                          else paired_capture_ns(obs, ages))
+                            decision_record["graph_state"] = state_record(
+                                pooled_pair, a_for_log, ptransform, binary, *hand, robot.q, ee, args.pad_offset, capture_ns,
+                            )
+                        except (ValueError, RuntimeError, ArithmeticError, OSError) as exc:
+                            log({"type": "graph_state_error", "session": session, "obs_ns": obs, "error": str(exc)})
                     if due or selected is not None:
                         log(decision_record)
                     if readout_due and pooled_pair is not None and readout_job is None:
@@ -1718,7 +1807,7 @@ def parse_args(argv=None):
     parser.add_argument("--grasp-support-dir", type=Path, help="defaults to grasp_support beside the readout pack")
     parser.add_argument("--recovery-reentry", choices=("history", "graph"), default="history",
                         help="Choose the approach to revisit after a failed grasp")
-    parser.add_argument("--graph-pack", type=Path, help="Verified demonstration graph for recovery reentry")
+    parser.add_argument("--graph-pack", type=Path, help="Verified demonstration graph for state logging and reentry")
     parser.add_argument("--head-rotation", type=int, choices=(0, 180),
                         help="Additional whole-frame rotation before the training crop")
     parser.add_argument("--readout-dir", type=Path,
@@ -1814,6 +1903,7 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
+    args.ptransform = PTransform(args.graph_pack) if args.graph_pack is not None else None
     poll_ns = waypoint_poll_ns(args.policy, args.executor, args.motion_profile, args.track_hz)
     offline_mode = args.check_artifacts or args.verify_recorded is not None or args.readout_selftest
     cfg = load_config(args.config, args.motion_profile)
@@ -1887,6 +1977,11 @@ def main():
         "approach_arm_smoothing_tau": args.approach_arm_smoothing_tau,
         "empty_grasp_recovery": args.empty_grasp_recovery,
         "recovery_reentry": reentry_config,
+        "state_log": {
+            "pooled_file": POOLED_FILE,
+            "p_transform_sha256": args.ptransform.sha256 if args.ptransform is not None else None,
+            "graph_pack_manifest_sha256": args.ptransform.manifest_sha256 if args.ptransform is not None else None,
+        },
         "grasp_support": ({"runtime_config": asdict(args.recovery_config), "hold_band": asdict(args.hold_band),
                            "config": args.grasp_support.config,
                            "manifest": args.grasp_support.manifest} if args.grasp_support is not None else None),

@@ -46,7 +46,7 @@ def stability_by_close(planner):
     return result
 
 
-def verify_identity(graph, readout_path, bundle, checkpoint, data_root, output):
+def verify_identity(graph, readout_path, bundle, checkpoint, data_root, output, *, ptransform=None, p_limit=None):
     import cv2
     import torch
     from transformers import AutoModel
@@ -72,15 +72,22 @@ def verify_identity(graph, readout_path, bundle, checkpoint, data_root, output):
         raise ValueError("Graph reentry requires four identity rows")
     jpegtran = shutil.which("jpegtran") or str(data_root.parent / "boost_eval_in/preflight_tools/local/usr/bin/jpegtran")
     results = []
-    for trial, row, a_ref in zip(reference["trial"], reference["source_row"], reference["a"], strict=True):
+    for index, (trial, row, a_ref) in enumerate(zip(reference["trial"], reference["source_row"], reference["a"], strict=True)):
         images = readout_identity_frames(rows[(str(trial), int(row))], data_root, jpegtran)
         frames = [SimpleNamespace(bgr=images[camera]) for camera in ("head", "right_wrist")]
-        a = reentry_feature(frames, 0, encoder, readout)
+        pooled, a = reentry_feature(frames, 0, encoder, readout)
         delta = np.asarray(a, dtype=np.float64) - a_ref
-        results.append({"trial": str(trial), "source_row": int(row), "max_abs": float(np.max(np.abs(delta))),
-                        "l2": float(np.linalg.norm(delta))})
+        record = {"trial": str(trial), "source_row": int(row), "max_abs": float(np.max(np.abs(delta))),
+                  "l2": float(np.linalg.norm(delta))}
+        if ptransform is not None:
+            p_delta = ptransform.project(pooled).astype(np.float64) - reference["p"][index]
+            record["p_l2"] = float(np.linalg.norm(p_delta))
+        results.append(record)
     result = {"max_abs_limit": ALIGN_ABS_LIMIT, "rows": results,
               "passed": all(r["max_abs"] <= ALIGN_ABS_LIMIT for r in results)}
+    if ptransform is not None:
+        result["p_l2_limit"] = p_limit
+        result["passed"] = result["passed"] and all(r["p_l2"] <= p_limit for r in results)
     (output / "identity_check.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(f"V1 identity: {json.dumps(result)}", flush=True)
     if not result["passed"]:

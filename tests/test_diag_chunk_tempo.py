@@ -6,6 +6,7 @@ from boost.perception.policy_learning.diag_chunk_tempo import (
     _assert_shared_label_structure,
     _jump_values,
     _metrics_from_pads,
+    _model_policy_key,
     _reversal_flags,
     _temperature_weights,
     _validate_initial,
@@ -85,6 +86,12 @@ class DiagChunkTempoTests(unittest.TestCase):
         bad_obj = labels_obj | {"weights": np.asarray([[0., 1.]])}
         with self.assertRaisesRegex(PolicyLearningError, "shared weights"):
             _assert_shared_label_structure(labels, bad_obj)
+
+    def test_policy_display_names_select_expected_flow_condition_dimensions(self):
+        self.assertEqual(_model_policy_key("BC"), "bc")
+        self.assertEqual(_model_policy_key("GC_obj"), "gc")
+        with self.assertRaisesRegex(ValueError, "unknown diagnostic policy"):
+            _model_policy_key("BC v3")
 
 
 if __name__ == "__main__":

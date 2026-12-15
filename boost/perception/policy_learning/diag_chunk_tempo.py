@@ -540,6 +540,14 @@ def _make_condition(rows: dict[str, np.ndarray], selected: np.ndarray,
     return condition
 
 
+def _model_policy_key(policy_name: str) -> str:
+    mapping = {"BC": "bc", "GC_obj": "gc"}
+    try:
+        return mapping[policy_name]
+    except KeyError as exc:
+        raise ValueError(f"unknown diagnostic policy name: {policy_name!r}") from exc
+
+
 def _policy_chunks(policy: str, checkpoint: Path, rows: dict[str, np.ndarray],
                    indices: np.ndarray, initial: np.ndarray | torch.Tensor,
                    *, row_frame: np.ndarray | None = None, token_cache: np.ndarray | None = None,
@@ -826,7 +834,7 @@ def _inference_policy(policy_name: str, checkpoint: Path, rows: dict[str, np.nda
         raise PolicyLearningError("diag_chunk_tempo policy inference requires CUDA")
     device = torch.device("cuda")
     torch.cuda.reset_peak_memory_stats(device)
-    policy = "bc" if policy_name == "BC v3" else "gc"
+    policy = _model_policy_key(policy_name)
     baseline_started = time.perf_counter()
     baseline = v3_stages._predict_training_rows(
         policy, rows, indices, checkpoint_path=checkpoint)
@@ -1426,6 +1434,7 @@ def run_diag_chunk_tempo() -> dict:
                     "The runner environment has no pytest or matplotlib; tests use Python unittest and figures use the existing OpenCV runtime, without adding dependencies.",
                     "The first Part L attempt incorrectly required GC-obj translated goal tensors to equal the source GC goals. The check now requires only shared row/weight/energy/candidate arrays to match; a regression test covers translated goals.",
                     "The second Part L attempt expected the same per-row metrics dictionary shape for label sources and computed labels. Label-source excluded-row counts now derive from the corresponding demo-chunk lengths.",
+                    "The first policy checkpoint load mapped the display name `BC` to the GC model. The explicit name-to-model mapping now selects the 220-D BC flow and 228-D GC-obj flow; both saved checkpoint dimensions match their summaries.",
                 ],
                 "figures": [str(FIGURE_DIR / path.name) for path in figure_paths],
                 "hard_checks": {

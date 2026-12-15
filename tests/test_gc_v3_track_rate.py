@@ -10,13 +10,15 @@ from boost.teleop.path_streaming import gc_v2_policy_source as source
 from boost.teleop.path_streaming.empty_grasp_recovery import HoldBand, RecoveryConfig
 
 
-@pytest.mark.parametrize("preemption", [None, "session", "grasp", "ik"])
-def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, preemption):
+@pytest.mark.parametrize(("preemption", "flow_hz"), [(None, None), (None, 5.), (None, 8.33), ("session", None),
+                                                      ("grasp", None), ("ik", None)])
+def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, preemption, flow_hz):
     frames = [SimpleNamespace(sequence=1, capture_monotonic_time_ns=1, bgr=None)] * 2
     blocked = threading.Event()
     release = threading.Event()
     records, packets = [], []
     session = "first"
+    began = None
     calls = 0
     sent_close = False
     guard_fault = None
@@ -73,14 +75,18 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
             return SimpleNamespace(q_arm7=target, failed=failed, position_error_m=0., rotation_error_rad=0.)
 
     def receive(_):
-        nonlocal session
+        nonlocal session, began
         if guard_fault is not None:
             raise StopIteration
+        now = time.monotonic_ns()
+        if began is None:
+            began = now
         if preemption == "session" and blocked.is_set() and not release.is_set():
             session = "second"
+            began = now
             release.set()
-        return {"session": session, "mode": "policy", "fault": None, "time_ns": time.monotonic_ns(),
-                "policy": "gc_v3", "grip": [False, sent_close]}
+        return {"session": session, "mode": "policy", "fault": None, "time_ns": now,
+                "episode_start_ns": began, "policy": "gc_v3", "grip": [False, sent_close]}
 
     def send(_, packet):
         nonlocal sent_close, guard_fault
@@ -99,6 +105,9 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
         def close(self):
             pass
 
+        def map(self, _name, frame, _now):
+            return frame.capture_monotonic_time_ns, 0
+
     monkeypatch.setitem(sys.modules, "teleop.utils.recording_image_client",
                         SimpleNamespace(RecordingImageClient=Resource))
     for name in ("CameraClocks", "Measurements"):
@@ -116,7 +125,7 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
                            dds_interface=None, arm_smoothing_tau=None, head_rotation=0, readout_every=0,
                            executor="track", pad_offset=np.zeros(3), reach_mm=17.,
                            max_decisions=3 if preemption == "ik" else 2,
-                           grip_threshold=4.6, motion_profile="raw", track_hz=50)
+                           grip_threshold=4.6, motion_profile="raw", track_hz=50, flow_hz=flow_hz)
     model = SimpleNamespace(policy="gc_v3", checkpoint="mock", is_v3=True, encode_v3=lambda *_: None,
                             state=lambda *_: None, predict=lambda *_: None)
     cfg = source.load_config(source.CONFIG, "raw")
@@ -154,7 +163,8 @@ def test_waypoint_control_continues_while_flow_is_busy(monkeypatch, tmp_path, pr
         assert calls == 2
         assert [p["executor_k"] for p in packets] == [1, 2, 2]
         assert any(r["type"] == "executor_tick" for r in records)
-        assert decisions[1]["vision_obs_ns"] - decisions[0]["vision_obs_ns"] == 200_000_000
+        expected_period_ns = {None: 160_000_000, 5.: 200_000_000, 8.33: 120_000_000}[flow_hz]
+        assert decisions[1]["vision_obs_ns"] - decisions[0]["vision_obs_ns"] == expected_period_ns
 
 
 def test_thor_track_rate_leaves_other_modes_at_25_hz():
@@ -163,3 +173,12 @@ def test_thor_track_rate_leaves_other_modes_at_25_hz():
     assert source.waypoint_poll_ns("gc_v3", "wp0", "raw") == 40_000_000
     assert source.waypoint_poll_ns("gc_v3", "track", "direct") == 40_000_000
     assert source.waypoint_poll_ns("bc_v3", "track", "raw") == 40_000_000
+
+
+def test_flow_rate_defaults_for_other_policies_are_unchanged():
+    assert source.policy_flow_hz("gc_v3", "track", "raw") == 6.25
+    assert source.policy_flow_hz("gc_v3", "track", "raw", 5.) == 5.
+    assert source.policy_flow_hz("gc_v3", "track", "raw", 8.33) == 25. / 3.
+    assert source.policy_flow_hz("gc_v3", "wp0", "raw") == 5.
+    assert source.policy_flow_hz("gc_v3", "track", "direct") == 5.
+    assert source.policy_flow_hz("bc_v3", "track", "raw") == 25.

@@ -2046,7 +2046,8 @@ def main() -> int:
                     label = "policy" if selection is None else "close" if selection else "open"
                     log(f"Right Dex1 target: {label}")
             elif gc_gate is not None and keyboard_command in {"x", TerminalKeyInput.QUIT}:
-                gc_gate.stop("operator stop")
+                gc_gate.stop("operator stop", ended_ns=time.monotonic_ns(),
+                             end_key="q" if keyboard_command == TerminalKeyInput.QUIT else "x")
                 log("GC arm ownership released")
                 if keyboard_command == TerminalKeyInput.QUIT:
                     if recording_active:

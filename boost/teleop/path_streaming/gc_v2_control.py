@@ -149,6 +149,7 @@ class PolicyGate:
         self.queued = None
         self.sequence = -1
         self.armed_ns = 0
+        self.last_episode_end = None
         self.grip_candidate = None
         self.grip_count = 0
         self.grip_override = None
@@ -161,7 +162,12 @@ class PolicyGate:
         self.ready_return = None
         self.ready_reached = False
 
-    def stop(self, reason):
+    def stop(self, reason, *, ended_ns=None, end_key=None):
+        if self.mode == "policy" and ended_ns is not None:
+            self.last_episode_end = {
+                "session": self.session, "start_ns": self.armed_ns, "end_ns": ended_ns,
+                "end_key": end_key, "end_reason": reason or "return_ready",
+            }
         self.mode = "idle"
         self.session = None
         self.policy = None
@@ -189,7 +195,7 @@ class PolicyGate:
         duration = max(PERIOD_NS / 1e9,
                        QUINTIC_PEAK_VELOCITY * distance / self.config["max_velocity_rad_s"],
                        np.sqrt(QUINTIC_PEAK_ACCELERATION * distance / self.config["max_acceleration_rad_s2"]))
-        self.stop(None)
+        self.stop(None, ended_ns=now_ns, end_key="z")
         self.mode = "return_ready"
         self.left_grip, self.right_grip = current_grips
         self.ready_return = start, end, now_ns, int(np.ceil(duration * 1e9))
@@ -502,6 +508,8 @@ class PolicyGate:
             "mode": self.mode, "session": self.session, "fault": self.fault,
             "policy": self.policy,
             "time_ns": now_ns,
+            "episode_start_ns": self.armed_ns if self.mode == "policy" else None,
+            "last_episode_end": self.last_episode_end,
             "anchor": (self.plan["end"] if self.plan else self.anchor).tolist()
             if self.mode == "policy" and self.anchor is not None else None,
             "anchor_sequence": self.plan["sequence"] if self.plan else self.anchor_sequence,

@@ -44,11 +44,16 @@ from .gc_v2_control import (
 from .gc_v2_workspace import Workspace
 from .empty_grasp_recovery import EmptyGraspRecovery, GraspSupport, HoldBand, RecoveryConfig, Sample
 from .grasp_guard_capture import GraspGuardCapture
+from .real_policy_episodes import PolicyEpisodeRecorder
 
 CAMERAS = ("head_camera", "right_wrist_camera")
 TICK_NS = 40_000_000
 FAST_TRACK_TICK_NS = 20_000_000
 FAST_TRACK_REACH_MM = 17.
+GC_POLICIES = ("gc", "gc_abs", "gc_v3")
+RAW_GC_TRACK = ("gc_v3", "track", "raw")
+RAW_GC_TRACK_FLOW_HZ = 6.25
+RAW_GC_TRACK_FLOW_TICKS = {5.: 5, 6.25: 4, 8.33: 3}
 DATA_ROOT = Path(os.environ.get("BOOST_EVAL_DATA", "/home/url/data/boost"))
 
 
@@ -398,9 +403,16 @@ def policy_history(kin, history, history_floor, gc, ee, applied_grip):
 
 
 def waypoint_poll_ns(policy, executor, motion_profile, track_hz=None):
-    if policy == "gc_v3" and executor == "track" and motion_profile == "raw" and track_hz != 25:
+    if (policy, executor, motion_profile) == RAW_GC_TRACK and track_hz != 25:
         return FAST_TRACK_TICK_NS
     return TICK_NS
+
+
+def policy_flow_hz(policy, executor, motion_profile, flow_hz=None):
+    if (policy, executor, motion_profile) == RAW_GC_TRACK:
+        selected = RAW_GC_TRACK_FLOW_HZ if flow_hz is None else flow_hz
+        return 1e9 / (TICK_NS * RAW_GC_TRACK_FLOW_TICKS[selected])
+    return 5. if policy in GC_POLICIES else 25.
 
 
 def current_hand_grips(measurements, now_ns, max_age_ns=TICK_NS):
@@ -510,10 +522,11 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
     recovery = (EmptyGraspRecovery(args.recovery_config, args.grasp_support, args.hold_band)
                 if args.grasp_support is not None and args.publish else None)
     context = zmq.Context.instance()
-    gc = inference.policy in ("gc", "gc_abs", "gc_v3")
+    gc = inference.policy in GC_POLICIES
     raw = cfg.get("raw", False)
     direct = cfg["direct_updates"]
-    decision_period_ns = TICK_NS * (5 if gc else 1)
+    flow_hz = policy_flow_hz(inference.policy, args.executor, args.motion_profile, args.flow_hz)
+    decision_period_ns = round(1e9 / flow_hz)
     poll_ns = waypoint_poll_ns(inference.policy, args.executor, args.motion_profile, args.track_hz)
     fast_track = poll_ns == FAST_TRACK_TICK_NS
     track_tuning = TrackTuning(args.grip_threshold) if fast_track else None
@@ -534,7 +547,7 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         stack.callback(measurements.close)
         observations = ObservationFeed(measurements, camera_buffer, clocks, cfg)
         stack.callback(observations.close)
-        publisher = feedback_socket = None
+        publisher = feedback_socket = episodes = None
         if args.publish:
             publisher = socket_latest(context, zmq.PUB, cfg["plan_endpoint"])
             stack.callback(publisher.close)
@@ -542,8 +555,9 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
             stack.callback(feedback_socket.close)
         print(f"[{inference.policy.upper()}] {'PATH proposal' if args.publish else 'shadow'}; "
               f"{inference.checkpoint}; cameras={hosts}", flush=True)
-        if fast_track:
-            print("[GC] Flow 5 Hz, waypoint checks 50 Hz", flush=True)
+        if (inference.policy, args.executor, args.motion_profile) == RAW_GC_TRACK:
+            print(f"[GC] Flow {round(flow_hz, 2):g} Hz ({decision_period_ns / 1e6:g} ms), "
+                  f"waypoint checks {1e9 / poll_ns:g} Hz", flush=True)
         if args.arm_smoothing_tau is not None:
             print(f"[GC] Requested G1 arm LPF tau={args.arm_smoothing_tau:g}s", flush=True)
         # Warm CUDA before collecting deadlines.
@@ -614,6 +628,10 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         recovery_session = None
         rate_ns = time.monotonic_ns()
         loop_ticks = track_checks = policy_requests = 0
+        if args.publish:
+            episodes = PolicyEpisodeRecorder(log_dir, CAMERAS, camera_buffer.snapshot,
+                                             clocks.map, args.head_rotation)
+            stack.callback(episodes.close)
         while True:
             if fast_track:
                 now = time.monotonic_ns()
@@ -623,16 +641,17 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                     next_tick = now
             next_tick += poll_ns
             loop_ticks += 1
-            if feedback_socket is not None:
-                packet = receive(feedback_socket)
-                if packet is not None:
-                    latest_feedback = packet
+            packet = receive(feedback_socket) if feedback_socket is not None else None
+            if packet is not None:
+                latest_feedback = packet
             now = time.monotonic_ns()
             feedback_age_ns = RAW_TIMEOUT_NS if raw else 90_000_000
             feedback = latest_feedback if latest_feedback and 0 <= now - latest_feedback["time_ns"] <= feedback_age_ns else None
             session = feedback["session"] if feedback is not None and feedback["mode"] == "policy" else None
+            if episodes is not None and feedback is not None and packet is not None:
+                episodes.observe(feedback, now)
             if args.publish:
-                path_status = (feedback["mode"], feedback["fault"]) if feedback else ("offline", None)
+                path_status = (feedback["mode"], feedback["fault"], session) if feedback else ("offline", None, None)
                 if path_status != last_path_status:
                     log({"type": "path_status", "time_ns": now, "mode": path_status[0],
                          "fault": path_status[1], "session": session})
@@ -1402,6 +1421,8 @@ def main():
     parser.add_argument("--executor", choices=EXECUTOR_MODES, default=None)
     parser.add_argument("--track-hz", type=int, choices=(25, 50),
                         help="GC v3 raw track waypoint check rate (default: 50)")
+    parser.add_argument("--flow-hz", type=float, choices=tuple(RAW_GC_TRACK_FLOW_TICKS),
+                        help=f"GC v3 raw track chunk inference rate (default: {RAW_GC_TRACK_FLOW_HZ:g}; 8.33 is 120 ms)")
     parser.add_argument("--reach-mm", type=float, default=None,
                         help="Waypoint reach distance in mm (default: 17 at 50 Hz raw track, otherwise 15)")
     parser.add_argument("--empty-grasp-recovery", action="store_true",
@@ -1433,8 +1454,9 @@ def main():
     if (args.executor is not None or args.reach_mm is not None) and args.policy not in ("bc_v3", "gc_v3"):
         parser.error("--executor and --reach-mm require bc_v3 or gc_v3")
     args.executor = args.executor or "wp0"
-    if args.track_hz is not None and (args.policy, args.executor, args.motion_profile) != ("gc_v3", "track", "raw"):
-        parser.error("--track-hz requires --policy gc_v3 --executor track --motion-profile raw")
+    if ((args.track_hz is not None or args.flow_hz is not None)
+            and (args.policy, args.executor, args.motion_profile) != RAW_GC_TRACK):
+        parser.error("--track-hz and --flow-hz require --policy gc_v3 --executor track --motion-profile raw")
     poll_ns = waypoint_poll_ns(args.policy, args.executor, args.motion_profile, args.track_hz)
     if args.reach_mm is None:
         args.reach_mm = FAST_TRACK_REACH_MM if poll_ns == FAST_TRACK_TICK_NS else 15.
@@ -1531,10 +1553,12 @@ def main():
                            "manifest": args.grasp_support.manifest} if args.grasp_support is not None else None),
         "grip_close_threshold_rad": args.grip_threshold,
         "executor": args.executor, "reach_mm": args.reach_mm,
+        "flow_hz": policy_flow_hz(args.policy, args.executor, args.motion_profile, args.flow_hz),
         "waypoint_poll_hz": 1e9 / poll_ns,
         "track_tuning": asdict(TrackTuning(args.grip_threshold)) if poll_ns == FAST_TRACK_TICK_NS else None,
         "checkpoint": str(inference.checkpoint), "hashes": inference.hashes, "config": cfg,
         "head_rotation": args.head_rotation, "publish": args.publish, "calib_mode": "raw",
+        "episode_logging": "path_keyboard_v1" if args.publish else None,
         "decision_readout": {
             "enabled": args.decision_readout is not None,
             "directory": str(args.readout_dir) if args.decision_readout is not None else None,

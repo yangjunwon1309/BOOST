@@ -164,6 +164,9 @@ def test_ready_return_replaces_policy_and_holds_both_arms_at_zero(gate):
     np.testing.assert_allclose(halfway[control.ARM_JOINTS], q[control.ARM_JOINTS] / 2., atol=1e-8)
     np.testing.assert_array_equal(halfway[:15], q[:15])
     assert gate.outbox.last["mode"] == "return_ready"
+    ended = gate.outbox.last["last_episode_end"]
+    assert ended == {"session": obsolete_plan["session"], "start_ns": NOW, "end_ns": NOW,
+                     "end_key": "z", "end_reason": "return_ready"}
 
     reached = NOW + int(duration * 1e9) + 1
     np.testing.assert_array_equal(tick(gate, q, reached)[control.ARM_JOINTS], np.zeros(14))
@@ -172,6 +175,9 @@ def test_ready_return_replaces_policy_and_holds_both_arms_at_zero(gate):
     gate.ready["time_ns"] = reached
     gate.arm(q, QUAT, reached, (True, False))
     assert gate.mode == "policy" and gate.session != obsolete_plan["session"]
+    tick(gate, q, reached)
+    assert gate.outbox.last["episode_start_ns"] == reached
+    assert gate.outbox.last["last_episode_end"] == ended
 
 
 def test_ready_return_requires_fresh_state_and_clears_on_stop(gate):

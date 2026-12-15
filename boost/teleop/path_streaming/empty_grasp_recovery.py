@@ -8,6 +8,7 @@ import json
 import numpy as np
 
 from boost.perception.policy_learning.grasp_support_pack import GRIP_EPS, sha256
+from .graph_reentry import PLAN_TIMEOUT_S
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class RecoveryConfig:
     parcel_drag: bool = False
     drag_min_plan_m: float = .025
     drag_release_fraction: float = 0.
+    reentry: str = "history"
 
 
 DRAG_STATES = ("DRAG_WAIT", "DRAG_MOVE")
@@ -184,6 +186,7 @@ class EmptyGraspRecovery:
         self.still_q = []
         self.back_choice = None
         self.back_duration = None
+        self.plan_since = None
         self.close_pad_error_mm = None
         self.close_decision_index = None
         self.drag_attempted = False
@@ -330,10 +333,7 @@ class EmptyGraspRecovery:
             self.events.append({"type": "grasp_guard_back", "obs_ns": sample.t, "back": "none"})
             self._resume(sample.t, "back: none")
             return
-        self.back_start = sample.arm_q7.copy()
-        self.back_target = np.asarray(row["arm_q7"]).copy()
-        self.back_duration = max(float(np.max(np.abs(self.back_target - self.back_start))) /
-                                 self.config.back_speed, self.config.min_back_s)
+        self._set_back_target(sample, row["arm_q7"])
         self.events.append({
             "type": "grasp_guard_back", "obs_ns": sample.t, "decision_index": row["decision_index"],
             "source_ns": row["t"], "q_back": self.back_target.tolist(),
@@ -342,6 +342,31 @@ class EmptyGraspRecovery:
             "duration_s": self.back_duration,
         })
         self._transition("BACK", sample.t, "returning to recorded open approach")
+
+    def _set_back_target(self, sample, target_q7):
+        self.back_start = sample.arm_q7.copy()
+        self.back_target = np.asarray(target_q7).copy()
+        self.back_duration = max(float(np.max(np.abs(self.back_target - self.back_start))) /
+                                 self.config.back_speed, self.config.min_back_s)
+
+    def _log_reentry(self, sample, reason, info):
+        self.events.append({"type": "grasp_guard_reentry", "obs_ns": sample.t, "mode": "graph",
+                            "reason": reason, "vision_obs_ns": None, "a": None, **info})
+        self.plan_since = None
+
+    def enter_back_target(self, sample, target_q7, info):
+        if self.state != "PLAN":
+            raise ValueError("A graph target requires PLAN state")
+        self._set_back_target(sample, target_q7)
+        self.target = self.back_start.copy()
+        self._log_reentry(sample, "graph_target", info)
+        self._transition("BACK", sample.t, "returning to graph approach")
+
+    def plan_failed(self, sample, reason, info=None):
+        if self.state != "PLAN":
+            raise ValueError("Graph fallback requires PLAN state")
+        self._log_reentry(sample, reason, info or {})
+        self._enter_back(sample)
 
     def still_duration(self, t):
         return seconds(min(t, self.settle_ns) if self.settle_ns is not None else t, self.still_ns) if self.still_ns is not None else 0.
@@ -388,9 +413,18 @@ class EmptyGraspRecovery:
                     self._classify_settled(sample)
         elif self.state == "OPEN":
             if usable and sample.q >= self.q_open_ok:
-                self._enter_back(sample)
+                if cfg.reentry == "graph":
+                    self.plan_since = t
+                    self.target = sample.arm_q7.copy()
+                    self._transition("PLAN", t, "find graph approach")
+                else:
+                    self._enter_back(sample)
             elif seconds(t, self.since) >= cfg.open_max_s:
                 self.stop(t, "reopen failed")
+        elif self.state == "PLAN":
+            self.target = sample.arm_q7.copy()
+            if seconds(t, self.plan_since) >= PLAN_TIMEOUT_S:
+                self.plan_failed(sample, "plan_timeout")
         elif self.state == "DRAG_WAIT":
             if not sample.path_close or not usable:
                 self.finish_drag(sample, "gripper_not_ready")

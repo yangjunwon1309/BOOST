@@ -47,6 +47,7 @@ from .empty_grasp_recovery import (
     DRAG_MAX_M, DRAG_MIN_M, DRAG_STATES, DragPlan, EmptyGraspRecovery, GraspSupport, HoldBand, RecoveryConfig, Sample,
 )
 from .grasp_guard_capture import GraspGuardCapture
+from .graph_reentry import GraphReentry, PLAN_TIMEOUT_S, default_stability
 from .parcel_drag_vision import HeadProjection, ParcelDragObserver
 from .real_policy_episodes import PolicyEpisodeRecorder
 
@@ -345,6 +346,41 @@ def readout_pooled_pair(frames, rotation, encoder):
     if head_tiny is None or wrist_tiny is None:
         raise ValueError("invalid head/right-wrist image dimensions for readout")
     return _forward_batch(encoder, [head_tiny, wrist_tiny])
+
+
+def reentry_feature(frames, rotation, encoder, readout):
+    return readout._align_feature(readout_pooled_pair(frames, rotation, encoder))
+
+
+def advance_graph_reentry(job, recovery, planner, worker, session, sample, history, q29, pose, feature_inputs):
+    key = session, recovery.plan_since
+    if job is not None and job[1].done():
+        key_sent, future, capture_ns = job
+        job = None
+        if recovery.state == "PLAN" and key_sent == key:
+            evidence = {"vision_obs_ns": capture_ns}
+            try:
+                a = future.result()
+                evidence["a"] = a.tolist()
+                plan, info = planner.plan(a, sample.q, q29, pose)
+            except (ValueError, RuntimeError, ArithmeticError) as exc:
+                recovery.plan_failed(sample, f"graph planning failed: {exc}", evidence)
+                return None
+            if time.monotonic_ns() - recovery.plan_since >= PLAN_TIMEOUT_S * 1e9:
+                recovery.plan_failed(sample, "plan_timeout", evidence)
+            elif plan is None:
+                recovery.plan_failed(sample, info["reason"], evidence)
+            else:
+                recovery.enter_back_target(sample, plan.target_q7, evidence | plan.summary())
+            return None
+    if job is None and recovery.state == "PLAN" and history:
+        stamp, _, _, _, frames, ages, *_ = history[-1]
+        # Both images must have been captured after the gripper opened.
+        capture_ns = stamp - round(max(ages) * 1e6)
+        if capture_ns > recovery.plan_since:
+            future = worker.submit(reentry_feature, frames, *feature_inputs)
+            job = key, future, capture_ns
+    return job
 
 
 def predict_continuous_chunk(inference, state, previous, valid, select_input, noise):
@@ -676,7 +712,9 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
         vision = LivePolicyVision(inference, args.head_rotation, log_dir / "policy_input_head_right_wrist.png",
                                   args.chunk_select_noise)
         select_rng = np.random.default_rng(args.chunk_select_seed) if args.chunk_select == "continuity" else None
-        worker = stack.enter_context(ThreadPoolExecutor(max_workers=1)) if fast_track else None
+        reentry = getattr(args, "graph_reentry", None)
+        worker = stack.enter_context(ThreadPoolExecutor(max_workers=1)) if fast_track or reentry is not None else None
+        reentry_job = None
         flow_job = None
         readout_job = None
         policy_epoch = vision_epoch = 0
@@ -875,6 +913,13 @@ def run_live(args, cfg, inference, kin, workspace, log, log_dir):
                         if evidence is not None:
                             recovery.observe_drag(evidence)
                     recovery_command = recovery.step(guard_sample, pad_error_mm=pad_error)
+                    if reentry is not None:
+                        reentry_job = advance_graph_reentry(
+                            reentry_job, recovery, reentry, worker, session, guard_sample,
+                            () if proprio_only else history, robot.q, ee,
+                            (args.head_rotation, inference.encoder, readout_engine),
+                        )
+                        recovery_command = recovery.command()
                     if recovery.resume_ns != resume_before:
                         executor = None
                         active_chunk_ns = None
@@ -1469,6 +1514,32 @@ def verify_recorded_v3(args, inference, log_dir):
         raise SystemExit("Gray v3 recorded input equivalence failed")
 
 
+def readout_identity_frames(identity_row, data_root, jpegtran):
+    trial_name = str(identity_row["trial"])
+    trial_dir = data_root / trial_name
+    image_entries = _read_image_index(trial_dir / "images_index.csv")
+    prepared = {}
+    for camera in ("head", "right_wrist"):
+        sequence = int(identity_row["exact_training_sequences"][camera])
+        entry = next(item for item in image_entries[camera] if int(item["frame_sequence"]) == sequence)
+        image_path = _safe_image_path(trial_dir, entry["image_file"])
+        payload = image_path.read_bytes()
+        expected = identity_row["training_image_sha256"][camera]
+        if hashlib.sha256(payload).hexdigest() != expected and camera == "head":
+            rotated = subprocess.check_output([
+                jpegtran, "-rotate", "180", "-perfect", "-copy", "all", str(image_path),
+            ])
+            if hashlib.sha256(rotated).hexdigest() == expected:
+                payload = rotated
+        if hashlib.sha256(payload).hexdigest() != expected:
+            raise ValueError(f"readout selftest image hash mismatch: {trial_name}/{camera}/{sequence}")
+        decoded = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if decoded is None:
+            raise ValueError(f"readout selftest image decode failed: {trial_name}/{camera}/{sequence}")
+        prepared[camera] = decoded
+    return prepared
+
+
 def run_readout_selftest(args, inference, readout: DecisionReadout) -> dict:
     """Run the shared readout on the four bundled identity observations only."""
     identity = json.loads((args.input / "identity.json").read_text(encoding="utf-8"))
@@ -1505,28 +1576,7 @@ def run_readout_selftest(args, inference, readout: DecisionReadout) -> dict:
         if index is None:
             # Older identity manifests store the policy row index in global_row.
             index = int(identity_row["global_row"])
-        trial_dir = data_root / trial_name
-        image_entries = _read_image_index(trial_dir / "images_index.csv")
-        prepared = {}
-        for camera in ("head", "right_wrist"):
-            sequence = int(identity_row["exact_training_sequences"][camera])
-            entry = next(item for item in image_entries[camera]
-                         if int(item["frame_sequence"]) == sequence)
-            image_path = _safe_image_path(trial_dir, entry["image_file"])
-            payload = image_path.read_bytes()
-            expected = identity_row["training_image_sha256"][camera]
-            if hashlib.sha256(payload).hexdigest() != expected and camera == "head":
-                rotated = subprocess.check_output([
-                    jpegtran, "-rotate", "180", "-perfect", "-copy", "all", str(image_path),
-                ])
-                if hashlib.sha256(rotated).hexdigest() == expected:
-                    payload = rotated
-            if hashlib.sha256(payload).hexdigest() != expected:
-                raise ValueError(f"readout selftest image hash mismatch: {trial_name}/{camera}/{sequence}")
-            decoded = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
-            if decoded is None:
-                raise ValueError(f"readout selftest image decode failed: {trial_name}/{camera}/{sequence}")
-            prepared[camera] = decoded
+        prepared = readout_identity_frames(identity_row, data_root, jpegtran)
 
         head_view_rgb = head_view_bgr(prepared["head"])
         wrist_rgb = _prepare_image(prepared["right_wrist"], "right_wrist")
@@ -1666,6 +1716,9 @@ def parse_args(argv=None):
                         help=f"Demo hold q percentile for the lower bound (0–50; default: {RecoveryConfig.hold_q_pct:g}); "
                              "requires --empty-grasp-recovery")
     parser.add_argument("--grasp-support-dir", type=Path, help="defaults to grasp_support beside the readout pack")
+    parser.add_argument("--recovery-reentry", choices=("history", "graph"), default="history",
+                        help="Choose the approach to revisit after a failed grasp")
+    parser.add_argument("--graph-pack", type=Path, help="Verified demonstration graph for recovery reentry")
     parser.add_argument("--head-rotation", type=int, choices=(0, 180),
                         help="Additional whole-frame rotation before the training crop")
     parser.add_argument("--readout-dir", type=Path,
@@ -1727,6 +1780,8 @@ def parse_args(argv=None):
         parser.error("--parcel-drag-release-fraction must be in [0, 1]")
     if not args.empty_grasp_recovery and (args.grasp_retries is not None or args.grasp_hold_q_pct is not None):
         parser.error("--grasp-retries and --grasp-hold-q-pct require --empty-grasp-recovery")
+    if args.recovery_reentry == "graph" and (not args.empty_grasp_recovery or args.graph_pack is None):
+        parser.error("--recovery-reentry graph requires --empty-grasp-recovery and --graph-pack")
     if args.grasp_retries is not None and args.grasp_retries < -1:
         parser.error("--grasp-retries must be -1 or a non-negative integer")
     if args.grasp_hold_q_pct is not None and not 0 <= args.grasp_hold_q_pct <= 50:
@@ -1740,6 +1795,7 @@ def parse_args(argv=None):
         else args.parcel_drag_min_planar_mm / 1000,
         drag_release_fraction=RecoveryConfig.drag_release_fraction if args.parcel_drag_release_fraction is None
         else args.parcel_drag_release_fraction,
+        reentry=args.recovery_reentry,
     )
     if args.readout_selftest and (args.dataset != "gray" or args.policy not in ("bc_v3", "gc_v3")):
         parser.error("--readout-selftest requires --dataset gray and a v3 policy")
@@ -1810,6 +1866,16 @@ def main():
         run_readout_selftest(args, inference, args.decision_readout)
         return
     kin = G1Dex1Model()
+    args.graph_reentry = None
+    reentry_config = {"mode": args.recovery_reentry}
+    if args.recovery_reentry == "graph":
+        lo, hi = right_limits()
+        margin = cfg["joint_margin_rad"]
+        args.graph_reentry = GraphReentry(args.graph_pack, default_stability(args.graph_pack), kin,
+                                          args.pad_offset, lo + margin, hi - margin)
+        args.graph_reentry.graph.verify_readout(args.readout_dir)
+        reentry_config.update(graph_pack_manifest_sha256=args.graph_reentry.graph.manifest_sha256,
+                              stability_sha256=args.graph_reentry.stability_sha256)
     workspace = make_workspace(kin, cfg, args.publish)
     log_dir = args.log_dir or DATA_ROOT / "gc_v2_real" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     log_dir.mkdir(parents=True, exist_ok=False)
@@ -1820,6 +1886,7 @@ def main():
         "arm_smoothing_tau": args.arm_smoothing_tau,
         "approach_arm_smoothing_tau": args.approach_arm_smoothing_tau,
         "empty_grasp_recovery": args.empty_grasp_recovery,
+        "recovery_reentry": reentry_config,
         "grasp_support": ({"runtime_config": asdict(args.recovery_config), "hold_band": asdict(args.hold_band),
                            "config": args.grasp_support.config,
                            "manifest": args.grasp_support.manifest} if args.grasp_support is not None else None),

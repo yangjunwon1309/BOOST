@@ -231,7 +231,7 @@ def labels_and_frames(rows, attempts, path):
     return events
 
 
-def runtime_events(graph, judge, transform, selected, kin, readout_dir, checkpoint, encoder_dir):
+def runtime_events(graph, transform, selected, kin, readout_dir, checkpoint, encoder_dir):
     import cv2
     import torch
     from transformers import AutoModel
@@ -245,7 +245,7 @@ def runtime_events(graph, judge, transform, selected, kin, readout_dir, checkpoi
     encoder = AutoModel.from_pretrained(
         encoder_dir, local_files_only=True, trust_remote_code=True, use_safetensors=True,
     ).eval().to("cuda")
-    real, multi, runs = [], [], []
+    real, runs = [], []
 
     def hand_pose(q):
         pose = kin.forward(q)
@@ -283,7 +283,6 @@ def runtime_events(graph, judge, transform, selected, kin, readout_dir, checkpoi
             if not np.isfinite(q_s):
                 raise ValueError(f"Nonfinite settled grip measurement in {path.name}/{outcome['t_close']}")
             e = feature_e(event["guard"]["g1_q"])
-            nq, ranked = judge.rank({"a": a[None], "p": p[None], "pw": p[None, 64:], "e": e[None]}, [q_s])
             label = event["label"]
             frames = event["decisions"]
             row = {"run": path.name, "session": event["session"], "t_close": outcome["t_close"],
@@ -292,26 +291,38 @@ def runtime_events(graph, judge, transform, selected, kin, readout_dir, checkpoi
                    "drag_confirmed": event["drag_confirmed"], "a_max_abs": error,
                    "fk_age_ms": (event["frame_ns"] - timestamp(event["guard"])) / 1e6,
                    "head_jpeg": event["paths"][0].name, "wrist_jpeg": event["paths"][1].name}
-            real.extend(rank_rows(graph, [row], nq, ranked))
+            real.append((row, a, p, e, frames))
             run_counts[label] += 1
             run_counts["metrics_unmatched"] += not event["metrics_match"]
             run_counts["without_decision_frames"] += not frames
-            if frames:
-                frame_features = {"a": np.asarray([r["a"] for r in frames]),
-                                  "e": np.stack([feature_e(r["g1_q"]) for r in frames])}
-                frame_q = np.asarray([r["grip_q_dq"][0] for r in frames])
-                _, frame_ranks = judge.rank(frame_features, frame_q, variants=FRAME_VARIANTS)
-                for variant, (ratios, _) in frame_ranks.items():
-                    p10, p50, p90 = quantiles(ratios[:, 1])
-                    spread = p90 - p10 if np.isfinite(p10) else None
-                    multi.append({"run": path.name, "session": event["session"], "t_close": outcome["t_close"],
-                                  "label": label, "variant": variant, "frames": len(frames),
-                                  "r2_p10": p10, "r2_p50": p50, "r2_p90": p90, "r2_p90_p10": spread})
         runs.append({"run": path.name, "head_rotation": rotation, "classifications": len(events),
                      **run_settings(cfg), **{key: run_counts[key] for key in
                                              (*LABELS, "without_pair", "without_decision_frames", "metrics_unmatched")}})
         print(f"G1 {path.name}: {len(events) - run_counts['without_pair']}/{len(events)} JPEG pairs", flush=True)
-    return real, multi, runs
+    return real, runs
+
+
+def score_runtime_events(graph, judge, events, kin):
+    real, multi = [], []
+    for row, a, p, e, frames in events:
+        nq, ranked = judge.rank({"a": a[None], "p": p[None], "pw": p[None, 64:], "e": e[None]}, [row["q_s"]])
+        real.extend(rank_rows(graph, [row], nq, ranked))
+        if not frames:
+            continue
+        poses = np.stack([kin.forward(r["g1_q"]) for r in frames])
+        rotation = poses[:, :3, :3]
+        pad = poses[:, :3, 3] + rotation @ graph.offset
+        frame_features = {"a": np.asarray([r["a"] for r in frames]),
+                          "e": ee_feature(pad, rotation, graph.v_p, graph.v_r)}
+        frame_q = [r["grip_q_dq"][0] for r in frames]
+        _, frame_ranks = judge.rank(frame_features, frame_q, variants=FRAME_VARIANTS)
+        for variant, (ratios, _) in frame_ranks.items():
+            p10, p50, p90 = quantiles(ratios[:, 1])
+            spread = p90 - p10 if np.isfinite(p10) else None
+            multi.append({**{key: row[key] for key in ("run", "session", "t_close", "label")},
+                          "variant": variant, "frames": len(frames),
+                          "r2_p10": p10, "r2_p50": p50, "r2_p90": p90, "r2_p90_p10": spread})
+    return real, multi
 
 
 def quantiles(values, levels=(.1, .5, .9)):
@@ -376,7 +387,7 @@ def summarize(g0, g1, frames):
     return summary, grid, calibrated, comparison, secondary, frame_results
 
 
-def plots(output, demo, q_curve, real, summary, grid):
+def plots(output, demo, q_curve, *, real=None, summary=None, grid=None):
     import matplotlib
 
     matplotlib.use("Agg")
@@ -410,6 +421,8 @@ def plots(output, demo, q_curve, real, summary, grid):
     ax.grid(alpha=.25)
     fig.savefig(output / "g0_nq.png", dpi=150)
     plt.close(fig)
+    if real is None:
+        return
 
     fig, panels = axes(15.)
     for ax, variant in zip(panels.flat, VARIANTS, strict=True):
@@ -479,39 +492,52 @@ def judge_diag(pack_dir):
                         graph.config["alpha"])
     g0, q_curve, low_q = demos(graph, judge)
     print(f"G0 {len(judge.closed)} closed demonstration nodes", flush=True)
-    g1, frame_rows, runs = runtime_events(graph, judge, transform, selected, kin, readout_dir, checkpoint,
-                                         data / "theia_sim_real_check/model")
-    if not g1:
-        raise ValueError("No matched classification with a saved head/wrist pair")
-    sample = [r for r in g1 if r["variant"] == "aPq"]
-    errors = [r["a_max_abs"] for r in sample]
-    a_error = quantiles(errors, (.5, .9, .95, 1.))
-    print(f"G1 {len(sample)} events, a′ max-component error p50/p90/p95/max = {a_error}", flush=True)
-    if a_error[2] > .02:
-        raise ValueError(f"Guard JPEG re-encode alignment gate failed: a′ error p95={a_error[2]:.6f} > .02")
-
-    summary, grid, calibrated, comparison, secondary, frame_results = summarize(g0, g1, frame_rows)
     output = data / "boost_gray_analysis/prep_gray_combined_v1/graph_judge"
     output.mkdir(parents=True, exist_ok=True)
-    for name, rows in (("g0_nodes", g0), ("g0_nq", q_curve), ("g0_low_q_by_trial", low_q), ("runs", runs),
-                       ("g1_events", g1), ("g1_grid", grid), ("g1_demo_calibrated", calibrated),
-                       ("g1_band_agreement", comparison), ("g1_success90_reference", secondary),
-                       ("g1_frames", frame_rows), ("g1_frame_pass", frame_results)):
-        if rows or name == "g1_frames":
-            write_csv(output / f"{name}.csv", rows)
-    plots(output, g0, q_curve, g1, summary, grid)
-    band_low = [r for r in sample if r["label"] == "band_low"]
+    for name, rows in (("g0_nodes", g0), ("g0_nq", q_curve), ("g0_low_q_by_trial", low_q)):
+        write_csv(output / f"{name}.csv", rows)
+    events, runs = runtime_events(graph, transform, selected, kin, readout_dir, checkpoint,
+                                  data / "theia_sim_real_check/model")
+    sample = [row for row, *_ in events]
+    if not sample:
+        raise ValueError("No matched classification with a saved head/wrist pair")
+    a_error = quantiles([r["a_max_abs"] for r in sample], (.5, .9, .95, 1.))
+    accepted = a_error[2] <= .02
+    print(f"G1 {len(sample)} events, a′ max-component error p50/p90/p95/max = {a_error}", flush=True)
+    alignment = [{key: row[key] for key in ("run", "session", "t_close", "classify_ns", "frame_ns",
+                                           "head_jpeg", "wrist_jpeg", "a_max_abs")} for row in sample]
+    write_csv(output / "g1_alignment.csv", alignment)
+    write_csv(output / "runs.csv", runs)
+
+    g1, frame_rows = score_runtime_events(graph, judge, events, kin) if accepted else ([], [])
+    summary, grid, calibrated, comparison, secondary, frame_results = summarize(g0, g1, frame_rows)
     result = {"gates": {"ee": ee_gate, "tolerances": tolerance_gate, "a_error_p50_p90_p95_max": a_error,
+                        "a_error_gate_passed": accepted, "jpeg_pairs": len(sample),
                         "graph_manifest_sha256": graph.manifest_sha256, "support_sha256": sha256_file(support_path),
                         "p_transform_sha256": transform.sha256, "checkpoint_sha256": checkpoint_sha,
                         "readout_sha256": readout_sha},
-              "runs": runs, "variants": summary, "g0_nq": q_curve,
-              "g1_counts": dict(Counter(r["label"] for r in sample)),
-              "g1_band_low": {"q_s": quantiles([r["q_s"] for r in band_low]),
-                              "n_q": quantiles([r["n_q"] for r in band_low]),
-                              "n_q_counts": dict(Counter(r["n_q"] for r in band_low)),
-                              "drag_confirmed": sum(r["drag_confirmed"] for r in band_low)},
-              "elapsed_s": time.perf_counter() - started,
-              "max_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.}
+              "runs": runs, "variants": summary, "g0_nq": q_curve}
+    if accepted:
+        band_low = [r for r in g1 if r["variant"] == "aPq" and r["label"] == "band_low"]
+        result.update(
+            g1_counts=dict(Counter(r["label"] for r in sample)),
+            g1_band_low={"q_s": quantiles([r["q_s"] for r in band_low]),
+                         "n_q": quantiles([r["n_q"] for r in band_low]),
+                         "n_q_counts": dict(Counter(r["n_q"] for r in band_low)),
+                         "drag_confirmed": sum(r["drag_confirmed"] for r in band_low)},
+        )
+        for name, rows in (("g1_events", g1), ("g1_grid", grid), ("g1_demo_calibrated", calibrated),
+                           ("g1_band_agreement", comparison), ("g1_success90_reference", secondary),
+                           ("g1_frames", frame_rows), ("g1_frame_pass", frame_results)):
+            write_csv(output / f"{name}.csv", rows)
+        plots(output, g0, q_curve, real=g1, summary=summary, grid=grid)
+    else:
+        for variant in summary.values():
+            del variant["real"]
+        plots(output, g0, q_curve)
+    result.update(elapsed_s=time.perf_counter() - started,
+                  max_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.)
     (output / "summary.json").write_text(json.dumps(json_safe(result), indent=2, allow_nan=False) + "\n")
     print(f"Saved {output} in {result['elapsed_s']:.1f} s; max RSS {result['max_rss_mib']:.0f} MiB", flush=True)
+    if not accepted:
+        raise ValueError(f"Guard JPEG re-encode alignment gate failed: a′ error p95={a_error[2]:.6f} > .02")

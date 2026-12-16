@@ -297,6 +297,8 @@ def main():
     support.add_argument("--out", type=Path)
     check = commands.add_parser("support-check")
     check.add_argument("--graph-pack", type=Path, required=True)
+    judge = commands.add_parser("judge-diag")
+    judge.add_argument("--graph-pack", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "build-stability":
         started = time.perf_counter()
@@ -318,6 +320,10 @@ def main():
         from .support_reentry import build_support, default_support
 
         build_support(args.graph_pack, args.out or default_support(args.graph_pack))
+    elif args.command == "judge-diag":
+        from .graph_judge_diag import judge_diag
+
+        judge_diag(args.graph_pack)
     else:
         from .support_reentry_offline import support_check
 

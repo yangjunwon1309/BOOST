@@ -313,3 +313,88 @@ combined C4 최대 오차: 위치 0.254072 mm, 회전 0.026442°, grip 0.000718 
 | 100,000 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/bc/ema_100000.pt` | 19,992,401 | `83247274c74165647c95de5b7459094e0d7fdace70fa2db0307b5c6b87ff8b4a` | 통과 |
 
 `bc_v3.done.json` 생성됨. 입력 marker의 hash와 BC config SHA-256은 완료 marker에 기록했다. 이번 실행은 `bc_v3` 학습과 산출물 기록만 수행했으며 check, 평가, simulation, bundle, readout 단계는 실행하지 않았다.
+
+## 7. GSR v3
+
+### 설정과 입력
+
+| 항목 | 값 |
+|---|---|
+| actor / 입력 / 데이터 / 학습 설정 | BC v3와 동일; 행별 손실 가중치만 다름 |
+| GSR 설정 | β1=1.0, β2=0.25, K=16, allocation=0.5 |
+| 가치 | 다음 노드가 있으면 `Q̃(v) = −1 − C[n]/5`; trial 마지막 노드는 −1 |
+| 점수 | `S(u,v) = −½ · (1/D[u] + 1/D[v]) · ‖f_u − f_v‖₂` |
+| 가중 손실 | `mean_b(w_b * mean_d(err²))`; 함께 기록한 MSE는 무가중 |
+| 그래프 입력: align 특징 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v1/dual_nolw/align/graph/features.npy`<br>SHA-256 `77b5801dc55effa25775853b1a930b437c4a067719b5e7432f002797bd015512` |
+| 그래프 입력: align tolerance | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v1/dual_nolw/align/graph/D.npy`<br>SHA-256 `20466fee76b48a7dd4c254ef988271fb607eb358e1bd4c8c63a97c76b8a25017` |
+| 그래프 입력: node cost | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v1/dual_nolw/a1.5/graph/node_cost.npy`<br>SHA-256 `b5dc40510e3058bbbd0ecba5172e592293b0be8b1183e1199ba909f912ecfeb3` |
+| 노드 목록 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v1/graph_train/nodes.npz`<br>SHA-256 `7673fedc1b1583c7b87392387f44f0007b929d79d112e561426294f79ac510be` |
+| R0 `bc_v3` 회귀 확인 | `skipped: true`; 기존 BC 산출물 재사용, 재학습 없음 |
+
+### `labels_gsr`
+
+| 항목 | 값 |
+|---|---:|
+| 노드 / 행 수 | 8,258 / 39,651 |
+| K1 / K2 | 통과 / 통과 |
+| node weight 합 / 기대값 / 상대 오차 | 4,129 / 4,129 / 0 |
+| node weight min / p5 / p50 / p95 / max | 9.76823e−9 / 0.000540618 / 0.399208 / 1.380820 / 8.536653 |
+| `w < 0.01` 노드 비율 | 0.125696 |
+| 자기 할당 평균 `p(v|v)` | 0.071361 |
+| Q̃ p5 / p50 / p95 | −39 / −12 / −2 |
+| `D=0` 노드 / 무한 successor cost | 0 / 0 |
+
+| 등급 | 행 수 | 행 비율 | 가중치 합 | 가중치 비율 |
+|---|---:|---:|---:|---:|
+| Best | 15,865 | 0.400116 | 7,955.245729 | 0.403089 |
+| Okay | 17,726 | 0.447051 | 9,383.706187 | 0.475469 |
+| Worse | 6,060 | 0.152833 | 2,396.750614 | 0.121442 |
+
+| phase | 행 수 | 평균 행 가중치 |
+|---:|---:|---:|
+| 0 | 17,328 | 0.495679 |
+| 1 | 13,391 | 0.505774 |
+| 2 | 8,932 | 0.489674 |
+
+| 행 매핑 항목 | 값 |
+|---|---:|
+| `row_ids − node.row` min / p50 / p90 / max | 0 / 2 / 4 / 4 |
+| offset ≥ 5 행 수 | 0 |
+| 첫 노드 앞 행 수 | 0 |
+| 매핑 행 수 | 39,651 |
+| `labels_gsr` 계산 시간 | 0.679 s |
+
+### 학습 실행
+
+| 항목 | 값 |
+|---|---|
+| 실행 명령 | `BOOST_DATASET=gray BOOST_GRAY_VARIANT=combined bash scripts/run_boost_bc_gc_v2.sh gsr_v3` |
+| MemoryMax | 21,257,830,400 B (당시 MemAvailable의 80%) |
+| token 적재 | `memmap_fp16`, 10,487,887,872 B; cgroup headroom 조건으로 선택 |
+| steps / 학습 wall time | 100,000 / 6,346.294 s |
+| wrapper wall time / exit | 6,353.592 s / 0 |
+| 평균 학습 시간 | 0.063463 s/step (`summary.seconds / 100,000`) |
+| 최대 PSS / 감시 한도 | 11,709,562,880 B / 17,006,264,320 B; 초과 없음 |
+| GPU peak allocated / reserved | 1,078,111,232 / 1,402,996,688 B |
+
+### Loss와 MSE
+
+| 지점 | step | GSR 가중 loss | GSR 무가중 MSE | BC v3 무가중 MSE |
+|---|---:|---:|---:|---:|
+| 1k | 1,000 | 0.1126677245 | 0.3116213083 | 0.2105588913 |
+| 100k | 100,000 | 0.0049994709 | 0.0970773995 | 0.0117728608 |
+| GSR loss 최소 | 90,000 | 0.0024588411 | 0.1032645553 | 0.0047891438 |
+| GSR MSE 최소 | 60,000 | 0.0088106142 | 0.0462308004 | 0.0129404664 |
+
+### Checkpoints
+
+네 checkpoint 모두 저장 직후 및 독립 검증에서 `torch.load(map_location='cpu', weights_only=True)` 재읽기에 통과했다. 파일은 모두 19,992,401 B이며 checkpoint의 `flow`, `pool` key를 읽었다.
+
+| step | 경로 | 크기 (B) | SHA-256 | 재읽기 |
+|---:|---|---:|---|---|
+| 25,000 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/gsr/ema_25000.pt` | 19,992,401 | `cfa5d99894cc87280da37f60a369f3ed7cf3ea838e70bf9378fad2889aedec00` | 통과 |
+| 50,000 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/gsr/ema_50000.pt` | 19,992,401 | `9382a464ad3b6dd771ecadd2d296c18068da66ea4fea55998f57e908f007c61d` | 통과 |
+| 75,000 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/gsr/ema_75000.pt` | 19,992,401 | `b53ffec5b441d2b3dfc2703199690a55bf944ce8b581468633984b33aa9b6545` | 통과 |
+| 100,000 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/gsr/ema_100000.pt` | 19,992,401 | `82918915ee9d445dfc128ee7239566b2e0cf6bf15777652bfc2d763fcdeeac6f` | 통과 |
+
+`gsr_v3.done.json` 생성됨. `labels_gsr`와 `gsr_v3` 입력·설정 hash가 완료 marker에 기록되었다. 이번 실행에는 graph, token, BC v3, GC-obj, evaluation, simulation, bundle 또는 readout 재실행이 포함되지 않았다.

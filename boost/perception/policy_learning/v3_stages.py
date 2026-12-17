@@ -775,33 +775,73 @@ def _save_checkpoint_at_step(stage: str, output_dir: Path, step: int,
     return digest
 
 
-def _train_v3(policy: str, *, label_dir: Path | None = None,
-              output_dir: Path | None = None, stage_name: str | None = None,
-              label_done_marker: Path | None = None,
-              marker_root: Path | None = None) -> dict:
-    if policy not in ("bc", "gc"):
-        raise PolicyLearningError(f"unknown v3 policy {policy}")
-    custom_stage = stage_name is not None or output_dir is not None or marker_root is not None
+def _flow_loss(prediction: torch.Tensor, target: torch.Tensor, noise: torch.Tensor,
+               weights: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    row = torch.mean((prediction - (target - noise)) ** 2, dim=1)
+    return torch.mean(row if weights is None else weights * row), torch.mean(row)
+
+
+def _v3_training_stage_metadata(
+        policy: str, *, label_dir: Path, output_dir: Path, stage_name: str | None,
+        marker_root: Path | None, token_path: Path,
+        custom_stage: bool, row_weights_dir: Path | None = None
+        ) -> tuple[str, list[Path], dict, list[Path]]:
+    if row_weights_dir is not None and policy != "bc":
+        raise PolicyLearningError("row_weights_dir is supported only for BC v3 training")
     stage = stage_name or f"{policy}_v3"
-    label_dir = LABEL_DIR if label_dir is None else Path(label_dir)
-    output_dir = V3_ROOT / policy if output_dir is None else Path(output_dir)
-    token_path = _head_tokens_path()
-    label_files = [label_dir / name for name in ("row_index.npy", "zhat.npy", "mprev.npy", "goals.npy", "weights.npy", "summary.json")]
+    label_files = [label_dir / name for name in
+                   ("row_index.npy", "zhat.npy", "mprev.npy", "goals.npy", "weights.npy", "summary.json")]
     inputs = [ROWS, V2_NORM, CMD_FILE, CMD_MEAN_STD, HEAD_ROW_FRAME, HEAD_SUMMARY,
               token_path, HEAD_TOKENS_SUMMARY, V3_ROOT / "head_tokens.done.json",
               V3_ROOT / "head_cache.done.json", V3_ROOT / "cmd_targets.done.json", *label_files]
     if policy == "gc":
-        inputs.append(label_done_marker if label_done_marker is not None
-                      else V3_ROOT / "labels_cmd.done.json")
-    config = {"policy": policy, "head_pool": "v3_head.HeadTokenPool", "flow_condition": 220 if policy == "bc" else 228,
-              "action_dim": 50, "batch": 256, "steps": 100000, "seed": 0, "checkpoints": list(FLOW_CHECKPOINTS),
-              "head_input": "cached Theia-base tokens (full view)",
-              "augmentation": "token-grid affine crop s~U(0.85,1), uniform offset, bilinear, border",
-              "flow": "same as v2; EMA applies to pool and flow"}
+        inputs.append(V3_ROOT / "labels_cmd.done.json")
+    config = {
+        "policy": policy, "head_pool": "v3_head.HeadTokenPool",
+        "flow_condition": 220 if policy == "bc" else 228,
+        "action_dim": 50, "batch": 256, "steps": 100000, "seed": 0,
+        "checkpoints": list(FLOW_CHECKPOINTS),
+        "head_input": "cached Theia-base tokens (full view)",
+        "augmentation": "token-grid affine crop s~U(0.85,1), uniform offset, bilinear, border",
+        "flow": "same as v2; EMA applies to pool and flow",
+    }
     if custom_stage:
         config["output_dir"] = str(output_dir)
         config["marker_root"] = str(marker_root)
+    if row_weights_dir is not None:
+        inputs.extend([
+            row_weights_dir / "row_index.npy", row_weights_dir / "row_weights.npy",
+            row_weights_dir / "summary.json", V3_ROOT / "labels_gsr.done.json",
+        ])
+        config.update({
+            "row_weights": "GSR Algorithm 1 (labels_gsr)",
+            "row_weights_dir": str(row_weights_dir),
+            "loss": "mean_b(w_b * mean_d(err^2))",
+        })
     outputs = [output_dir / f"ema_{step}.pt" for step in FLOW_CHECKPOINTS] + [output_dir / "summary.json"]
+    return stage, inputs, config, outputs
+
+
+def _train_v3(policy: str, *, label_dir: Path | None = None,
+              output_dir: Path | None = None, stage_name: str | None = None,
+              label_done_marker: Path | None = None,
+              marker_root: Path | None = None,
+              row_weights_dir: Path | None = None) -> dict:
+    if policy not in ("bc", "gc"):
+        raise PolicyLearningError(f"unknown v3 policy {policy}")
+    if row_weights_dir is not None and policy != "bc":
+        raise PolicyLearningError("row_weights_dir is supported only for BC v3 training")
+    custom_stage = stage_name is not None or output_dir is not None or marker_root is not None
+    label_dir = LABEL_DIR if label_dir is None else Path(label_dir)
+    output_dir = V3_ROOT / policy if output_dir is None else Path(output_dir)
+    row_weights_dir = None if row_weights_dir is None else Path(row_weights_dir)
+    token_path = _head_tokens_path()
+    stage, inputs, config, outputs = _v3_training_stage_metadata(
+        policy, label_dir=label_dir, output_dir=output_dir, stage_name=stage_name,
+        marker_root=marker_root, token_path=token_path, custom_stage=custom_stage,
+        row_weights_dir=row_weights_dir)
+    if policy == "gc" and label_done_marker is not None:
+        inputs[-1] = Path(label_done_marker)
     started, input_sha, config_sha, done = stage_start(stage, inputs, config, outputs,
                                                        marker_root=marker_root)
     if done is not None:
@@ -846,7 +886,20 @@ def _train_v3(policy: str, *, label_dir: Path | None = None,
         valid_rows_gpu = torch.as_tensor(valid_rows, dtype=torch.long, device=device)
         targets_gpu = torch.as_tensor(targets, dtype=torch.float32, device=device)
         label_row_gpu = None
-        weights_gpu = goals_gpu = zhat_gpu = mprev_gpu = None
+        goals_gpu = zhat_gpu = mprev_gpu = None
+        weights_gpu = None
+        row_weights_gpu = None
+        if row_weights_dir is not None:
+            weight_index = np.asarray(np.load(row_weights_dir / "row_index.npy", mmap_mode="r",
+                                              allow_pickle=False), dtype=np.int64)
+            row_weights = np.asarray(np.load(row_weights_dir / "row_weights.npy", mmap_mode="r",
+                                              allow_pickle=False), dtype=np.float32)
+            if not np.array_equal(weight_index, valid_rows):
+                raise PolicyLearningError("GSR row_index must exactly match BC valid_rows")
+            if (row_weights.shape != (len(valid_rows),) or not np.isfinite(row_weights).all()
+                    or np.any(row_weights < 0)):
+                raise PolicyLearningError("GSR row_weights must be finite, nonnegative, and match BC valid_rows")
+            row_weights_gpu = torch.as_tensor(row_weights.copy(), dtype=torch.float32, device=device)
     else:
         label_index = np.asarray(np.load(label_dir / "row_index.npy", mmap_mode="r", allow_pickle=False), dtype=np.int64)
         goals = np.load(label_dir / "goals.npy", mmap_mode="r", allow_pickle=False)
@@ -862,6 +915,7 @@ def _train_v3(policy: str, *, label_dir: Path | None = None,
         zhat_gpu = torch.as_tensor(np.array(zhat, copy=True), dtype=torch.float32, device=device)
         mprev_gpu = torch.as_tensor(np.array(mprev, copy=True), dtype=torch.float32, device=device)
         targets_gpu = None
+        row_weights_gpu = None
         del label_index, goals, weights, zhat, mprev
     count = len(valid_rows_gpu)
     if count == 0:
@@ -926,7 +980,8 @@ def _train_v3(policy: str, *, label_dir: Path | None = None,
         times = 0.999 * (1.0 - beta)
         mixed = (1.0 - times) * noise + times * target
         prediction = flow(condition, mixed, times)
-        loss = torch.mean((prediction - (target - noise)) ** 2)
+        sample_weights = None if row_weights_gpu is None else row_weights_gpu[chosen_local]
+        loss, mse = _flow_loss(prediction, target, noise, sample_weights)
         if not torch.isfinite(loss):
             raise PolicyLearningError(f"{policy} v3 loss became non-finite at step {step + 1}")
         optimizer.zero_grad(set_to_none=True)
@@ -943,15 +998,16 @@ def _train_v3(policy: str, *, label_dir: Path | None = None,
         completed = step + 1
         if completed == 1000 or completed % 5000 == 0:
             loss_value = float(loss.detach().cpu())
+            mse_value = float(mse.detach().cpu())
             interval_seconds = time.perf_counter() - interval_started
             interval_steps = completed - last_log_step
             average_step_seconds = interval_seconds / interval_steps
             training_elapsed = time.perf_counter() - training_started
             eta_seconds = training_elapsed / completed * (FLOW_STEPS - completed)
-            loss_curve.append({"step": completed, "mse": loss_value,
+            loss_curve.append({"step": completed, "loss": loss_value, "mse": mse_value,
                                "step_seconds": average_step_seconds,
                                "eta_seconds": eta_seconds})
-            print(f"{stage} step={completed}/{FLOW_STEPS} mse={loss_value:.8g} "
+            print(f"{stage} step={completed}/{FLOW_STEPS} loss={loss_value:.8g} mse={mse_value:.8g} "
                   f"step_seconds={average_step_seconds:.6f} eta_seconds={eta_seconds:.1f}", flush=True)
             interval_started = time.perf_counter()
             last_log_step = completed

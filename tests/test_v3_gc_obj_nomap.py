@@ -11,7 +11,10 @@ from unittest.mock import patch
 import numpy as np
 
 from boost.perception.policy_learning.common import PolicyLearningError
-from boost.perception.policy_learning.v3_gc_obj_nomap import nomap_weights
+from boost.perception.policy_learning.v3_gc_obj_nomap import (
+    _verify_no_map_sampling,
+    nomap_weights,
+)
 from scripts.boost_bc_gc_v2 import COMBINED_GC_OBJ_REJECTED_STAGES, STAGE_CHOICES
 
 
@@ -109,6 +112,13 @@ class GcObjNoMapTests(unittest.TestCase):
 
             self.assertEqual(int(np.count_nonzero(selected_slots == 64)), 0)
             self.assertLess(int(selected_slots.max()), 64)
+
+    def test_t6_training_result_requires_exactly_zero_map_sampling(self) -> None:
+        _verify_no_map_sampling({"sampled_map_slot_fraction": 0.0})
+        with self.assertRaisesRegex(PolicyLearningError, "expected exactly 0"):
+            _verify_no_map_sampling({"sampled_map_slot_fraction": 1e-12})
+        with self.assertRaisesRegex(PolicyLearningError, "expected exactly 0"):
+            _verify_no_map_sampling({})
 
 
 if __name__ == "__main__":

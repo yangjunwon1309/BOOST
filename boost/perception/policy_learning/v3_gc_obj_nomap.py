@@ -69,6 +69,14 @@ def _percentiles(values: np.ndarray, quantiles: tuple[int, ...] = (50, 90)) -> d
             "count": int(len(values64))}
 
 
+def _verify_no_map_sampling(training_summary: dict) -> None:
+    sampled_fraction = training_summary.get("sampled_map_slot_fraction")
+    if sampled_fraction != 0.0:
+        raise PolicyLearningError(
+            "gc_obj_nomap sampled MAP slots: "
+            f"sampled_map_slot_fraction={sampled_fraction!r}; expected exactly 0")
+
+
 def _training_metadata() -> tuple[list[Path], dict, list[Path]]:
     inputs = [
         *[SOURCE_LABEL_DIR / name for name in SOURCE_ARRAYS],
@@ -334,9 +342,11 @@ def run_labels_cmd_obj_nomap() -> dict:
 def run_gc_obj_nomap() -> dict:
     if BOOST_DATASET != "gray" or not GC_OBJ_ONLY:
         raise PolicyLearningError("gc_obj_nomap is only available for combined gray data")
-    return stages._train_v3(
+    result = stages._train_v3(
         "gc", label_dir=LABELS_DIR, output_dir=TRAIN_DIR,
         stage_name=TRAIN_STAGE,
         label_done_marker=V3_ROOT / f"{LABEL_STAGE}.done.json",
         marker_root=V3_ROOT,
     )
+    _verify_no_map_sampling(result)
+    return result

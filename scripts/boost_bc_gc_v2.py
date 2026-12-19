@@ -16,7 +16,7 @@ STAGE_CHOICES = (
     "bundle_v3", "sim_views", "sim_tokens", "gc_align", "check_gc_align", "sim_views_v2",
     "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2", "parcel_follow", "labels_cmd_obj",
     "gc_obj", "check_gc_obj", "bundle_gc_obj", "readout_pack", "diag_chunk_tempo",
-    "labels_gsr", "gsr_v3",
+    "labels_gsr", "gsr_v3", "labels_cmd_obj_nomap", "gc_obj_nomap",
 )
 COMBINED_GC_OBJ_REJECTED_STAGES = ("gc_v3", "check_v3", "bundle_v3", "diag_ref")
 
@@ -38,7 +38,8 @@ def main() -> int:
                                                   "sim_views_v2", "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2",
                                                   "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj",
                                                   "bundle_gc_obj", "readout_pack", "diag_chunk_tempo",
-                                                  "labels_gsr", "gsr_v3"):
+                                                  "labels_gsr", "gsr_v3", "labels_cmd_obj_nomap",
+                                                  "gc_obj_nomap"):
         parser.error(f"stage {args.stage!r} is only available for BOOST_DATASET=gray")
     if args.stage == "state":
         from boost.perception.policy_learning.v2_dataset import run_v2_state
@@ -92,7 +93,8 @@ def main() -> int:
                         "sim_views", "sim_tokens", "gc_align", "check_gc_align",
                         "sim_views_v2", "sim_tokens_v2", "gc_align_v2", "check_gc_align_v2",
                         "parcel_follow", "labels_cmd_obj", "gc_obj", "check_gc_obj", "bundle_gc_obj",
-                        "diag_chunk_tempo", "labels_gsr", "gsr_v3"):
+                        "diag_chunk_tempo", "labels_gsr", "gsr_v3",
+                        "labels_cmd_obj_nomap", "gc_obj_nomap"):
         import os
         os.environ.setdefault("HF_HUB_CACHE", "/home/yjw/data/boost/models/theia-base_hf_cache")
         os.environ.setdefault("HF_MODULES_CACHE", "/home/yjw/data/boost/models/theia-base_hf_modules")
@@ -115,6 +117,12 @@ def main() -> int:
             stage_functions = {
                 "labels_gsr": v3_gsr.run_labels_gsr,
                 "gsr_v3": v3_gsr.run_gsr_v3,
+            }
+        elif args.stage in ("labels_cmd_obj_nomap", "gc_obj_nomap"):
+            from boost.perception.policy_learning import v3_gc_obj_nomap
+            stage_functions = {
+                "labels_cmd_obj_nomap": v3_gc_obj_nomap.run_labels_cmd_obj_nomap,
+                "gc_obj_nomap": v3_gc_obj_nomap.run_gc_obj_nomap,
             }
         elif args.stage == "diag_chunk_tempo":
             from boost.perception.policy_learning.diag_chunk_tempo import run_diag_chunk_tempo

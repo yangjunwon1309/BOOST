@@ -398,3 +398,90 @@ combined C4 최대 오차: 위치 0.254072 mm, 회전 0.026442°, grip 0.000718 
 | 100,000 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/gsr/ema_100000.pt` | 19,992,401 | `82918915ee9d445dfc128ee7239566b2e0cf6bf15777652bfc2d763fcdeeac6f` | 통과 |
 
 `gsr_v3.done.json` 생성됨. `labels_gsr`와 `gsr_v3` 입력·설정 hash가 완료 marker에 기록되었다. 이번 실행에는 graph, token, BC v3, GC-obj, evaluation, simulation, bundle 또는 readout 재실행이 포함되지 않았다.
+
+## 8. GC-obj w/o MAP
+
+### 설정과 입력
+
+| 항목 | 값 |
+|---|---|
+| 목적 | GC-obj DIRECT ablation; MAP 목표 슬롯을 추출하지 않는 GC-obj |
+| 원본 라벨 | `/media/yjw/Extreme SSD/boost_gray_analysis/prep_gray_combined_v1/policy_v3_gc_obj/labels_cmd_obj/` |
+| 출력 라벨 / 학습 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/labels_cmd_obj_nomap/` / `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/gc_obj_nomap/` |
+| 원본 라벨 marker 확인 | `BOOST_DATASET=gray BOOST_GRAY_VARIANT=combined bash scripts/run_boost_bc_gc_v2.sh labels_cmd_obj` → `skipped: true` |
+| 재가중 식 | `w′_j = exp(−(E_j−min E))/Σ exp(−(E_k−min E))`, 유한한 슬롯 0–63만; 슬롯 64는 0 |
+| 변경한 값 | 행별 `weights.npy`만 재계산 |
+| 원본과 동일한 값 | 후보, energy, 물체 기준 이동 goals, actor, 입력, 학습 설정; `row_index`, `zhat`, `mprev`, `goals`, `energy`, `candidate_ids`는 byte-identical |
+
+원본 라벨 입력의 SHA-256:
+
+| 파일 | SHA-256 |
+|---|---|
+| `labels_cmd_obj.done.json` | `79642d69ac562a2907a4ca444cba52216adfebc77f2c699e8f782a59ff2f4ee3` |
+| `row_index.npy` | `6447f378ea80fe2fae2f01379e57459123e3840ac802e65d37ee141c57c29cee` |
+| `zhat.npy` | `06f1e48a40fb6ddea2400aaff66b23966cea53e237cd6154e064027e14434c11` |
+| `mprev.npy` | `32273935c6a23c1ebb2b361c7571065f4d7b195cf23e5c4c3c10a31b029a92df` |
+| `goals.npy` | `d9d459015804eafc4ecbf4fe43c97f1f594f4f34541d3a677207197af51cb3a5` |
+| `weights.npy` | `0c710b356cced25d7d5829ecffc8684e4c380112e7eeb53c49cadbe97af340be` |
+| `energy.npy` | `601af5afe3fa6d3ff29d8244aa957bbe3e99e241e04531be8bd6d28d8d6ddd85` |
+| `candidate_ids.npy` | `482249b9a1ad98e75c716d82977b0bbe6355601be4bf035f4f55a5c81340768f` |
+| `map_slot.npy` | `6df2f08e42ca45f224cb099285fabb5e67d0dda588df8652e6dd2f83d108403a` |
+| `summary.json` | `525869393deb93761ac7e1eff8844b5696b1cb43096d5e27b3dcadaa4eb125c9` |
+
+### `labels_cmd_obj_nomap`
+
+| 검사 | 결과 |
+|---|---|
+| 행 수 | 40,416 |
+| N1: 유한·비음수, 행 합, MAP weight | 통과; 최대 행 합 오차 `4.7373e−8`; 최대 MAP weight `0` |
+| N2: finite 후보가 없는 행 | 통과; 0 |
+| N3: 원본 후보 가중치 재정규화와 차이 | 통과; 40,416행 비교, 저질량 제외 0행, max abs diff `6.4014e−6` (한도 `1e−4`) |
+| N4: `map_slot=false` 행 유지 | 통과; 10,019행 비교, max abs diff `2.3246e−6` (한도 `1e−5`) |
+| 원본 `map_slot` 행 비율 | 0.752103 (30,397행) |
+| 원본 MAP weight (`map_slot=true`) p50 / p90 / max | 0.599803 / 0.884584 / 0.999995 |
+
+| 지표 | 원본 | NoMAP |
+|---|---:|---:|
+| 유효 후보 수 `1/Σw²`, p50 / p90 | 1.877286 / 3.231183 | 1.684789 / 5.351832 |
+| 최대 가중치 p50 | 0.691986 | 0.744793 |
+| 다른 trial 후보 가중 질량 평균 (slots 0–63) | 0.441139 | 0.887738 |
+
+| phase | 행 수 | 가중 첫 waypoint 위치 차 p50 / p90 (mm) |
+|---:|---:|---:|
+| 0 | 17,338 | 5.056 / 22.330 |
+| 1 | 13,391 | 3.621 / 21.153 |
+| 2 | 9,687 | 5.364 / 18.781 |
+
+### `gc_obj_nomap` 학습
+
+| 항목 | 값 |
+|---|---|
+| 실행 명령 | `BOOST_DATASET=gray BOOST_GRAY_VARIANT=combined bash scripts/run_boost_bc_gc_v2.sh gc_obj_nomap` |
+| 설정 | GC-obj와 동일: condition 228, action 50 (5×10), batch 256, 100k step, seed 0; labels 디렉터리만 NoMAP으로 교체 |
+| MemoryMax / PSS limit | 20,977,038,131 B / 16,781,630,504 B |
+| token 적재 | `memmap_fp16`, 10,487,887,872 B |
+| 평균 step 시간 | 0.061325 s/step (`summary.seconds / 100,000`) |
+| training / wrapper wall time | 6,132.547 s / 6,146.858 s |
+| 최대 PSS | 11,880,792,064 B; 초과 없음 |
+| stage exit | 0; 100,000 step 완료 |
+| `sampled_map_slot_fraction`, GC-obj 원본과 비교 | 0.0 / 0.4702932422 |
+
+| 지점 | step | NoMAP MSE | GC-obj MSE |
+|---|---:|---:|---:|
+| 1k | 1,000 | 0.4163976610 | 0.3882337213 |
+| 100k | 100,000 | 0.1076788753 | 0.0945960060 |
+| NoMAP 최소 | 100,000 | 0.1076788753 | 0.0945960060 |
+| GC-obj 최소 | 80,000 | 0.1088458300 | 0.0701535568 |
+
+### Checkpoints
+
+네 checkpoint 모두 저장 직후와 독립 검증에서 `torch.load(map_location='cpu', weights_only=True)` 재읽기에 통과했다. 파일은 각각 20,000,593 B이며 `flow`, `pool` key를 읽었다.
+
+| step | 경로 | 크기 (B) | SHA-256 | 재읽기 |
+|---:|---|---:|---|---|
+| 25,000 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/gc_obj_nomap/ema_25000.pt` | 20,000,593 | `4cf1345be2529d896747b54965fbcd9201607cd0220001c55083b16dc88a74c7` | 통과 |
+| 50,000 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/gc_obj_nomap/ema_50000.pt` | 20,000,593 | `be284436c0e04e622c0988bbbc5fbce4297d3e7b769b3827140bb28997c4aca3` | 통과 |
+| 75,000 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/gc_obj_nomap/ema_75000.pt` | 20,000,593 | `937fd635bd315875de89cc09eefb64f37e2322204332446f50b6da0e4647d509` | 통과 |
+| 100,000 | `/home/yjw/data/boost/derived/prep_gray_combined_v1/policy_v3/gc_obj_nomap/ema_100000.pt` | 20,000,593 | `3cf174ffd8e2341ae2777e1b88f786f453870651a853ad5dd89b7fb3bbced7ca` | 통과 |
+
+`labels_cmd_obj_nomap.done.json` 및 `gc_obj_nomap.done.json` 생성됨. `gc_obj_nomap.done.json`의 `sampled_map_slot_fraction`은 정확히 0. 이번 실행에는 원본 라벨 stage 재계산, graph·labels_cmd·GC-obj·BC·GSR 재실행, 평가, simulation, bundle 또는 readout 단계가 포함되지 않았다.
